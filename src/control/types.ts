@@ -22,6 +22,8 @@ export interface ServiceSpec {
   domains: string[];
   variables: Record<string, string>;
   bindings: Record<string, string>;
+  /** Environment-local HTTP links. Existing targets need one redeploy to receive their private DNS alias. */
+  links?: Record<string, string>;
   limits: { cpu?: number; memoryMB?: number; pids?: number };
 }
 
@@ -48,6 +50,18 @@ export interface ServiceSummary {
   domains: string[];
   git: { url: string; ref?: string; subdirectory?: string } | null;
   bindings: Record<string, string>;
+  links: Record<string, string>;
   limits: { cpu?: number; memoryMB?: number; pids?: number };
   variableNames: string[];
+}
+
+export interface EnvironmentSummary {
+  id: string;
+  projectId: string;
+  name: string;
+  protected: boolean;
+  preview: boolean;
+  sourceEnvironmentId: string | null;
+  expiresAt: number | null;
+  closedAt: number | null;
 }

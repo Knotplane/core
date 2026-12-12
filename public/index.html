@@ -3,165 +3,50 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0b3b3b" />
-    <title>Knotplane / Local control</title>
+    <meta name="theme-color" content="#111827" />
+    <title>Knotplane</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <div class="app-shell">
-      <header class="masthead">
-        <a class="wordmark" href="/" aria-label="Knotplane home">
-          <span class="wordmark-mark" aria-hidden="true">K</span>
-          <span>KNOTPLANE</span>
-        </a>
-        <div class="masthead-meta">
-          <span class="status-chip"
-            id="connection-status"><span class="status-dot"></span>接続確認中</span>
-          <button class="text-button" id="logout-button" type="button"
-            hidden>ログアウト</button>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Knotplane home"><i>K</i> knotplane</a>
+      <div class="topbar-actions"><span id="connection-status" class="connection">接続確認中</span><button id="logout-button" class="quiet" hidden>ログアウト</button></div>
+    </header>
+    <main>
+      <section id="setup-view" class="auth-view" hidden>
+        <p class="kicker">WELCOME TO KNOTPLANE</p><h1>最初のデプロイを<br>始めよう。</h1><p>このマシンでサービス、データ、環境を安全に管理します。</p>
+        <form id="setup-form" class="auth-card"><h2>管理者を登録</h2><label>セットアップトークン<input name="token" type="password" autocomplete="one-time-code" required></label><label>管理者パスワード<input name="password" type="password" minlength="12" autocomplete="new-password" required></label><button class="button primary">はじめる</button><output id="setup-message"></output></form>
+      </section>
+      <section id="login-view" class="auth-view" hidden>
+        <p class="kicker">KNOTPLANE CONTROL</p><h1>おかえりなさい。</h1><p>管理者パスワードでローカルのコントロールプレーンに接続します。</p>
+        <form id="login-form" class="auth-card"><h2>ログイン</h2><label>パスワード<input id="login-password" name="password" type="password" autocomplete="current-password" required></label><button class="button primary">コントロールを開く</button><output id="login-message"></output></form>
+      </section>
+      <section id="dashboard-view" class="dashboard" hidden>
+        <aside class="rail">
+          <a class="rail-brand" href="/">K</a><button class="rail-button active" aria-label="プロジェクト一覧">⌘</button><span class="rail-spacer"></span><span class="agent-dot" id="agent-dot"></span>
+        </aside>
+        <div class="workspace">
+          <header class="workspace-head">
+            <div><p class="kicker">PROJECT</p><div class="project-picker"><select id="project-select" aria-label="プロジェクト"></select><button id="new-project-button" class="icon-button" title="プロジェクトを追加">＋</button></div></div>
+            <div class="head-actions"><button id="new-preview-button" class="button soft">Previewを作成</button><button id="new-service-button" class="button primary">＋ デプロイ</button></div>
+          </header>
+          <nav id="environment-tabs" class="environment-tabs" aria-label="環境"></nav>
+          <section class="environment-strip"><div><strong id="environment-title">環境を選択</strong><span id="environment-note"></span></div><div id="environment-actions"></div></section>
+          <section class="canvas-wrap">
+            <div id="canvas-empty" class="canvas-empty" hidden><h2>まだ何もありません</h2><p>サービスを追加して、必要なデータリソースへ線をつなげます。</p><button id="empty-deploy" class="button primary">最初のサービスを追加</button></div>
+            <div id="graph-canvas" class="graph-canvas" aria-label="サービスとリソースの接続図"><svg id="graph-lines" aria-hidden="true"></svg><div id="graph-nodes"></div></div>
+            <p class="canvas-hint">ノードを選択して詳細を開き、サービスを選んでからリソースをクリックすると接続を設定できます。</p>
+          </section>
+          <section class="bottom-grid">
+            <article class="panel change-panel"><div class="panel-title"><div><p class="kicker">STAGED CHANGES</p><h2>変更を確認</h2></div><span id="change-count" class="count">0</span></div><div id="changes-list" class="changes-list"></div></article>
+            <article class="panel git-panel"><div class="panel-title"><div><p class="kicker">GIT AUTOMATION</p><h2>GitHub連携</h2></div><button id="open-git" class="quiet">設定</button></div><div id="git-summary" class="git-summary">Gitリポジトリのサービスを選ぶと、pushで自動デプロイできます。</div></article>
+          </section>
         </div>
-      </header>
-
-      <main>
-        <section class="view" id="setup-view" hidden>
-          <div class="intro-block">
-            <p class="eyebrow">最初のセットアップ</p>
-            <h1>Knotplane の初期設定</h1>
-            <p
-              class="lede">管理者パスワードを設定して、このマシンの構成を管理します。</p>
-          </div>
-          <div class="auth-grid">
-            <aside class="command-note">
-              <p class="eyebrow">一度だけ使うトークン</p>
-              <h2>セットアップトークンを取得</h2>
-              <p>起動時に生成されたトークンを入力して、管理者パスワードを設定します。</p>
-              <div
-                class="command-line"><code>docker compose exec control cat /data/setup-token</code><button class="copy-button" data-copy="docker compose exec control cat /data/setup-token" type="button">コピー</button></div>
-              <p class="note-small">トークンは一度の登録で無効になります。</p>
-            </aside>
-            <form class="panel form-panel" id="setup-form">
-              <div
-                class="panel-heading"><span class="section-index" aria-hidden="true">↗</span><div><p class="eyebrow">管理者アカウント</p><h2>管理者を登録</h2></div></div>
-              <label for="setup-token">セットアップトークン</label>
-              <input id="setup-token" name="token" type="password"
-                autocomplete="one-time-code" required />
-              <label
-                for="setup-password">管理者パスワード <span class="label-hint">12文字以上</span></label>
-              <input id="setup-password" name="password" type="password"
-                autocomplete="new-password" minlength="12" required />
-              <button class="primary-button"
-                type="submit">Knotplaneを初期化 <span aria-hidden="true">↗</span></button>
-              <p class="form-message" id="setup-message" role="status"></p>
-            </form>
-          </div>
-        </section>
-
-        <section class="view narrow-view" id="login-view" hidden>
-          <div class="intro-block compact-intro">
-            <p class="eyebrow">KNOTPLANE / CONTROL</p>
-            <h1>もう一度、<em>接続する。</em></h1>
-            <p
-              class="lede">このインスタンスの管理者パスワードを入力してください。</p>
-          </div>
-          <form class="panel form-panel" id="login-form">
-            <div
-              class="panel-heading"><span class="section-index">↗</span><div><p class="eyebrow">AUTHENTICATE</p><h2>管理者ログイン</h2></div></div>
-            <label for="login-password">管理者パスワード</label>
-            <input id="login-password" name="password" type="password"
-              autocomplete="current-password" required />
-            <button class="primary-button"
-              type="submit">コントロールを開く <span aria-hidden="true">↗</span></button>
-            <p class="form-message" id="login-message" role="status"></p>
-          </form>
-        </section>
-
-        <section class="view dashboard-view" id="dashboard-view" hidden>
-          <div class="dashboard-heading">
-            <div>
-              <p class="eyebrow">CONTROL PLANE / LOCAL INSTANCE</p>
-              <h1>稼働中の構成。</h1>
-              <p
-                class="lede">プロジェクト、環境、サービスを一つの状態として追跡します。</p>
-            </div>
-            <div class="last-sync" id="last-sync">未同期</div>
-          </div>
-          <div class="dashboard-grid">
-            <aside class="sidebar">
-              <div class="sidebar-block">
-                <p class="eyebrow">WORKSPACE</p>
-                <div
-                  class="metric"><strong id="project-count">0</strong><span>プロジェクト</span></div>
-                <div
-                  class="metric"><strong id="environment-count">0</strong><span>環境</span></div>
-                <div
-                  class="metric"><strong id="resource-count">0</strong><span>リソース</span></div>
-                <div
-                  class="metric"><strong id="service-count">0</strong><span>サービス</span></div>
-              </div>
-            </aside>
-            <div class="content-column">
-              <div
-                class="section-toolbar"><div><p class="eyebrow">構成</p><h2>プロジェクト</h2></div><button class="secondary-button" id="new-project-button" type="button">＋ 新規プロジェクト</button></div>
-              <div class="project-list" id="project-list">
-                <div
-                  class="empty-state">プロジェクトはまだありません。最初のプロジェクトを作成してください。</div>
-              </div>
-              <div
-                class="section-toolbar resources-toolbar"><div><p class="eyebrow">接続先</p><h2>データリソース</h2></div><button class="secondary-button" id="new-resource-button" type="button">＋ リソースを追加</button></div>
-              <div class="resource-list" id="resource-list">
-                <div
-                  class="empty-state">PostgreSQLやValkeyを作成すると、ここに状態が表示されます。</div>
-              </div>
-              <div
-                class="section-toolbar services-toolbar"><div><p class="eyebrow">稼働中</p><h2>サービス</h2></div><button class="secondary-button" id="new-service-button" type="button">＋ サービスを追加</button></div>
-              <div class="service-list" id="service-list">
-                <div
-                  class="empty-state">サービスが作成されると、ここに状態と操作が表示されます。</div>
-              </div>
-            </div>
-          </div>
-        </section>
-      </main>
-
-      <div class="modal-backdrop" id="modal-backdrop" hidden>
-        <section class="modal panel" id="project-modal" role="dialog"
-          aria-modal="true" aria-labelledby="project-modal-title" hidden>
-          <button class="modal-close" data-close-modal type="button" aria-label="閉じる">×</button><p class="eyebrow">新規プロジェクト</p><h2 id="project-modal-title">プロジェクトを作成</h2>
-          <form id="project-form" class="modal-form"><label for="project-name">名前</label><input id="project-name" name="name" type="text" maxlength="64" placeholder="たとえば、personal-app" required /><button class="primary-button" type="submit">作成する <span aria-hidden="true">↗</span></button><p class="form-message" id="project-message" role="status"></p></form>
-        </section>
-        <section class="modal panel" id="environment-modal" role="dialog"
-          aria-modal="true" aria-labelledby="environment-modal-title" hidden>
-          <button class="modal-close" data-close-modal type="button" aria-label="閉じる">×</button><p class="eyebrow">新しい環境</p><h2 id="environment-modal-title">環境を作成</h2>
-          <form id="environment-form" class="modal-form"><p class="field-note" id="environment-project-label"></p><input id="environment-project-id" name="projectId" type="hidden" /><label for="environment-name">名前</label><input id="environment-name" name="name" type="text" maxlength="64" placeholder="たとえば、development" required /><button class="primary-button" type="submit">作成する <span aria-hidden="true">↗</span></button><p class="form-message" id="environment-message" role="status"></p></form>
-        </section>
-        <section class="modal panel" id="service-modal" role="dialog"
-          aria-modal="true" aria-labelledby="service-modal-title" hidden>
-          <button class="modal-close" data-close-modal type="button" aria-label="閉じる">×</button><p class="eyebrow">新しいサービス</p><h2 id="service-modal-title">サービスを追加</h2>
-          <form id="service-form" class="modal-form">
-            <input id="service-id" name="serviceId" type="hidden" />
-            <label for="service-environment">環境</label><select id="service-environment" name="environmentId" required></select>
-            <label for="service-name">サービス名</label><input id="service-name" name="name" type="text" maxlength="64" placeholder="たとえば、web" required />
-            <label for="service-kind">実行タイプ</label><select id="service-kind" name="kind"><option value="web">Web / API</option><option value="bot">Bot / Worker</option></select>
-            <div class="source-switch"><label><input type="radio" name="sourceType" value="image" checked /> ローカル / OCIイメージ</label><label><input type="radio" name="sourceType" value="git" /> Gitリポジトリ</label></div>
-            <div id="image-source"><label for="service-image">イメージ</label><input id="service-image" name="image" type="text" maxlength="255" value="knotplane-demo:local" /><p class="field-note">Dockerに事前ロード済みのイメージ名を指定します。</p></div>
-            <div id="git-source" hidden><label for="service-git-url">Git URL</label><input id="service-git-url" name="gitUrl" type="url" placeholder="https://github.com/owner/repo.git" /><div class="field-pair"><div><label for="service-git-ref">Ref</label><input id="service-git-ref" name="gitRef" type="text" placeholder="main" /></div><div><label for="service-git-subdirectory">サブディレクトリ</label><input id="service-git-subdirectory" name="gitSubdirectory" type="text" placeholder="apps/web" /></div></div></div>
-            <details class="advanced-details" id="service-advanced-details"><summary>ポート・ドメイン・権限を設定</summary><label for="service-port">ポート <span class="label-hint">Webのみ</span></label><input id="service-port" name="port" type="number" min="1" max="65535" step="1" value="3000" placeholder="3000" /><label for="service-domains">ドメイン <span class="label-hint">カンマ区切り</span></label><input id="service-domains" name="domains" type="text" placeholder="app.example.com" /><label for="service-variables">環境変数 <span class="label-hint">KEY=VALUEを1行ずつ</span></label><textarea id="service-variables" name="variables" rows="3" placeholder="NODE_ENV=production"></textarea><p class="field-note" id="service-variables-note" hidden>空欄のままなら既存の変数を保持します。置き換える場合は、必要な変数をすべて入力してください。</p><label>Binding</label><div id="binding-list"></div><button class="minor-button" id="add-binding-button" type="button">＋ Bindingを追加</button><div class="field-pair"><div><label for="service-cpu">CPU上限</label><input id="service-cpu" name="cpu" type="number" min="0.01" step="0.01" placeholder="1" /></div><div><label for="service-memory">メモリMB</label><input id="service-memory" name="memoryMB" type="number" min="16" step="1" placeholder="512" /></div><div><label for="service-pids">PID上限</label><input id="service-pids" name="pids" type="number" min="16" step="1" placeholder="128" /></div></div></details>
-            <button class="primary-button" id="service-submit" type="submit">サービスを起動 <span aria-hidden="true">↗</span></button><p class="form-message" id="service-message" role="status"></p>
-          </form>
-        </section>
-        <section class="modal panel" id="resource-modal" role="dialog"
-          aria-modal="true" aria-labelledby="resource-modal-title" hidden>
-          <button class="modal-close" data-close-modal type="button" aria-label="閉じる">×</button><p class="eyebrow">新しいデータリソース</p><h2 id="resource-modal-title">データリソースを追加</h2>
-          <form id="resource-form" class="modal-form"><label for="resource-environment">環境</label><select id="resource-environment" name="environmentId" required></select><label for="resource-name">名前</label><input id="resource-name" name="name" type="text" maxlength="64" placeholder="たとえば、main-db" required /><label for="resource-type">種類</label><select id="resource-type" name="type"><option value="postgresql">PostgreSQL</option><option value="valkey">Valkey</option></select><button class="primary-button" type="submit">作成を開始 <span aria-hidden="true">↗</span></button><p class="form-message" id="resource-message" role="status"></p></form>
-        </section>
-        <section class="modal panel logs-modal" id="logs-modal" role="dialog"
-          aria-modal="true" aria-labelledby="logs-modal-title" hidden>
-          <button class="modal-close" data-close-modal type="button" aria-label="閉じる">×</button><p class="eyebrow">サービスログ</p><h2 id="logs-modal-title">ログ</h2><pre id="service-logs">ログを読み込んでいます…</pre>
-        </section>
-      </div>
-      <div class="toast" id="toast" role="status" aria-live="polite"
-        hidden></div>
-    </div>
+        <aside id="inspector" class="inspector" aria-live="polite"><div id="inspector-content" class="inspector-empty"><span>⌘</span><h2>ノードを選択</h2><p>サービスとデータのつながりをここで設定できます。</p></div></aside>
+      </section>
+    </main>
+    <div id="modal-backdrop" class="modal-backdrop" hidden><section id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><button id="modal-close" class="modal-close" aria-label="閉じる">×</button><div id="modal-content"></div></section></div>
+    <div id="toast" class="toast" role="status" hidden></div>
     <script src="/app.js" defer></script>
   </body>
 </html>

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Store } from "../src/control/store.ts";
+import { serviceSpec } from "../src/control/service-spec.ts";
 
 function withStore(run: (store: Store) => void): void {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-control-"));
@@ -76,6 +77,103 @@ test("a domain can only belong to one current web service", () =>
       () => store.createService(environment.id, "web-two", web, null),
       /already assigned/,
     );
+  }));
+
+test("selects a due operation ahead of several deferred operations", () =>
+  withStore((store) => {
+    const project = store.createProject("Fair queue");
+    const environment = store.createEnvironment(project.id, "development");
+    const spec = { source: { kind: "image" as const, image: "busybox:1.36" }, kind: "bot" as const, domains: [], variables: {}, bindings: {}, limits: {} };
+    const blocked = ["blocked-one", "blocked-two", "blocked-three"].map((name) => store.createService(environment.id, name, spec, null));
+    const due = store.createService(environment.id, "unrelated", spec, null);
+    const now = Date.now();
+    for (const [index, item] of blocked.entries()) {
+      store.db.prepare("UPDATE operations SET next_attempt_at = ? WHERE id = ?").run(now + (index + 1) * 5_000, item.operationId);
+    }
+    assert.equal(store.nextOperation()?.id, due.operationId);
+  }));
+
+test("preserves raw variable references while bound resources are unavailable", () =>
+  withStore((store) => {
+    const project = store.createProject("Pending references");
+    const environment = store.createEnvironment(project.id, "development");
+    const db = store.resources.createResource(environment.id, "db", "postgresql");
+    const cache = store.resources.createResource(environment.id, "cache", "valkey");
+    const created = store.createService(environment.id, "worker", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [],
+      variables: { DATABASE_URL: "${{DB.DATABASE_URL}}" },
+      bindings: { DB: db.resourceId, CACHE: cache.resourceId }, limits: {},
+    }, null);
+    const deployed = store.deploy(created.serviceId, {
+      source: { kind: "image", image: "busybox:1.37" }, kind: "bot", domains: [],
+      variables: {}, bindings: { DB: db.resourceId }, limits: {},
+    }, null, true, false);
+    const operation = store.getOperation(deployed.operationId);
+    assert.ok(operation);
+    assert.equal(store.resources.revisionVariables(operation.revisionId).DATABASE_URL, "${{DB.DATABASE_URL}}");
+    assert.deepEqual(store.resources.runtimeMetadata(operation.revisionId).bindings, { DB: db.resourceId });
+    assert.equal(store.state().services.find((item) => item.id === created.serviceId)?.state, "pending");
+  }));
+
+test("accepts digit-initial lowercase service link targets", () => {
+  assert.ok(serviceSpec({
+    image: "busybox:1.36", kind: "bot", variables: {}, bindings: {}, links: { API_URL: "1backend" },
+  }));
+});
+
+test("injects environment-local HTTP links only for a running same-environment web service", () =>
+  withStore((store) => {
+    const project = store.createProject("Project links");
+    const environment = store.createEnvironment(project.id, "development");
+    const backend = store.createService(environment.id, "backend", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 3000,
+      domains: [], variables: {}, bindings: {}, links: {}, limits: {},
+    }, null);
+    const backendOperation = store.getOperation(backend.operationId);
+    assert.ok(backendOperation);
+    assert.equal(store.startOperation(backendOperation.id), true);
+    store.completeOperation(backendOperation, { containerId: "backend-1", state: "running", privateAlias: true });
+    const worker = store.createService(environment.id, "worker", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot",
+      domains: [], variables: {}, bindings: {}, links: { API_URL: "backend" }, limits: {},
+    }, null);
+    const runtime = store.runtimeFor(store.serviceForOperation(store.getOperation(worker.operationId)!)!);
+    assert.equal(runtime.API_URL, "http://backend.knotplane.internal:3000");
+    assert.throws(() => store.deploy(backend.serviceId, {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 3001,
+      domains: [], variables: {}, bindings: {}, links: {}, limits: {},
+    }, null), /endpoint cannot change/);
+    const frontend = store.createService(environment.id, "frontend", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 8080,
+      domains: [], variables: {}, bindings: {}, links: { API_URL: "backend" }, limits: {},
+    }, null);
+    assert.ok(frontend.serviceId);
+    assert.throws(() => store.deploy(backend.serviceId, {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 3000,
+      domains: [], variables: {}, bindings: {}, links: { FRONTEND_URL: "frontend" }, limits: {},
+    }, null), /Direct circular/);
+    store.db.prepare("UPDATE services SET private_alias_revision_id = NULL WHERE id = ?").run(backend.serviceId);
+    store.ensureRecoveryOperations();
+    const recoveryId = (store.db.prepare(
+      "SELECT id FROM operations WHERE service_id = ? AND state = 'queued' ORDER BY created_at DESC LIMIT 1",
+    ).get(backend.serviceId) as { id: string }).id;
+    const recovery = store.getOperation(recoveryId)!;
+    assert.equal(store.startOperation(recovery.id), true);
+    store.completeOperation(recovery, { containerId: "backend-legacy", state: "running", privateAlias: false });
+    assert.throws(
+      () => store.runtimeFor(store.serviceForOperation(store.getOperation(worker.operationId)!)!),
+      /requires a target redeploy/,
+    );
+    store.db.prepare("UPDATE services SET private_alias_revision_id = revision_id WHERE id = ?").run(backend.serviceId);
+    const other = store.createEnvironment(project.id, "other");
+    assert.throws(() => store.createService(other.id, "other-worker", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot",
+      domains: [], variables: {}, bindings: {}, links: { API_URL: "backend" }, limits: {},
+    }, null), /unavailable in this environment/);
+    assert.throws(() => store.deploy(worker.serviceId, {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot",
+      domains: [], variables: { API_URL: "override" }, bindings: {}, links: { API_URL: "backend" }, limits: {},
+    }, null), /conflicts/);
   }));
 
 test("rollback restores the most recent successful earlier revision and skips failed revisions", () =>

@@ -65,7 +65,7 @@ test("control API initializes, authenticates, queues services and hides variable
     const environmentResponse = await app.request(
       jsonRequest(
         "/api/v1/environments",
-        { projectId: project.id, name: "Production" },
+        { projectId: project.id, name: "Development" },
         cookie,
       ),
     );
@@ -92,6 +92,69 @@ test("control API initializes, authenticates, queues services and hides variable
     const stateText = await state.text();
     assert.ok(stateText.includes("API_TOKEN"));
     assert.equal(stateText.includes("never-return-this"), false);
+
+    const protectedEnvironment = await app.request(
+      jsonRequest(
+        "/api/v1/environments",
+        { projectId: project.id, name: "Production" },
+        cookie,
+      ),
+    );
+    const protectedId = ((await protectedEnvironment.json()) as { id: string }).id;
+    const rejected = await app.request(
+      jsonRequest("/api/v1/services", {
+        ...service,
+        environmentId: protectedId,
+        name: "must-be-approved",
+      }, cookie),
+    );
+    assert.equal(rejected.status, 409);
+
+    const planned = await app.request(
+      jsonRequest("/api/v1/changes", {
+        environmentId: protectedId,
+        resources: [],
+        services: [],
+        actions: [],
+      }, cookie),
+    );
+    assert.equal(planned.status, 201);
+    const change = (await planned.json()) as { id: string; specHash: string; status: string };
+    assert.equal(change.status, "awaiting_approval");
+    const approved = await app.request(
+      jsonRequest(`/api/v1/changes/${change.id}/approve`, { specHash: change.specHash }, cookie),
+    );
+    assert.equal(approved.status, 200);
+    const hashRejected = await app.request(
+      jsonRequest(`/api/v1/changes/${change.id}/apply`, { specHash: "different" }, cookie),
+    );
+    assert.equal(hashRejected.status, 409);
+
+    const previewSourceResponse = await app.request(
+      jsonRequest("/api/v1/environments", { projectId: project.id, name: "Preview source" }, cookie),
+    );
+    const previewSource = (await previewSourceResponse.json()) as { id: string };
+    const previewResponse = await app.request(
+      jsonRequest("/api/v1/previews", { sourceEnvironmentId: previewSource.id, name: "Preview" }, cookie),
+    );
+    assert.equal(previewResponse.status, 201);
+    const preview = (await previewResponse.json()) as { environment: { id: string } };
+    const closedPreview = await app.request(
+      jsonRequest(`/api/v1/previews/${preview.environment.id}/close`, {}, cookie),
+    );
+    assert.equal(closedPreview.status, 200);
+    assert.notEqual(((await closedPreview.json()) as { closedAt: number | null }).closedAt, null);
+    const closedMutation = await app.request(
+      jsonRequest("/api/v1/services", { ...service, environmentId: preview.environment.id, name: "after-close" }, cookie),
+    );
+    assert.equal(closedMutation.status, 409);
+
+    const csrf = await app.request(new Request("http://control.test/api/v1/changes", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://elsewhere.test", cookie },
+      body: JSON.stringify({ environmentId: protectedId }),
+    }));
+    assert.equal(csrf.status, 403);
   } finally {
     store.close();
     rmSync(directory, { recursive: true, force: true });
@@ -135,7 +198,7 @@ test("control rejects unsupported sources before creating a service or operation
       await app.request(
         jsonRequest(
           "/api/v1/environments",
-          { projectId: project.id, name: "Production" },
+          { projectId: project.id, name: "Development" },
           cookie,
         ),
       )
@@ -180,6 +243,8 @@ test("control rejects unsupported sources before creating a service or operation
         variables: { DB: "value" },
         bindings: { DB: "cc641b9a-d1b1-4ec5-9f7c-5b63e5422af8" },
       },
+      { ...base, image: "busybox:1.36", links: { API_URL: "Bad_Service" } },
+      { ...base, image: "busybox:1.36", links: { API_URL: "backend" }, variables: { API_URL: "collision" } },
     ];
     for (const spec of badSpecs) {
       const response = await app.request(

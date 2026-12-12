@@ -8,6 +8,7 @@ interface ReconcileInput {
   environmentId: string;
   serviceId: string;
   revisionId: string;
+  serviceName?: string;
   source: ServiceSpec["source"];
   kind: ServiceSpec["kind"];
   port?: number;
@@ -20,6 +21,7 @@ interface ReconcileInput {
 interface ReconcileResult {
   containerId: string | null;
   state: "running" | "stopped";
+  privateAlias?: boolean;
 }
 interface ResourceReconcileInput {
   instanceId: string;

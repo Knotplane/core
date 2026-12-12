@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { DockerResponse, DockerTransport } from "../src/agent/docker.ts";
 import {
+  environmentNetworkName,
   Reconciler,
   type ReconcileRequest,
   validateReconcileRequest,
@@ -23,6 +24,7 @@ type Container = {
   image: string;
   running: boolean;
   health?: "starting" | "healthy" | "unhealthy";
+  networkAliases?: string[];
 };
 
 class FakeDocker implements DockerTransport {
@@ -113,6 +115,7 @@ class FakeDocker implements DockerTransport {
         Image: string;
         Labels: Record<string, string>;
         HostConfig: { NetworkMode: string };
+        NetworkingConfig?: { EndpointsConfig?: Record<string, { Aliases?: string[] }> };
       };
       const id = `container-${this.nextId++}`;
       const health =
@@ -125,6 +128,7 @@ class FakeDocker implements DockerTransport {
         labels: value.Labels,
         running: false,
         health,
+        networkAliases: Object.values(value.NetworkingConfig?.EndpointsConfig ?? {})[0]?.Aliases,
       });
       return { status: 201, body: { Id: id } };
     }
@@ -157,6 +161,7 @@ class FakeDocker implements DockerTransport {
                 ? { Health: { Status: container.health } }
                 : {}),
             },
+            NetworkSettings: { Networks: { [environmentNetworkName(request.environmentId)]: { Aliases: container.networkAliases } } },
           },
         };
       }
@@ -202,6 +207,28 @@ test("reconciles a locally available image without exposing ports or mounts", as
       EndpointsConfig: { [`knotplane-env-${request.environmentId}`]: {} },
     },
   });
+});
+
+test("adds a stable private DNS alias for a validated web service", async () => {
+  const docker = new FakeDocker();
+  const previousProject = process.env.KNOTPLANE_COMPOSE_PROJECT;
+  process.env.KNOTPLANE_COMPOSE_PROJECT = "test-project";
+  try {
+    const result = await new Reconciler(docker).reconcile({
+      ...request, kind: "web", port: 3000, domains: [], serviceName: "backend",
+    });
+    assert.equal(result.privateAlias, true);
+  } finally {
+    if (previousProject === undefined) delete process.env.KNOTPLANE_COMPOSE_PROJECT;
+    else process.env.KNOTPLANE_COMPOSE_PROJECT = previousProject;
+  }
+  const created = docker.calls.find((call) => call.path.startsWith("/containers/create"));
+  const endpoints = (created?.body as { NetworkingConfig?: { EndpointsConfig?: Record<string, { Aliases?: string[] }> } })
+    .NetworkingConfig?.EndpointsConfig;
+  assert.ok(endpoints);
+  const aliases = Object.values(endpoints)[0].Aliases ?? [];
+  assert.ok(aliases.includes("backend.knotplane.internal"));
+  assert.throws(() => validateReconcileRequest({ ...request, serviceName: "Backend" }), /lowercase DNS label/);
 });
 
 test("a restart reconcile reuses the verified managed container", async () => {

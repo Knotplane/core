@@ -15,8 +15,12 @@ import type {
   ServiceSpec,
   ServiceState,
   ServiceSummary,
+  EnvironmentSummary,
 } from "./types.ts";
-import { ResourceStore } from "./resources.ts";
+import { ResourceStore, type SecretVault } from "./resources.ts";
+
+const internalServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const runtimeAliasPattern = /^[A-Z][A-Z0-9_]{0,62}$/;
 
 export interface ServiceRow extends ServiceSummary {
   projectId: string;
@@ -63,10 +67,18 @@ export class Store {
       CREATE INDEX IF NOT EXISTS operations_ready ON operations(state, next_attempt_at);
     `);
     this.ensureColumn("services", "applied_revision_id", "TEXT");
+    this.ensureColumn("services", "private_alias_revision_id", "TEXT");
     this.ensureColumn("operations", "revision_id", "TEXT");
     this.ensureColumn("operations", "desired", "TEXT");
+    this.ensureColumn("environments", "protected", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("environments", "source_environment_id", "TEXT");
+    this.ensureColumn("environments", "expires_at", "INTEGER");
+    this.ensureColumn("environments", "closed_at", "INTEGER");
+    this.db.prepare("UPDATE environments SET protected = 1 WHERE lower(name) IN ('production', 'prod')").run();
     this.resources = new ResourceStore(this.db, dataDir);
   }
+
+  get vault(): SecretVault { return this.resources.vault; }
 
   close(): void {
     this.db.close();
@@ -113,7 +125,7 @@ export class Store {
     if (this.initialized()) throw new Error("Knotplane is already initialized");
     const id = randomUUID();
     const now = Date.now();
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_store_mutation");
     try {
       this.db
         .prepare(
@@ -122,9 +134,9 @@ export class Store {
         .run(id, passwordHash, now);
       this.setting("initialized", "true");
       this.audit("owner", "setup.completed", id, null);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
       throw error;
     }
     if (existsSync(this.setupTokenPath)) unlinkSync(this.setupTokenPath);
@@ -174,19 +186,46 @@ export class Store {
   createEnvironment(
     projectId: string,
     name: string,
-  ): { id: string; projectId: string; name: string } {
+    options: { protected?: boolean; sourceEnvironmentId?: string; expiresAt?: number } = {},
+  ): EnvironmentSummary {
     const exists = this.db
       .prepare("SELECT 1 FROM projects WHERE id = ?")
       .get(projectId);
     if (!exists) throw new Error("Project not found");
-    const item = { id: randomUUID(), projectId, name };
+    if (options.sourceEnvironmentId) {
+      const source = this.environment(options.sourceEnvironmentId);
+      if (!source || source.projectId !== projectId || source.closedAt)
+        throw new Error("Preview source environment was not found");
+    }
+    const item: EnvironmentSummary = {
+      id: randomUUID(), projectId, name,
+      protected: options.protected === true || /^(production|prod)$/i.test(name.trim()),
+      preview: Boolean(options.sourceEnvironmentId),
+      sourceEnvironmentId: options.sourceEnvironmentId ?? null,
+      expiresAt: options.expiresAt ?? null,
+      closedAt: null,
+    };
     this.db
       .prepare(
-        "INSERT INTO environments(id, project_id, name, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO environments(id, project_id, name, protected, source_environment_id, expires_at, closed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
       )
-      .run(item.id, item.projectId, item.name, Date.now());
+      .run(item.id, item.projectId, item.name, item.protected ? 1 : 0, item.sourceEnvironmentId, item.expiresAt, Date.now());
     this.audit("owner", "environment.created", item.id, name);
     return item;
+  }
+  environment(id: string): EnvironmentSummary | null {
+    const row = this.db.prepare(
+      "SELECT id, project_id, name, protected, source_environment_id, expires_at, closed_at FROM environments WHERE id = ?",
+    ).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapEnvironment(row) : null;
+  }
+  markClosed(id: string): void {
+    const environment = this.environment(id);
+    if (!environment) throw new Error("Environment not found");
+    if (!environment.preview) throw new Error("Only preview environments can be closed");
+    if (environment.closedAt) return;
+    this.db.prepare("UPDATE environments SET closed_at = ? WHERE id = ?").run(Date.now(), id);
+    this.audit("owner", "environment.closed", id, null);
   }
   createService(
     environmentId: string,
@@ -200,12 +239,13 @@ export class Store {
       .prepare("SELECT 1 FROM environments WHERE id = ?")
       .get(environmentId);
     if (!environment) throw new Error("Environment not found");
+    this.validateLinks(environmentId, name, spec);
     this.ensureDomainsAvailable(spec.domains, null);
     const serviceId = randomUUID();
     const revisionId = randomUUID();
     const operationId = randomUUID();
     const now = Date.now();
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_store_mutation");
     try {
       this.db
         .prepare(
@@ -240,9 +280,9 @@ export class Store {
         idempotencyKey,
       );
       this.audit("owner", "service.created", serviceId, spec.source.kind);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
       throw error;
     }
     return { serviceId, operationId };
@@ -258,7 +298,7 @@ export class Store {
     if (!service) throw new Error("Service not found");
     const now = Date.now();
     const operationId = randomUUID();
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_store_mutation");
     try {
       this.db
         .prepare(
@@ -274,9 +314,9 @@ export class Store {
         idempotencyKey,
       );
       this.audit("owner", "service.desired_changed", serviceId, desired);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
       throw error;
     }
     return { serviceId, operationId };
@@ -287,43 +327,46 @@ export class Store {
     idempotencyKey: string | null,
     preserveVariables = false,
     preserveBindings = false,
+    preserveLinks = false,
   ): { serviceId: string; operationId: string } {
     const existing = this.operationForKey(serviceId, idempotencyKey);
     if (existing) return { serviceId, operationId: existing };
     const current = this.serviceWithSpec(serviceId);
     if (!current) throw new Error("Service not found");
-    this.ensureDomainsAvailable(spec.domains, serviceId);
+    const deploymentSpec = preserveLinks ? { ...spec, links: current.spec.links } : spec;
+    this.validateLinks(current.environmentId, current.name, deploymentSpec);
+    this.validateLinkedDependants(current, deploymentSpec);
+    this.ensureDomainsAvailable(deploymentSpec.domains, serviceId);
     const revisionId = randomUUID();
     const operationId = randomUUID();
     const now = Date.now();
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_store_mutation");
     try {
       this.db
         .prepare(
           "INSERT INTO revisions(id, service_id, spec_json, created_at) VALUES (?, ?, ?, ?)",
         )
-        .run(revisionId, serviceId, JSON.stringify(publicSpec(spec)), now);
-      const previousRuntime =
-        preserveVariables || preserveBindings
-          ? this.resources.resolveRevisionRuntime(
-              current.revisionId,
-              current.environmentId,
-            )
-          : null;
+        .run(revisionId, serviceId, JSON.stringify(publicSpec(deploymentSpec)), now);
+      // Revision configuration is immutable and encrypted. Reading it directly
+      // preserves declared interpolation expressions without requiring a bound
+      // resource to be running during a plan or redeploy.
+      const previousVariables = preserveVariables
+        ? this.resources.revisionVariables(current.revisionId)
+        : null;
       const previousMetadata = preserveBindings
         ? this.resources.runtimeMetadata(current.revisionId)
         : null;
       this.resources.saveRevisionRuntime(
         revisionId,
         current.environmentId,
-        preserveVariables ? (previousRuntime?.variables ?? {}) : spec.variables,
-        preserveBindings ? (previousMetadata?.bindings ?? {}) : spec.bindings,
+        preserveVariables ? (previousVariables ?? {}) : deploymentSpec.variables,
+        preserveBindings ? (previousMetadata?.bindings ?? {}) : deploymentSpec.bindings,
       );
       this.db
         .prepare(
           "UPDATE services SET image = ?, desired = 'running', state = 'pending', revision_id = ?, last_error = NULL, updated_at = ? WHERE id = ?",
         )
-        .run(sourceImage(spec), revisionId, now, serviceId);
+        .run(sourceImage(deploymentSpec), revisionId, now, serviceId);
       this.insertOperation(
         operationId,
         serviceId,
@@ -333,9 +376,9 @@ export class Store {
         idempotencyKey,
       );
       this.audit("owner", "service.deployed", serviceId, revisionId);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
       throw error;
     }
     return { serviceId, operationId };
@@ -360,7 +403,7 @@ export class Store {
     this.ensureDomainsAvailable(spec.domains, serviceId);
     const operationId = randomUUID();
     const now = Date.now();
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_store_mutation");
     try {
       this.db
         .prepare(
@@ -376,9 +419,9 @@ export class Store {
         idempotencyKey,
       );
       this.audit("owner", "service.rolled_back", serviceId, revision.id);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
       throw error;
     }
     return { serviceId, operationId };
@@ -417,7 +460,7 @@ export class Store {
   nextOperation(): OperationRow | null {
     const row = this.db
       .prepare(
-        "SELECT id, service_id, revision_id, desired, state, error, attempts, next_attempt_at, created_at, updated_at FROM operations WHERE state = 'queued' AND next_attempt_at <= ? ORDER BY created_at LIMIT 1",
+        "SELECT id, service_id, revision_id, desired, state, error, attempts, next_attempt_at, created_at, updated_at FROM operations WHERE state = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at, created_at, id LIMIT 1",
       )
       .get(Date.now()) as Record<string, unknown> | undefined;
     return row ? this.mapOperation(row) : null;
@@ -432,10 +475,13 @@ export class Store {
   }
   completeOperation(
     operation: OperationRow,
-    outcome: { containerId: string | null; state: "running" | "stopped" },
+    outcome: { containerId: string | null; state: "running" | "stopped"; privateAlias?: boolean },
   ): void {
     const now = Date.now();
-    this.db.exec("BEGIN IMMEDIATE");
+    const service = this.serviceForOperation(operation);
+    const hasPrivateAlias = outcome.privateAlias === true && outcome.state === "running" &&
+      service?.spec.kind === "web" && isPrivateServiceName(service.name);
+    this.db.exec("SAVEPOINT knotplane_store_mutation");
     try {
       this.db
         .prepare(
@@ -456,15 +502,20 @@ export class Store {
           operation.revisionId,
           operation.desired,
         );
+      if (hasPrivateAlias) {
+        this.db.prepare(
+          "UPDATE services SET private_alias_revision_id = ? WHERE id = ? AND revision_id = ?",
+        ).run(operation.revisionId, operation.serviceId, operation.revisionId);
+      }
       this.audit(
         "agent",
         "operation.succeeded",
         operation.serviceId,
         operation.id,
       );
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
       throw error;
     }
   }
@@ -474,7 +525,7 @@ export class Store {
     const retry = attempts < 3;
     const nextAttempt =
       now + Math.min(30_000, 1_000 * 2 ** Math.max(0, attempts - 1));
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_store_mutation");
     try {
       this.db
         .prepare(
@@ -505,9 +556,9 @@ export class Store {
         operation.serviceId,
         error,
       );
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (failure) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
       throw failure;
     }
   }
@@ -523,10 +574,11 @@ export class Store {
     return row ? this.mapService(row, operation.id) : null;
   }
   runtimeFor(service: ServiceRow): Record<string, string> {
-    return this.resources.resolveRevisionRuntime(
+    const environment = this.resources.resolveRevisionRuntime(
       service.revisionId,
       service.environmentId,
     ).environment;
+    return { ...environment, ...this.linkRuntime(service) };
   }
   sensitiveValuesFor(serviceId: string): string[] {
     const row = this.db
@@ -635,21 +687,15 @@ export class Store {
   }
   state(): {
     projects: Array<{ id: string; name: string }>;
-    environments: Array<{ id: string; projectId: string; name: string }>;
+    environments: EnvironmentSummary[];
     services: ServiceSummary[];
   } {
     const projects = this.db
       .prepare("SELECT id, name FROM projects ORDER BY name")
       .all() as Array<{ id: string; name: string }>;
-    const environments = (
-      this.db
-        .prepare("SELECT id, project_id, name FROM environments ORDER BY name")
-        .all() as Array<{ id: string; project_id: string; name: string }>
-    ).map((item) => ({
-      id: item.id,
-      projectId: item.project_id,
-      name: item.name,
-    }));
+    const environments = (this.db
+      .prepare("SELECT id, project_id, name, protected, source_environment_id, expires_at, closed_at FROM environments ORDER BY name")
+      .all() as Array<Record<string, unknown>>).map((item) => this.mapEnvironment(item));
     const rows = this.db
       .prepare(
         `SELECT s.id, s.environment_id, s.name, s.image, s.desired, s.state, s.container_id, s.revision_id, s.last_error, e.project_id, r.spec_json,
@@ -697,8 +743,19 @@ export class Store {
             }
           : null,
       bindings: runtime.bindings,
+      links: spec.links ?? {},
       limits: spec.limits,
       variableNames: runtime.variableNames,
+    };
+  }
+  private mapEnvironment(row: Record<string, unknown>): EnvironmentSummary {
+    const sourceEnvironmentId = row.source_environment_id as string | null;
+    return {
+      id: String(row.id), projectId: String(row.project_id), name: String(row.name),
+      protected: Number(row.protected) === 1 || /^(production|prod)$/i.test(String(row.name).trim()),
+      preview: Boolean(sourceEnvironmentId), sourceEnvironmentId,
+      expiresAt: row.expires_at === null || row.expires_at === undefined ? null : Number(row.expires_at),
+      closedAt: row.closed_at === null || row.closed_at === undefined ? null : Number(row.closed_at),
     };
   }
   private serviceWithSpec(serviceId: string): ServiceRow | null {
@@ -708,6 +765,64 @@ export class Store {
       )
       .get(serviceId) as Record<string, unknown> | undefined;
     return row ? this.mapService(row, null) : null;
+  }
+  private validateLinks(
+    environmentId: string,
+    serviceName: string,
+    spec: ServiceSpec,
+  ): void {
+    const links = spec.links ?? {};
+    if (Object.keys(links).length > 100) throw new Error("Too many service links");
+    for (const [alias, targetName] of Object.entries(links)) {
+      if (!runtimeAliasPattern.test(alias) || !internalServiceNamePattern.test(targetName))
+        throw new Error("A service link is invalid");
+      if (alias === "KNOTPLANE_BINDINGS" || alias in spec.variables || alias in spec.bindings)
+        throw new Error("A service link alias conflicts with runtime configuration");
+      if (targetName === serviceName)
+        throw new Error("A service cannot link to itself");
+      const target = this.db.prepare(
+        `SELECT s.name, r.spec_json FROM services s JOIN revisions r ON r.id = s.revision_id
+         WHERE s.environment_id = ? AND s.name = ?`,
+      ).get(environmentId, targetName) as { name: string; spec_json: string } | undefined;
+      if (!target) throw new Error("A service link target is unavailable in this environment");
+      const targetSpec = parseSpec(target.spec_json);
+      if (targetSpec.kind !== "web" || targetSpec.port === undefined)
+        throw new Error("A service link target must be a web service");
+      if (Object.values(targetSpec.links ?? {}).includes(serviceName))
+        throw new Error("Direct circular service links are not allowed");
+      if (!internalServiceNamePattern.test(target.name))
+        throw new Error("A service link target name cannot be exposed privately");
+    }
+  }
+  private linkRuntime(service: ServiceRow): Record<string, string> {
+    const links = service.spec.links ?? {};
+    const values: Record<string, string> = {};
+    for (const [alias, targetName] of Object.entries(links)) {
+      const target = this.db.prepare(
+        `SELECT s.name, s.state, s.desired, s.revision_id, s.private_alias_revision_id, r.spec_json FROM services s JOIN revisions r ON r.id = s.revision_id
+         WHERE s.environment_id = ? AND s.name = ?`,
+      ).get(service.environmentId, targetName) as
+        | { name: string; state: ServiceState; desired: DesiredState; revision_id: string; private_alias_revision_id: string | null; spec_json: string }
+        | undefined;
+      if (!target || target.state !== "running" || target.desired !== "running")
+        throw new Error(`Service link ${alias} is unavailable`);
+      if (target.private_alias_revision_id !== target.revision_id)
+        throw new Error(`Service link ${alias} requires a target redeploy`);
+      const targetSpec = parseSpec(target.spec_json);
+      if (targetSpec.kind !== "web" || targetSpec.port === undefined || !internalServiceNamePattern.test(target.name))
+        throw new Error(`Service link ${alias} is unavailable`);
+      values[alias] = `http://${target.name}.knotplane.internal:${targetSpec.port}`;
+    }
+    return values;
+  }
+  private validateLinkedDependants(current: ServiceRow, replacement: ServiceSpec): void {
+    if (current.spec.kind === replacement.kind && current.spec.port === replacement.port) return;
+    const rows = this.db.prepare(
+      `SELECT r.spec_json FROM services s JOIN revisions r ON r.id = s.revision_id
+       WHERE s.environment_id = ? AND s.id <> ?`,
+    ).all(current.environmentId, current.id) as Array<{ spec_json: string }>;
+    if (rows.some((row) => Object.values(parseSpec(row.spec_json).links ?? {}).includes(current.name)))
+      throw new Error("A linked service endpoint cannot change until dependant links are removed");
   }
   private ensureDomainsAvailable(
     domains: string[],
@@ -801,6 +916,9 @@ function sourceImage(spec: ServiceSpec): string {
     ? spec.source.image
     : `git:${spec.source.url}`;
 }
+function isPrivateServiceName(value: string): boolean {
+  return internalServiceNamePattern.test(value);
+}
 function publicSpec(spec: ServiceSpec): ServiceSpec {
   return { ...spec, variables: {} };
 }
@@ -830,6 +948,7 @@ function parseSpec(serialized: string): ServiceSpec {
     domains: value.domains ?? [],
     variables: value.variables ?? {},
     bindings: value.bindings ?? {},
+    links: value.links ?? {},
     limits: value.limits ?? {},
   };
 }

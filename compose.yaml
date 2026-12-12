@@ -4,26 +4,27 @@ services:
   control:
     build:
       context: .
-    image: knotplane/control:local
+    image: ${KNOTPLANE_CONTROL_IMAGE:-knotplane/control:local}
     command: ["node", "src/control/main.ts"]
     environment:
       HOST: 0.0.0.0
       PORT: "4310"
       DATA_DIR: /data
       AGENT_SOCKET: /run/knotplane/agent.sock
+      KNOTPLANE_HTTPS_PORT: ${KNOTPLANE_HTTPS_PORT:-8443}
     volumes:
       - knotplane-data:/data
       - knotplane-agent:/run/knotplane
     networks:
       - management
     ports:
-      - "${KNOTPLANE_ADMIN_BIND:-127.0.0.1}:4310:4310"
+      - "${KNOTPLANE_ADMIN_BIND:-127.0.0.1}:${KNOTPLANE_ADMIN_PORT:-4310}:4310"
     restart: unless-stopped
 
   agent:
     build:
       context: .
-    image: knotplane/control:local
+    image: ${KNOTPLANE_CONTROL_IMAGE:-knotplane/control:local}
     command: ["node", "src/agent/main.ts"]
     environment:
       DATA_DIR: /run/knotplane

@@ -7,6 +7,7 @@ import {
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { resolveReferences, validateReferences } from "./references.ts";
 
 export type ResourceType = "postgresql" | "valkey";
 export type ResourceState =
@@ -148,7 +149,8 @@ export class SecretVault {
 
 export class ResourceStore {
   private readonly db: DatabaseSync;
-  private readonly vault: SecretVault;
+  /** Internal use by durable intent stores. Never expose encrypted plaintext through API state. */
+  readonly vault: SecretVault;
 
   constructor(db: DatabaseSync, dataDir = ".data") {
     this.db = db;
@@ -216,7 +218,7 @@ export class ResourceStore {
     const revisionId = randomUUID();
     const now = Date.now();
     const credentials = this.credentialsFor(resourceId);
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_resource_mutation");
     try {
       this.db
         .prepare(
@@ -233,9 +235,9 @@ export class ResourceStore {
           "INSERT INTO resource_operations(id, resource_id, state, error, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, 'queued', NULL, 0, ?, ?, ?)",
         )
         .run(operationId, resourceId, now, now, now);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_resource_mutation");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_resource_mutation; RELEASE SAVEPOINT knotplane_resource_mutation");
       throw error;
     }
     return { resourceId, operationId };
@@ -264,7 +266,7 @@ export class ResourceStore {
     result: { containerId: string | null; state: "running" | "stopped" },
   ): void {
     const now = Date.now();
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_resource_mutation");
     try {
       this.db
         .prepare(
@@ -276,9 +278,9 @@ export class ResourceStore {
         result.state,
         result.containerId,
       );
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_resource_mutation");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_resource_mutation; RELEASE SAVEPOINT knotplane_resource_mutation");
       throw error;
     }
   }
@@ -288,7 +290,7 @@ export class ResourceStore {
     const retry = attempts < 3;
     const now = Date.now();
     const error = message.slice(0, 800);
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT knotplane_resource_mutation");
     try {
       this.db
         .prepare(
@@ -306,9 +308,9 @@ export class ResourceStore {
           "UPDATE resources SET state = ?, last_error = ?, updated_at = ? WHERE id = ?",
         )
         .run(retry ? "pending" : "failed", error, now, operation.resourceId);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE SAVEPOINT knotplane_resource_mutation");
     } catch (failure) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_resource_mutation; RELEASE SAVEPOINT knotplane_resource_mutation");
       throw failure;
     }
   }
@@ -330,21 +332,63 @@ export class ResourceStore {
       ).map((item) => item.resource_id),
     );
     const resources = this.db
-      .prepare("SELECT id FROM resources")
-      .all() as Array<{ id: string }>;
+      .prepare("SELECT id, desired FROM resources")
+      .all() as Array<{ id: string; desired: "running" | "stopped" }>;
     for (const resource of resources) {
       if (active.has(resource.id)) continue;
       const operationId = randomUUID();
       this.db
         .prepare(
-          "UPDATE resources SET state = 'pending', updated_at = ? WHERE id = ?",
+          "UPDATE resources SET state = ?, updated_at = ? WHERE id = ?",
         )
-        .run(now, resource.id);
+        .run(resource.desired === "running" ? "pending" : "stopped", now, resource.id);
       this.db
         .prepare(
           "INSERT INTO resource_operations(id, resource_id, state, error, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, 'queued', NULL, 0, ?, ?, ?)",
         )
         .run(operationId, resource.id, now, now, now);
+    }
+  }
+
+  stopResource(resourceId: string): string {
+    const resource = this.resourceRuntime(resourceId);
+    if (!resource) throw new Error("Resource not found");
+    const operationId = randomUUID();
+    const now = Date.now();
+    this.db.exec("SAVEPOINT knotplane_resource_mutation");
+    try {
+      this.db.prepare(
+        "UPDATE resources SET desired = 'stopped', state = 'pending', last_error = NULL, updated_at = ? WHERE id = ?",
+      ).run(now, resourceId);
+      this.db.prepare(
+        "INSERT INTO resource_operations(id, resource_id, state, error, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, 'queued', NULL, 0, ?, ?, ?)",
+      ).run(operationId, resourceId, now, now, now);
+      this.db.exec("RELEASE SAVEPOINT knotplane_resource_mutation");
+      return operationId;
+    } catch (error) {
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_resource_mutation; RELEASE SAVEPOINT knotplane_resource_mutation");
+      throw error;
+    }
+  }
+
+  retryResource(resourceId: string): string {
+    const resource = this.resourceRuntime(resourceId);
+    if (!resource) throw new Error("Resource not found");
+    const operationId = randomUUID();
+    const now = Date.now();
+    this.db.exec("SAVEPOINT knotplane_resource_mutation");
+    try {
+      this.db.prepare(
+        "UPDATE resources SET state = ?, last_error = NULL, updated_at = ? WHERE id = ?",
+      ).run(resource.desired === "running" ? "pending" : "stopped", now, resourceId);
+      this.db.prepare(
+        "INSERT INTO resource_operations(id, resource_id, state, error, attempts, next_attempt_at, created_at, updated_at) VALUES (?, ?, 'queued', NULL, 0, ?, ?, ?)",
+      ).run(operationId, resourceId, now, now, now);
+      this.db.exec("RELEASE SAVEPOINT knotplane_resource_mutation");
+      return operationId;
+    } catch (error) {
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_resource_mutation; RELEASE SAVEPOINT knotplane_resource_mutation");
+      throw error;
     }
   }
 
@@ -430,6 +474,7 @@ export class ResourceStore {
     const validatedVariables = parseSecretRecord(variables, "variables");
     const bindingEntries = parseSecretRecord(bindings, "bindings");
     validateRuntimeNames(validatedVariables, bindingEntries);
+    validateReferences(validatedVariables, bindingEntries);
     for (const resourceId of Object.values(bindingEntries)) {
       const resource = this.db
         .prepare("SELECT 1 FROM resources WHERE id = ? AND environment_id = ?")
@@ -460,6 +505,7 @@ export class ResourceStore {
     const validatedVariables = parseSecretRecord(variables, "variables");
     const bindingEntries = this.validatedBindings(environmentId, bindings);
     validateRuntimeNames(validatedVariables, bindingEntries);
+    validateReferences(validatedVariables, bindingEntries);
     this.db
       .prepare(
         `INSERT INTO revision_runtime_specs(revision_id, encrypted_variables, bindings_json) VALUES (?, ?, ?)
@@ -492,6 +538,13 @@ export class ResourceStore {
     };
   }
 
+  revisionVariables(revisionId: string): Record<string, string> {
+    const spec = this.db.prepare(
+      "SELECT encrypted_variables FROM revision_runtime_specs WHERE revision_id = ?",
+    ).get(revisionId) as { encrypted_variables: string } | undefined;
+    return spec ? this.vault.decrypt<Record<string, string>>(spec.encrypted_variables) : {};
+  }
+
   redactionValues(revisionId: string, environmentId: string): string[] {
     const spec = this.db
       .prepare(
@@ -501,9 +554,8 @@ export class ResourceStore {
       | { encrypted_variables: string; bindings_json: string }
       | undefined;
     if (!spec) return [];
-    const values = Object.values(
-      this.vault.decrypt<Record<string, string>>(spec.encrypted_variables),
-    );
+    const variables = this.vault.decrypt<Record<string, string>>(spec.encrypted_variables);
+    const values = Object.values(variables);
     const bindings = JSON.parse(spec.bindings_json) as Record<string, string>;
     for (const resourceId of Object.values(bindings)) {
       const resource = this.resourceRuntime(resourceId);
@@ -520,6 +572,16 @@ export class ResourceStore {
       } catch {
         // Keep the exact generated URL in the redaction set if URL parsing changes.
       }
+    }
+    try {
+      const bindingUrls: Record<string, string> = {};
+      for (const [alias, resourceId] of Object.entries(bindings)) {
+        const resource = this.resourceRuntime(resourceId);
+        if (resource && resource.environmentId === environmentId) bindingUrls[alias] = this.connectionUrl(resource);
+      }
+      values.push(...Object.values(resolveReferences(variables, bindingUrls)));
+    } catch {
+      // Invalid historical values are still redacted in their stored form.
     }
     return [...new Set(values.filter((value) => value.length > 0))];
   }
@@ -544,7 +606,7 @@ export class ResourceStore {
       string
     >;
     const bindings: Record<string, ResourceType> = {};
-    const environment = { ...variables };
+    const bindingUrls: Record<string, string> = {};
     for (const [alias, resourceId] of Object.entries(requestedBindings)) {
       const resource = this.db
         .prepare(
@@ -555,8 +617,10 @@ export class ResourceStore {
       bindings[alias] = resource.type;
       const runtime = this.resourceRuntime(resourceId);
       if (!runtime) throw new Error(`Binding ${alias} is unavailable`);
-      environment[alias] = this.connectionUrl(runtime);
+      bindingUrls[alias] = this.connectionUrl(runtime);
     }
+    validateReferences(variables, requestedBindings);
+    const environment = { ...resolveReferences(variables, bindingUrls), ...bindingUrls };
     environment.KNOTPLANE_BINDINGS = JSON.stringify(bindings);
     return { variables, bindings, environment };
   }
@@ -605,7 +669,7 @@ export class ResourceStore {
       string
     >;
     const bindings: Record<string, ResourceType> = {};
-    const environment = { ...variables };
+    const bindingUrls: Record<string, string> = {};
     for (const [alias, resourceId] of Object.entries(requestedBindings)) {
       const resource = this.db
         .prepare(
@@ -616,8 +680,10 @@ export class ResourceStore {
       bindings[alias] = resource.type;
       const runtime = this.resourceRuntime(resourceId);
       if (!runtime) throw new Error(`Binding ${alias} is unavailable`);
-      environment[alias] = this.connectionUrl(runtime);
+      bindingUrls[alias] = this.connectionUrl(runtime);
     }
+    validateReferences(variables, requestedBindings);
+    const environment = { ...resolveReferences(variables, bindingUrls), ...bindingUrls };
     environment.KNOTPLANE_BINDINGS = JSON.stringify(bindings);
     return { variables, bindings, environment };
   }

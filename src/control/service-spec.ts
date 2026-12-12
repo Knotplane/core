@@ -1,0 +1,67 @@
+import type { ServiceSpec } from "./types.ts";
+import {
+  validateP0GitRef,
+  validateP0GitUrl,
+  validateP0ImageReference,
+  validateP0Subdirectory,
+} from "../source-validation.ts";
+
+const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+export function serviceSpec(body: Record<string, unknown>, logicalBindings = false): ServiceSpec | null {
+  const kind = body.kind === undefined ? "bot" : body.kind;
+  if (kind !== "web" && kind !== "bot") return null;
+  let image: string | undefined;
+  if (body.image !== undefined) {
+    try { image = validateP0ImageReference(body.image); } catch { return null; }
+  }
+  const gitValue = body.git;
+  const git = gitValue && typeof gitValue === "object" && !Array.isArray(gitValue) ? gitValue as Record<string, unknown> : null;
+  if ((body.image === undefined ? 0 : 1) + (body.git === undefined ? 0 : 1) !== 1 || (body.git !== undefined && !git)) return null;
+  let source: ServiceSpec["source"];
+  if (image) source = { kind: "image", image };
+  else {
+    try {
+      source = { kind: "git", url: validateP0GitUrl(git?.url), ...(validateP0GitRef(git?.ref) === undefined ? {} : { ref: validateP0GitRef(git?.ref) }), ...(validateP0Subdirectory(git?.subdirectory) === undefined ? {} : { subdirectory: validateP0Subdirectory(git?.subdirectory) }) };
+    } catch { return null; }
+  }
+  const port = body.port === undefined ? undefined : body.port;
+  if (port !== undefined && (!Number.isInteger(port) || (port as number) < 1 || (port as number) > 65_535)) return null;
+  if (kind === "web" && port === undefined) return null;
+  if (kind === "bot" && (port !== undefined || body.domains !== undefined)) return null;
+  const domains = body.domains === undefined ? [] : Array.isArray(body.domains) ? body.domains : null;
+  if (!domains || domains.length > 20) return null;
+  const validatedDomains = domains.map((domain) => typeof domain === "string" ? domain.toLowerCase() : "");
+  if (validatedDomains.some((domain) => !domainPattern.test(domain)) || new Set(validatedDomains).size !== validatedDomains.length) return null;
+  const variables = objectOfStrings(body.variables, 100, 8_192);
+  const bindings = objectOfStrings(body.bindings, 100, logicalBindings ? 63 : 36);
+  const links = body.links === undefined ? undefined : objectOfStrings(body.links, 100, 63);
+  if (!variables || !bindings || links === null || "KNOTPLANE_BINDINGS" in variables || "KNOTPLANE_BINDINGS" in bindings || (links && "KNOTPLANE_BINDINGS" in links) || Object.keys(bindings).some((name) => name in variables || Boolean(links && name in links)) || Object.keys(links ?? {}).some((name) => name in variables)) return null;
+  const validBinding = logicalBindings ? /^[a-z][a-z0-9-]{0,62}$/ : /^[0-9a-f-]{36}$/;
+  if (Object.values(bindings).some((id) => !validBinding.test(id))) return null;
+  if (links && Object.values(links).some((service) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(service))) return null;
+  const limitsValue = body.limits === undefined ? {} : body.limits;
+  if (!limitsValue || typeof limitsValue !== "object" || Array.isArray(limitsValue)) return null;
+  const limitsInput = limitsValue as Record<string, unknown>;
+  const limits: ServiceSpec["limits"] = {};
+  if (limitsInput.cpu !== undefined && (typeof limitsInput.cpu !== "number" || !Number.isFinite(limitsInput.cpu) || limitsInput.cpu <= 0 || limitsInput.cpu > 64)) return null;
+  if (limitsInput.memoryMB !== undefined && (!Number.isInteger(limitsInput.memoryMB) || (limitsInput.memoryMB as number) < 16 || (limitsInput.memoryMB as number) > 1_048_576)) return null;
+  if (limitsInput.pids !== undefined && (!Number.isInteger(limitsInput.pids) || (limitsInput.pids as number) < 16 || (limitsInput.pids as number) > 1_000_000)) return null;
+  if (typeof limitsInput.cpu === "number") limits.cpu = limitsInput.cpu;
+  if (typeof limitsInput.memoryMB === "number") limits.memoryMB = limitsInput.memoryMB;
+  if (typeof limitsInput.pids === "number") limits.pids = limitsInput.pids;
+  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, variables, bindings, ...(links === undefined ? {} : { links }), limits };
+}
+
+function objectOfStrings(value: unknown, maximumEntries: number, maximumLength: number): Record<string, string> | null {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const entries = Object.entries(value);
+  if (entries.length > maximumEntries) return null;
+  const output: Record<string, string> = {};
+  for (const [key, item] of entries) {
+    if (!/^[A-Z][A-Z0-9_]{0,62}$/.test(key) || typeof item !== "string" || item.length > maximumLength || item.includes("\0")) return null;
+    output[key] = item;
+  }
+  return output;
+}

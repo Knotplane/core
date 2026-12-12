@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { ResourceStore, SecretVault } from "../src/control/resources.ts";
+import { resolveReferences, validateReferences } from "../src/control/references.ts";
+import { Store } from "../src/control/store.ts";
 import {
   ResourceReconciler,
   validateResourceReconcileRequest,
@@ -314,6 +316,51 @@ test("revision runtime rejects reserved and overlapping names", () => {
     );
   } finally {
     db.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("resolves declared variable and binding references without evaluating code", () => {
+  const variables = {
+    API_URL: "https://api.example.test",
+    DATABASE_URL: "${{DB.DATABASE_URL}}",
+    DSN: "${{DATABASE_URL}}?application_name=worker",
+  };
+  validateReferences(variables, { DB: "resource-id" });
+  assert.deepEqual(resolveReferences(variables, { DB: "postgresql://safe" }), {
+    API_URL: "https://api.example.test",
+    DATABASE_URL: "postgresql://safe",
+    DSN: "postgresql://safe?application_name=worker",
+  });
+  assert.throws(
+    () => validateReferences({ BAD: "${{MISSING.URL}}" }, {}),
+    /declared binding/,
+  );
+  assert.throws(
+    () => validateReferences({ A: "${{B}}", B: "${{A}}" }, {}),
+    /cycle/,
+  );
+});
+
+test("production is protected and preview lifecycle metadata stays non-secret", () => {
+  const dir = mkdtempSync(join(tmpdir(), "knotplane-environment-test-"));
+  const store = new Store(dir);
+  try {
+    const project = store.createProject("app");
+    const production = store.createEnvironment(project.id, "production");
+    const preview = store.createEnvironment(project.id, "pr-42", {
+      sourceEnvironmentId: production.id,
+      expiresAt: Date.now() + 60_000,
+    });
+    assert.equal(production.protected, true);
+    assert.equal(preview.preview, true);
+    assert.equal(preview.protected, false);
+    store.markClosed(preview.id);
+    const saved = store.environment(preview.id);
+    assert.ok(saved?.closedAt);
+    assert.deepEqual(store.state().environments.map((item) => item.id).sort(), [preview.id, production.id].sort());
+  } finally {
+    store.close();
     rmSync(dir, { recursive: true });
   }
 });

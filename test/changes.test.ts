@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { Changes } from "../src/control/changes.ts";
+import { Store } from "../src/control/store.ts";
+
+function withChanges(run: (store: Store, changes: Changes) => void): void {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-changes-"));
+  const store = new Store(directory);
+  try { run(store, new Changes(store)); }
+  finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+}
+
+test("protected changes are sealed and bind approval to one stored declaration", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Change project");
+    const environment = store.createEnvironment(project.id, "production");
+    const change = changes.plan({ environmentId: environment.id, services: [{ name: "api", kind: "bot", image: "busybox:1.36", variables: { API_TOKEN: "sealed-test-value" } }] });
+    assert.equal(change.status, "awaiting_approval");
+    assert.throws(() => changes.act(change.id, "apply", change.specHash), /requires approval/);
+    assert.throws(() => changes.act(change.id, "approve", "wrong"), /specification has changed/);
+    assert.equal(changes.act(change.id, "approve", change.specHash).status, "approved");
+    assert.equal(readFileSync(join(store.dataDir, "control.sqlite")).includes(Buffer.from("sealed-test-value")), false);
+  }));
+
+test("service links are ordered with upstream web services first", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Link project");
+    const environment = store.createEnvironment(project.id, "development");
+    const change = changes.plan({
+      environmentId: environment.id,
+      services: [
+        { name: "frontend", kind: "web", image: "nginx:alpine", port: 80, links: { API_URL: "backend" } },
+        { name: "backend", kind: "web", image: "nginx:alpine", port: 3000 },
+      ],
+    });
+    const applied = changes.act(change.id, "apply", change.specHash);
+    assert.equal(applied.status, "applying");
+    const queued = applied.items.filter((item) => item.status === "queued");
+    assert.deepEqual(queued.map((item) => item.name), ["backend"]);
+    const operation = store.getOperation(queued[0].operationId!);
+    assert.ok(operation);
+    assert.equal(store.startOperation(operation.id), true);
+    store.completeOperation(operation, { containerId: "backend", state: "running" });
+    changes.tick();
+    const advanced = changes.get(change.id)!;
+    assert.deepEqual(advanced.items.filter((item) => item.status === "queued").map((item) => item.name), ["frontend"]);
+  }));
+
+test("cycles and cross-environment links do not enter an apply queue", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Cycle project");
+    const environment = store.createEnvironment(project.id, "development");
+    assert.throws(() => changes.plan({ environmentId: environment.id, services: [
+      { name: "one", kind: "web", image: "nginx:alpine", port: 80, links: { TWO_URL: "two" } },
+      { name: "two", kind: "web", image: "nginx:alpine", port: 80, links: { ONE_URL: "one" } },
+    ] }), /cycle/);
+    assert.doesNotThrow(() => changes.plan({ environmentId: environment.id, services: [{ name: "safe", kind: "bot", image: "busybox:1.36" }] }));
+  }));
+
+test("planning rejects invalid sources, duplicate names, replacement databases, and stale state", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Validation project");
+    const environment = store.createEnvironment(project.id, "development");
+    assert.throws(() => changes.plan({ environmentId: environment.id, services: [{ name: "bad", kind: "bot", image: "ALPINE" }] }), /invalid/);
+    assert.throws(() => changes.plan({ environmentId: environment.id, resources: [{ name: "db", type: "postgresql" }, { name: "db", type: "postgresql" }] }), /unique/);
+    const resource = store.resources.createResource(environment.id, "db", "postgresql");
+    assert.ok(resource.resourceId);
+    assert.throws(() => changes.plan({ environmentId: environment.id, resources: [{ name: "db", type: "valkey" }] }), /new resource name/);
+    const change = changes.plan({ environmentId: environment.id, services: [{ name: "api", kind: "bot", image: "busybox:1.36" }] });
+    store.createService(environment.id, "other", { source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: {}, limits: {} }, null);
+    assert.throws(() => changes.act(change.id, "apply", change.specHash), /conflicts/);
+  }));
+
+test("source-only sync derives an isolated preview without source domains or variables", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Preview project");
+    const source = store.createEnvironment(project.id, "development");
+    const preview = store.createEnvironment(project.id, "pr-9", { sourceEnvironmentId: source.id });
+    store.createService(source.id, "api", { source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 3000, domains: ["api.example.test"], variables: { PRIVATE: "source-only" }, bindings: {}, limits: {} }, null);
+    const change = changes.plan({ environmentId: preview.id, sourceEnvironmentId: source.id });
+    assert.equal(change.items.find((item) => item.name === "api")?.action, "create");
+    const raw = store.vault.decrypt<Record<string, unknown>>((store.db.prepare("SELECT encrypted_payload FROM changes WHERE id = ?").get(change.id) as { encrypted_payload: string }).encrypted_payload);
+    const api = (raw.services as Array<Record<string, unknown>>)[0];
+    assert.deepEqual(api.domains, ["pr-" + preview.id.slice(0, 8) + "-api.localhost"]);
+    assert.equal(Object.hasOwn(api, "variables"), false);
+  }));
+
+test("a settled failed operation can be retried with a fresh operation key", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Retry project");
+    const environment = store.createEnvironment(project.id, "development");
+    const change = changes.plan({ environmentId: environment.id, services: [{ name: "api", kind: "bot", image: "busybox:1.36" }] });
+    const applied = changes.act(change.id, "apply", change.specHash);
+    const first = applied.items[0].operationId!;
+    store.db.prepare("UPDATE operations SET state = 'failed', error = 'build failed' WHERE id = ?").run(first);
+    changes.tick();
+    const failed = changes.get(change.id)!;
+    assert.equal(failed.status, "partially_failed");
+    const retried = changes.act(change.id, "retry", change.specHash);
+    assert.equal(retried.status, "applying");
+    assert.notEqual(retried.items[0].operationId, first);
+  }));
+
+test("sync and Git-style updates preserve omitted production domains and sealed values", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Production sync");
+    const source = store.createEnvironment(project.id, "development");
+    const production = store.createEnvironment(project.id, "production");
+    const sourceSpec = { source: { kind: "image" as const, image: "busybox:1.36" }, kind: "web" as const, port: 3000, domains: ["dev.example.test"], variables: { TOKEN: "source-secret" }, bindings: {}, limits: {} };
+    const productionSpec = { ...sourceSpec, source: { kind: "image" as const, image: "busybox:1.35" }, domains: ["app.example.test"], variables: { TOKEN: "production-secret" } };
+    store.createService(source.id, "api", sourceSpec, null);
+    const target = store.createService(production.id, "api", productionSpec, null);
+    const sync = changes.plan({ environmentId: production.id, sourceEnvironmentId: source.id });
+    const approved = changes.act(sync.id, "approve", sync.specHash);
+    changes.act(approved.id, "apply", approved.specHash);
+    const service = store.state().services.find((item) => item.id === target.serviceId)!;
+    assert.deepEqual(service.domains, ["app.example.test"]);
+    assert.deepEqual(store.resources.revisionVariables(service.revisionId), { TOKEN: "production-secret" });
+    const gitChange = changes.plan({ environmentId: production.id, services: [{ name: "api", kind: "web", git: { url: "https://github.com/example/repo.git", ref: "abcdef1" }, port: 3000 }] });
+    const gitApproved = changes.act(gitChange.id, "approve", gitChange.specHash);
+    changes.act(gitApproved.id, "apply", gitApproved.specHash);
+    const afterGit = store.state().services.find((item) => item.id === target.serviceId)!;
+    assert.deepEqual(afterGit.domains, ["app.example.test"]);
+    assert.deepEqual(store.resources.revisionVariables(afterGit.revisionId), { TOKEN: "production-secret" });
+  }));
+
+test("expired and closed environments cannot be applied", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Expiry project");
+    const environment = store.createEnvironment(project.id, "development");
+    assert.throws(() => changes.preview({ sourceEnvironmentId: environment.id, name: "production" }), /non-production/);
+    const expired = changes.plan({ environmentId: environment.id, services: [{ name: "api", kind: "bot", image: "busybox:1.36" }] });
+    store.db.prepare("UPDATE changes SET expires_at = ? WHERE id = ?").run(Date.now() - 1, expired.id);
+    assert.throws(() => changes.act(expired.id, "apply", expired.specHash), /expired/);
+    const preview = store.createEnvironment(project.id, "pr-closed", { sourceEnvironmentId: environment.id });
+    const closed = changes.plan({ environmentId: preview.id, services: [{ name: "job", kind: "bot", image: "busybox:1.36" }] });
+    store.markClosed(preview.id);
+    assert.throws(() => changes.act(closed.id, "apply", closed.specHash), /closed/);
+  }));
+
+test("a failed Git preview rolls its environment creation back", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Preview rollback");
+    const source = store.createEnvironment(project.id, "development");
+    const before = store.state().environments.length;
+    assert.throws(() => changes.gitPreview(source.id, "pr-bad", "missing-service", "abcdef1"), /not found/);
+    assert.equal(store.state().environments.length, before);
+  }));
+
+test("sync can add a database and bind an existing target service after provisioning", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Resource sync");
+    const source = store.createEnvironment(project.id, "development");
+    const target = store.createEnvironment(project.id, "staging");
+    const sourceDb = store.resources.createResource(source.id, "db", "postgresql");
+    store.createService(source.id, "api", { source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: { DB: sourceDb.resourceId }, limits: {} }, null);
+    store.createService(target.id, "api", { source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: {}, limits: {} }, null);
+    const change = changes.plan({ environmentId: target.id, sourceEnvironmentId: source.id });
+    assert.ok(change.items.some((item) => item.kind === "resource" && item.action === "create"));
+    assert.ok(change.items.some((item) => item.kind === "service" && item.action === "update" && item.fields?.includes("bindings")));
+  }));
+
+test("a stale dependent stage and blocked upstream link become recoverable failures", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Stage freshness");
+    const environment = store.createEnvironment(project.id, "development");
+    const resource = store.resources.createResource(environment.id, "db", "postgresql");
+    const change = changes.plan({ environmentId: environment.id, resources: [{ name: "cache", type: "valkey" }], services: [{ name: "api", kind: "bot", image: "busybox:1.36", bindings: { DB: "db", CACHE: "cache" } }] });
+    const applied = changes.act(change.id, "apply", change.specHash);
+    store.createService(environment.id, "newer", { source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: {}, limits: {} }, null);
+    const resourceItem = applied.items.find((item) => item.kind === "resource")!;
+    assert.ok(resourceItem.operationId);
+    store.db.prepare("UPDATE resource_operations SET state = 'succeeded' WHERE id = ?").run(resourceItem.operationId);
+    changes.tick();
+    assert.equal(changes.get(change.id)?.status, "partially_failed");
+
+    const backend = store.createService(environment.id, "backend", { source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3000, domains: [], variables: {}, bindings: {}, limits: {} }, null);
+    store.setDesired(backend.serviceId, "stopped", null);
+    const blocked = changes.plan({ environmentId: environment.id, services: [{ name: "frontend", kind: "web", image: "busybox:1.36", port: 3000, links: { API_URL: "backend" } }] });
+    changes.act(blocked.id, "apply", blocked.specHash);
+    changes.tick();
+    assert.equal(changes.get(blocked.id)?.status, "partially_failed");
+  }));

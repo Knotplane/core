@@ -29,6 +29,8 @@ export type ReconcileRequest = {
   environmentId: string;
   serviceId: string;
   revisionId: string;
+  /** Stable, environment-local name for a web service. */
+  serviceName?: string;
   /** P0A compatibility. New callers use source.kind = image. */
   image?: string;
   source?: ServiceSource;
@@ -45,6 +47,7 @@ export type ReconcileResult = {
   state: DesiredState;
   image?: string;
   imageDigest?: string | null;
+  privateAlias?: boolean;
 };
 
 type DockerContainer = {
@@ -59,7 +62,7 @@ type DockerInspection = {
   Id: string;
   Config?: { Image?: string; Labels?: Record<string, string> };
   State?: { Running?: boolean; Health?: { Status?: string } };
-  NetworkSettings?: { Networks?: Record<string, { IPAddress?: string }> };
+  NetworkSettings?: { Networks?: Record<string, { IPAddress?: string; Aliases?: string[] }> };
 };
 
 const labelPrefix = "io.knotplane.";
@@ -69,6 +72,7 @@ const uuidPattern =
 const environmentKeyPattern = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const domainPattern =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const privateServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 function asObject(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -113,6 +117,10 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     throw new Error("web services require a port");
   }
   const domains = validateDomains(input.domains);
+  if (input.serviceName !== undefined &&
+    (typeof input.serviceName !== "string" || !privateServiceNamePattern.test(input.serviceName))) {
+    throw new Error("serviceName must be a lowercase DNS label");
+  }
   const env = validateEnvironment(input.env);
   const limits = validateLimits(input.limits);
   if (input.desired !== "running" && input.desired !== "stopped") {
@@ -454,6 +462,9 @@ export class Reconciler {
         state: "running",
         image: image.image,
         imageDigest: image.digest,
+        ...(request.kind === "web" && request.serviceName
+          ? { privateAlias: this.hasPrivateAlias(inspection, request) }
+          : {}),
       };
     } catch (error) {
       if (startedCandidate && container) {
@@ -491,6 +502,12 @@ export class Reconciler {
     return result.map((item) => item as DockerContainer).filter((container) =>
       serviceMatches(container.Labels, request)
     );
+  }
+
+  private hasPrivateAlias(inspection: DockerInspection, request: ReconcileRequest): boolean {
+    if (!request.serviceName) return false;
+    const aliases = inspection.NetworkSettings?.Networks?.[environmentNetworkName(request.environmentId)]?.Aliases;
+    return Array.isArray(aliases) && aliases.includes(`${request.serviceName}.knotplane.internal`);
   }
 
   private async inspectAndVerify(
@@ -639,7 +656,10 @@ export class Reconciler {
     );
     const endpoints: Record<string, { Aliases?: string[] }> = {
       [networkName]: request.kind === "web"
-        ? { Aliases: [revisionTarget(request.revisionId)] }
+        ? { Aliases: [
+          revisionTarget(request.revisionId),
+          ...(request.serviceName ? [`${request.serviceName}.knotplane.internal`] : []),
+        ] }
         : {},
     };
     try {

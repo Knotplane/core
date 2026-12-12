@@ -42,6 +42,55 @@ Web サービスでは `port`、`domains`、環境変数、resource binding、CP
 にだけ接続でき、接続情報はサービス実行時に注入されます。画面/API の state
 には値そのものを返さず、変数名だけを表示します。
 
+## アプリケーション構成と Bindings
+
+Knotplane はVMやIPを設定する代わりに、Project内のアプリケーション構成を
+管理します。CanvasではFrontend、Backend、PostgreSQL、Valkeyをノードとして
+置き、同じEnvironment内でBindingを選びます。サービス間のBindingは実行時に
+内部URLへ解決されるので、アプリケーション側は `BACKEND` を読むだけです。
+
+```json
+{
+  "resources": {
+    "DB": { "type": "postgresql", "name": "db" },
+    "CACHE": { "type": "valkey", "name": "cache" }
+  },
+  "services": {
+    "backend": {
+      "kind": "web",
+      "image": "knotplane-counter:local",
+      "port": 3000,
+      "bindings": { "DB": "DB", "CACHE": "CACHE" }
+    },
+    "frontend": {
+      "kind": "web",
+      "image": "my-frontend:local",
+      "port": 3000,
+      "bindings": { "BACKEND": { "service": "backend" } }
+    }
+  }
+}
+```
+
+上の設定をCLIで適用すると、Frontendには `BACKEND` として
+`http://backend.knotplane.internal:3000` が渡されます。IPや接続情報をコピー
+する必要はありません。HTTPリクエストの実装はアプリケーション側で行います。
+PostgreSQLとValkeyは同じBinding欄で指定しますが、接続URLと資格情報は画面・API・
+CLIには返りません。サービス名は小文字のDNS安全な名前にし、接続先は同一
+EnvironmentのWebサービスに限られます。既にP0で起動済みのWebサービスを接続先に
+使う場合は、一度再デプロイして内部DNS別名を付けてください。
+
+`production` と `prod` は保護されます。CanvasまたはCLIの変更内容を確認して
+承認すると適用されます。Previewは本番の構成を独立したResourceとDomainへ複製し、
+本番のDBデータ・Secret値・Domainをコピーしません。Previewを閉じるとWorkloadと
+公開ルートを停止しますが、永続データは削除しません。
+
+GitHub連携では指定ブランチのpushを自動デプロイし、同一リポジトリのPRにPreviewを
+作れます。Webhookの登録と署名、ローカル環境を公開Webhookから到達可能にする方法は
+[GitHub連携ガイド](docs/github.md)を参照してください。ローカルの `127.0.0.1` は
+GitHubから到達できないため、公開URLまたはトンネルを用意するまで実際のWebhookは
+配信されません。
+
 デモサービスは `knotplane-demo:local`、port `3000`、`/health` で動作します。Web
 として `port: 3000` を指定し、`demo.localhost` のような `.localhost` domain
 を割り当てた場合は `https://demo.localhost:8443/health` で確認できます。
@@ -127,3 +176,28 @@ inventory
 PostgreSQL/Valkey の実 I/O と再起動後の永続化、自己署名 HTTPS、Bot
 の停止/開始、デプロイ/ロールバック、環境越境 binding の拒否、control/agent
 再起動後の重複なしを検証します。
+
+P1Aのアプリケーション構成テストは、保護環境の承認、`Frontend → Backend → DB/KV`
+のBinding、Previewの独立データ、Preview closeを確認します。先にカウンター
+イメージを `sdk` checkout から作ります。ControlとAgentを更新するときは、同じ
+イメージを同時に二重ビルドしないように `build` と `up --no-build` を分けます。
+
+```bash
+cd ../sdk
+docker build -f examples/counter/Dockerfile -t knotplane-counter:local .
+
+cd ../core
+credential_dir=$(mktemp -d)
+chmod 700 "$credential_dir"
+docker compose -p knotplane-e2e-p1a build control
+docker compose -p knotplane-e2e-p1a up -d --no-build
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
+KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
+KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
+node test/e2e/p1a.mjs
+```
+
+既定のHTTPSポートは `8443` です。検証用Composeで別ポートを使う場合は
+`KNOTPLANE_E2E_HTTPS_PORT` と `KNOTPLANE_E2E_URL` にそのポートを渡します。
+このテストもデータを削除しません。

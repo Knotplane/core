@@ -29,7 +29,7 @@ export class Reconciler {
             error instanceof Error
               ? error.message
               : "Runtime bindings are unavailable";
-          if (/^Binding .+ is unavailable$/.test(message)) {
+          if (/^(Binding|Service link) .+ is unavailable$/.test(message)) {
             this.store.deferOperation(operation, message);
             return;
           }
@@ -48,6 +48,7 @@ export class Reconciler {
           environmentId: service.environmentId,
           serviceId: service.id,
           revisionId: service.revisionId,
+          ...(isPrivateServiceName(service.name) ? { serviceName: service.name } : {}),
           source: service.spec.source,
           kind: service.spec.kind,
           ...(service.spec.port === undefined
@@ -81,4 +82,8 @@ export class Reconciler {
     timer.unref();
     return () => clearInterval(timer);
   }
+}
+
+function isPrivateServiceName(value: string): boolean {
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
 }

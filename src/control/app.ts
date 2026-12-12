@@ -13,13 +13,10 @@ import type { Reconciler } from "./reconciler.ts";
 import type { ResourceReconciler } from "./resource-reconciler.ts";
 import type { Store } from "./store.ts";
 import type { ResourceStore, ResourceType } from "./resources.ts";
-import type { DesiredState, ServiceSpec } from "./types.ts";
-import {
-  validateP0GitRef,
-  validateP0GitUrl,
-  validateP0ImageReference,
-  validateP0Subdirectory,
-} from "../source-validation.ts";
+import type { DesiredState } from "./types.ts";
+import { serviceSpec } from "./service-spec.ts";
+import { Changes } from "./changes.ts";
+import { GitHub } from "./github.ts";
 
 interface AppDependencies {
   store: Store;
@@ -29,11 +26,11 @@ interface AppDependencies {
   sessionTtlMs: number;
   resources: ResourceStore;
   resourceReconciler: ResourceReconciler;
+  changes?: Changes;
+  github?: GitHub;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
-const domainPattern =
-  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const rateLimits = new Map<string, { count: number; resetAt: number }>();
 
 function error(message: string, status = 400): Response {
@@ -88,158 +85,23 @@ function requireAuth(request: Request, store: Store): Response | null {
     ? null
     : error("Authentication required", 401);
 }
-function serviceSpec(body: Record<string, unknown>): ServiceSpec | null {
-  const kind = body.kind === undefined ? "bot" : body.kind;
-  if (kind !== "web" && kind !== "bot") return null;
-  let image: string | undefined;
-  if (body.image !== undefined) {
-    try {
-      image = validateP0ImageReference(body.image);
-    } catch {
-      return null;
-    }
+
+function directWriteDenied(store: Store, environmentId: string): Response | null {
+  const environment = store.state().environments.find((item) => item.id === environmentId);
+  if (!environment) return error("Environment not found", 404);
+  const protectedEnvironment = "protected" in environment && environment.protected;
+  const closed = "closedAt" in environment && environment.closedAt !== null;
+  const expired = "expiresAt" in environment && environment.expiresAt !== null && environment.expiresAt <= Date.now();
+  if (protectedEnvironment || closed || expired) {
+    return error("This environment accepts changes through an approved change set", 409);
   }
-  const gitValue = body.git;
-  const git =
-    gitValue && typeof gitValue === "object" && !Array.isArray(gitValue)
-      ? (gitValue as Record<string, unknown>)
-      : null;
-  if (
-    (body.image === undefined ? 0 : 1) + (body.git === undefined ? 0 : 1) !== 1
-  ) {
-    return null;
-  }
-  if (body.git !== undefined && !git) return null;
-  let source: ServiceSpec["source"];
-  if (image) source = { kind: "image", image };
-  else {
-    try {
-      const url = validateP0GitUrl(git?.url);
-      const ref = validateP0GitRef(git?.ref);
-      const subdirectory = validateP0Subdirectory(git?.subdirectory);
-      source = {
-        kind: "git",
-        url,
-        ...(ref === undefined ? {} : { ref }),
-        ...(subdirectory === undefined ? {} : { subdirectory }),
-      };
-    } catch {
-      return null;
-    }
-  }
-  const port = body.port === undefined ? undefined : body.port;
-  if (
-    port !== undefined &&
-    (!Number.isInteger(port) ||
-      (port as number) < 1 ||
-      (port as number) > 65_535)
-  ) {
-    return null;
-  }
-  if (kind === "web" && port === undefined) return null;
-  if (kind === "bot" && (port !== undefined || body.domains !== undefined)) {
-    return null;
-  }
-  const domains = body.domains === undefined
-    ? []
-    : Array.isArray(body.domains)
-    ? body.domains
-    : null;
-  if (!domains || domains.length > 20) return null;
-  const validatedDomains = domains.map((domain) =>
-    typeof domain === "string" ? domain.toLowerCase() : ""
-  );
-  if (
-    validatedDomains.some((domain) => !domainPattern.test(domain)) ||
-    new Set(validatedDomains).size !== validatedDomains.length
-  ) {
-    return null;
-  }
-  const variables = objectOfStrings(body.variables, 100, 8_192);
-  const bindings = objectOfStrings(body.bindings, 100, 36);
-  if (!variables || !bindings) return null;
-  if (
-    "KNOTPLANE_BINDINGS" in variables ||
-    "KNOTPLANE_BINDINGS" in bindings ||
-    Object.keys(bindings).some((name) => name in variables)
-  ) {
-    return null;
-  }
-  if (Object.values(bindings).some((id) => !/^[0-9a-f-]{36}$/.test(id))) {
-    return null;
-  }
-  const limitsValue = body.limits === undefined ? {} : body.limits;
-  if (
-    !limitsValue ||
-    typeof limitsValue !== "object" ||
-    Array.isArray(limitsValue)
-  ) {
-    return null;
-  }
-  const limitsInput = limitsValue as Record<string, unknown>;
-  const limits: ServiceSpec["limits"] = {};
-  if (
-    limitsInput.cpu !== undefined &&
-    (typeof limitsInput.cpu !== "number" ||
-      !Number.isFinite(limitsInput.cpu) ||
-      limitsInput.cpu <= 0 ||
-      limitsInput.cpu > 64)
-  ) {
-    return null;
-  }
-  if (
-    limitsInput.memoryMB !== undefined &&
-    (!Number.isInteger(limitsInput.memoryMB) ||
-      (limitsInput.memoryMB as number) < 16 ||
-      (limitsInput.memoryMB as number) > 1_048_576)
-  ) {
-    return null;
-  }
-  if (
-    limitsInput.pids !== undefined &&
-    (!Number.isInteger(limitsInput.pids) ||
-      (limitsInput.pids as number) < 16 ||
-      (limitsInput.pids as number) > 1_000_000)
-  ) {
-    return null;
-  }
-  if (typeof limitsInput.cpu === "number") limits.cpu = limitsInput.cpu;
-  if (typeof limitsInput.memoryMB === "number") {
-    limits.memoryMB = limitsInput.memoryMB;
-  }
-  if (typeof limitsInput.pids === "number") limits.pids = limitsInput.pids;
-  return {
-    source,
-    kind,
-    ...(port === undefined ? {} : { port: port as number }),
-    domains: validatedDomains,
-    variables,
-    bindings,
-    limits,
-  };
+  return null;
 }
-function objectOfStrings(
-  value: unknown,
-  maximumEntries: number,
-  maximumLength: number,
-): Record<string, string> | null {
-  if (value === undefined) return {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const entries = Object.entries(value);
-  if (entries.length > maximumEntries) return null;
-  const output: Record<string, string> = {};
-  for (const [key, item] of entries) {
-    if (
-      !/^[A-Z][A-Z0-9_]{0,62}$/.test(key) ||
-      typeof item !== "string" ||
-      item.length > maximumLength ||
-      item.includes("\0")
-    ) {
-      return null;
-    }
-    output[key] = item;
-  }
-  return output;
+
+function serviceDirectWriteDenied(store: Store, serviceId: string): Response | null {
+  const service = store.state().services.find((item) => item.id === serviceId);
+  if (!service) return error("Service not found", 404);
+  return directWriteDenied(store, service.environmentId);
 }
 async function asset(
   publicDir: string,
@@ -268,6 +130,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     resources,
     resourceReconciler,
   } = dependencies;
+  const changes = dependencies.changes ?? new Changes(store);
+  const github = dependencies.github ?? new GitHub(store, changes);
   const app = new Hono();
 
   app.get(
@@ -345,8 +209,11 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (denied) return denied;
     return context.json({
       agentOnline: await agent.healthy(),
+      localHttpsPort: Number.parseInt(process.env.KNOTPLANE_HTTPS_PORT ?? "8443", 10),
       ...store.state(),
       resources: resources.listResources(),
+      changes: changes.list(),
+      gitConnections: github.list(),
     });
   });
   app.post("/api/v1/projects", async (context) => {
@@ -381,7 +248,9 @@ export function createApp(dependencies: AppDependencies): Hono {
       return error("A projectId and environment name are required");
     }
     try {
-      return context.json(store.createEnvironment(projectId, name), 201);
+      return context.json(store.createEnvironment(projectId, name, {
+        protected: body?.protected === true,
+      }), 201);
     } catch (failure) {
       return error(
         failure instanceof Error
@@ -391,6 +260,86 @@ export function createApp(dependencies: AppDependencies): Hono {
       );
     }
   });
+  app.post("/api/v1/changes", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    try {
+      return context.json(changes.plan(body), 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not plan changes", 409);
+    }
+  });
+  app.get("/api/v1/changes/:id", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    const change = changes.get(context.req.param("id"));
+    return change ? context.json(change) : error("Change not found", 404);
+  });
+  app.post("/api/v1/changes/:id/:action", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const action = context.req.param("action");
+    if (!["approve", "reject", "apply", "retry", "discard"].includes(action)) return error("Unsupported change action", 404);
+    const body = await jsonBody(context.req.raw);
+    if (!body || typeof body.specHash !== "string") return error("A change specHash is required");
+    try {
+      return context.json(changes.act(context.req.param("id"), action, body.specHash));
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not update change", 409);
+    }
+  });
+  app.post("/api/v1/previews", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    try {
+      return context.json(changes.preview(body), 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not create preview", 409);
+    }
+  });
+  app.post("/api/v1/previews/:id/close", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    try {
+      changes.close(context.req.param("id"));
+      const environment = store.environment(context.req.param("id"));
+      return environment ? context.json(environment) : error("Preview not found", 404);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not close preview", 409);
+    }
+  });
+  app.post("/api/v1/git/connections", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    try {
+      return context.json(github.connect(body), 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not connect GitHub", 409);
+    }
+  });
+  app.post("/api/v1/git/connections/:id/disconnect", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    try {
+      github.disconnect(context.req.param("id"));
+      return context.body(null, 204);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not disconnect GitHub", 404);
+    }
+  });
+  app.post("/api/v1/webhooks/github/:id", (context) => github.webhook(context.req.param("id"), context.req.raw));
   app.post("/api/v1/services", async (context) => {
     const denied = requireAuth(context.req.raw, store);
     if (denied) return denied;
@@ -409,6 +358,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (!environmentId || !name || !spec) {
       return error("A valid service spec is required");
     }
+    const writeDenied = directWriteDenied(store, environmentId);
+    if (writeDenied) return writeDenied;
     const key = context.req.header("idempotency-key")?.slice(0, 128) ?? null;
     try {
       const result = store.createService(environmentId, name, spec, key);
@@ -443,6 +394,8 @@ export function createApp(dependencies: AppDependencies): Hono {
         "A valid environmentId, resource name and type are required",
       );
     }
+    const writeDenied = directWriteDenied(store, environmentId);
+    if (writeDenied) return writeDenied;
     try {
       const result = resources.createResource(
         environmentId,
@@ -470,6 +423,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (!body) return error("A JSON request body is required");
     const spec = serviceSpec(body);
     if (!spec) return error("A valid deployment spec is required");
+    const writeDenied = serviceDirectWriteDenied(store, context.req.param("id"));
+    if (writeDenied) return writeDenied;
     const key = context.req.header("idempotency-key")?.slice(0, 128) ?? null;
     try {
       const result = store.deploy(
@@ -478,6 +433,7 @@ export function createApp(dependencies: AppDependencies): Hono {
         key,
         body.variables === undefined,
         body.bindings === undefined,
+        body.links === undefined,
       );
       void reconciler.reconcileOne();
       return context.json(result, 202);
@@ -496,6 +452,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
     const key = context.req.header("idempotency-key")?.slice(0, 128) ?? null;
     try {
+      const writeDenied = serviceDirectWriteDenied(store, context.req.param("id"));
+      if (writeDenied) return writeDenied;
       const result = store.rollback(context.req.param("id"), key);
       void reconciler.reconcileOne();
       return context.json(result, 202);
@@ -543,6 +501,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (desired !== "running" && desired !== "stopped") {
       return error("desired must be running or stopped");
     }
+    const writeDenied = serviceDirectWriteDenied(store, context.req.param("id"));
+    if (writeDenied) return writeDenied;
     const key = context.req.header("idempotency-key")?.slice(0, 128) ?? null;
     try {
       const result = store.setDesired(
