@@ -1,0 +1,152 @@
+import { request } from "node:http";
+import type { DesiredState, ServiceSpec } from "./types.ts";
+import type { ResourceCredentials, ResourceType } from "./resources.ts";
+
+interface ReconcileInput {
+  instanceId: string;
+  projectId: string;
+  environmentId: string;
+  serviceId: string;
+  revisionId: string;
+  source: ServiceSpec["source"];
+  kind: ServiceSpec["kind"];
+  port?: number;
+  domains: string[];
+  env: Record<string, string>;
+  limits: ServiceSpec["limits"];
+  desired: DesiredState;
+}
+
+interface ReconcileResult {
+  containerId: string | null;
+  state: "running" | "stopped";
+}
+interface ResourceReconcileInput {
+  instanceId: string;
+  projectId: string;
+  environmentId: string;
+  resourceId: string;
+  revisionId: string;
+  type: ResourceType;
+  name: string;
+  credentials: ResourceCredentials;
+  desired: DesiredState;
+}
+
+function unixRequest<T>(
+  socketPath: string,
+  method: string,
+  path: string,
+  body: unknown,
+  timeoutMs: number,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const encoded = body === undefined ? undefined : JSON.stringify(body);
+    const req = request(
+      {
+        socketPath,
+        method,
+        path,
+        headers: encoded
+          ? {
+              "content-type": "application/json",
+              "content-length": String(Buffer.byteLength(encoded)),
+            }
+          : undefined,
+        timeout: timeoutMs,
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let parsed: unknown;
+          try {
+            parsed = text ? JSON.parse(text) : {};
+          } catch {
+            reject(new Error("Agent returned invalid JSON"));
+            return;
+          }
+          if ((response.statusCode ?? 500) >= 300) {
+            const message =
+              typeof parsed === "object" && parsed && "error" in parsed
+                ? String((parsed as { error: unknown }).error)
+                : `Agent returned HTTP ${response.statusCode}`;
+            reject(new Error(message));
+            return;
+          }
+          resolve(parsed as T);
+        });
+      },
+    );
+    req.once("timeout", () =>
+      req.destroy(new Error("Agent request timed out")),
+    );
+    req.once("error", reject);
+    if (encoded) req.write(encoded);
+    req.end();
+  });
+}
+
+export class AgentClient {
+  private readonly socketPath: string;
+  private readonly timeoutMs: number;
+  constructor(socketPath: string, timeoutMs: number) {
+    this.socketPath = socketPath;
+    this.timeoutMs = timeoutMs;
+  }
+  async healthy(): Promise<boolean> {
+    try {
+      await unixRequest<{ ok: boolean }>(
+        this.socketPath,
+        "GET",
+        "/health",
+        undefined,
+        this.timeoutMs,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  reconcile(input: ReconcileInput): Promise<ReconcileResult> {
+    return unixRequest<ReconcileResult>(
+      this.socketPath,
+      "POST",
+      "/reconcile",
+      input,
+      this.timeoutMs,
+    );
+  }
+  reconcileResource(input: ResourceReconcileInput): Promise<ReconcileResult> {
+    return unixRequest<ReconcileResult>(
+      this.socketPath,
+      "POST",
+      "/resources/reconcile",
+      input,
+      this.timeoutMs,
+    );
+  }
+  logs(input: {
+    instanceId: string;
+    projectId: string;
+    environmentId: string;
+    serviceId: string;
+    tail: number;
+  }): Promise<{ logs: string }> {
+    const query = new URLSearchParams({
+      instanceId: input.instanceId,
+      projectId: input.projectId,
+      environmentId: input.environmentId,
+      serviceId: input.serviceId,
+      tail: String(input.tail),
+    });
+    return unixRequest<{ logs: string }>(
+      this.socketPath,
+      "GET",
+      `/logs?${query}`,
+      undefined,
+      this.timeoutMs,
+    );
+  }
+}

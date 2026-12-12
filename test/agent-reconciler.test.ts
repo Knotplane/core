@@ -1,0 +1,429 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { DockerResponse, DockerTransport } from "../src/agent/docker.ts";
+import {
+  Reconciler,
+  type ReconcileRequest,
+  validateReconcileRequest,
+} from "../src/agent/reconciler.ts";
+
+const request: ReconcileRequest = {
+  instanceId: "2badd766-fef1-4ce6-b15b-d90afe6a37ab",
+  projectId: "a6bc9f77-c9fd-45d3-b340-68b3d1d68dc8",
+  environmentId: "d2b20f4c-72f1-48b1-b1c7-e8a2bc2a2c61",
+  serviceId: "cc641b9a-d1b1-4ec5-9f7c-5b63e5422af8",
+  revisionId: "b3f3e7b5-412e-4be3-bc3b-15ccb96288a4",
+  image: "busybox:1.36",
+  desired: "running",
+};
+
+type Container = {
+  id: string;
+  labels: Record<string, string>;
+  image: string;
+  running: boolean;
+  health?: "starting" | "healthy" | "unhealthy";
+};
+
+class FakeDocker implements DockerTransport {
+  readonly calls: Array<{ method: string; path: string; body: unknown }> = [];
+  readonly containers = new Map<string, Container>();
+  readonly networks = new Map<string, Record<string, string>>();
+  imagePresent = true;
+  conflictOnCreate = false;
+  ingressProbeFailures = 0;
+  failRevisionId: string | null = null;
+  private nextId = 1;
+  private nextExecId = 1;
+  private readonly execExitCodes = new Map<string, number>();
+
+  async request(
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<DockerResponse> {
+    this.calls.push({ method, path, body });
+    if (path === "/_ping") return { status: 200, body: "OK" };
+    if (path.startsWith("/containers/json")) {
+      if (
+        decodeURIComponent(path).includes("com.docker.compose.service=ingress")
+      ) {
+        return {
+          status: 200,
+          body: [{
+            Id: "ingress-1",
+            Labels: {
+              "com.docker.compose.service": "ingress",
+              "com.docker.compose.project": "test-project",
+            },
+          }],
+        };
+      }
+      return {
+        status: 200,
+        body: [...this.containers.values()].map((container) => ({
+          Id: container.id,
+          Labels: container.labels,
+          Image: container.image,
+          State: container.running ? "running" : "exited",
+        })),
+      };
+    }
+    if (path.startsWith("/images/")) {
+      return this.imagePresent
+        ? {
+          status: 200,
+          body: {
+            Id: "image-1",
+            RepoDigests: [
+              "busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
+          },
+        }
+        : { status: 404, body: { message: "No such image" } };
+    }
+    if (path.startsWith("/networks/") && method === "GET") {
+      const name = decodeURIComponent(path.slice("/networks/".length));
+      const labels = this.networks.get(name);
+      return labels
+        ? { status: 200, body: { Labels: labels } }
+        : { status: 404, body: { message: "not found" } };
+    }
+    if (path === "/networks/create" && method === "POST") {
+      const value = body as {
+        Name: string;
+        Labels: Record<string, string>;
+        Internal: boolean;
+      };
+      if (this.networks.has(value.Name)) {
+        return { status: 409, body: { message: "already exists" } };
+      }
+      assert.equal(value.Internal, false);
+      this.networks.set(value.Name, value.Labels);
+      return { status: 201, body: { Id: value.Name } };
+    }
+    if (path.includes("/connect") && method === "POST") {
+      return { status: 200, body: {} };
+    }
+    if (path.startsWith("/containers/create") && method === "POST") {
+      if (this.conflictOnCreate) {
+        return { status: 409, body: { message: "name conflict" } };
+      }
+      const value = body as {
+        Image: string;
+        Labels: Record<string, string>;
+        HostConfig: { NetworkMode: string };
+      };
+      const id = `container-${this.nextId++}`;
+      const health =
+        value.Labels["io.knotplane.revision-id"] === this.failRevisionId
+          ? "unhealthy"
+          : undefined;
+      this.containers.set(id, {
+        id,
+        image: value.Image,
+        labels: value.Labels,
+        running: false,
+        health,
+      });
+      return { status: 201, body: { Id: id } };
+    }
+    if (path === "/containers/ingress-1/exec" && method === "POST") {
+      const execId = `exec-${this.nextExecId++}`;
+      this.execExitCodes.set(execId, this.ingressProbeFailures-- > 0 ? 1 : 0);
+      return { status: 201, body: { Id: execId } };
+    }
+    const execMatch = path.match(/^\/exec\/([^/]+)\/(start|json)$/);
+    if (execMatch) {
+      if (execMatch[2] === "start") return { status: 200, body: "" };
+      return {
+        status: 200,
+        body: { ExitCode: this.execExitCodes.get(execMatch[1]) ?? 1 },
+      };
+    }
+    const match = path.match(/^\/containers\/([^/]+)\/(json|start|stop)/);
+    if (match) {
+      const container = this.containers.get(decodeURIComponent(match[1]));
+      if (!container) return { status: 404, body: { message: "not found" } };
+      if (match[2] === "json") {
+        return {
+          status: 200,
+          body: {
+            Id: container.id,
+            Config: { Image: container.image, Labels: container.labels },
+            State: {
+              Running: container.running,
+              ...(container.health
+                ? { Health: { Status: container.health } }
+                : {}),
+            },
+          },
+        };
+      }
+      if (match[2] === "start") {
+        if (container.running) return { status: 304, body: {} };
+        container.running = true;
+        return { status: 204, body: "" };
+      }
+      if (!container.running) return { status: 304, body: {} };
+      container.running = false;
+      return { status: 204, body: "" };
+    }
+    return { status: 500, body: { message: `Unhandled ${method} ${path}` } };
+  }
+}
+
+test("reconciles a locally available image without exposing ports or mounts", async () => {
+  const docker = new FakeDocker();
+  const result = await new Reconciler(docker).reconcile(request);
+
+  assert.equal(result.containerId, "container-1");
+  assert.equal(result.state, "running");
+  const create = docker.calls.find((call) =>
+    call.path.startsWith("/containers/create")
+  );
+  assert.ok(create);
+  if (!create) throw new Error("Expected container creation request");
+  assert.deepEqual(create.body, {
+    Image: "busybox:1.36",
+    Labels: {
+      "io.knotplane.managed": "true",
+      "io.knotplane.instance-id": request.instanceId,
+      "io.knotplane.project-id": request.projectId,
+      "io.knotplane.environment-id": request.environmentId,
+      "io.knotplane.service-id": request.serviceId,
+      "io.knotplane.revision-id": request.revisionId,
+      "io.knotplane.image-id": "image-1",
+      "io.knotplane.image-digest":
+        "busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    },
+    HostConfig: { NetworkMode: `knotplane-env-${request.environmentId}` },
+    NetworkingConfig: {
+      EndpointsConfig: { [`knotplane-env-${request.environmentId}`]: {} },
+    },
+  });
+});
+
+test("a restart reconcile reuses the verified managed container", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  await reconciler.reconcile(request);
+  const firstCreateCount =
+    docker.calls.filter((call) => call.path.startsWith("/containers/create"))
+      .length;
+
+  const result = await reconciler.reconcile(request);
+  assert.equal(result.containerId, "container-1");
+  assert.equal(result.state, "running");
+  assert.equal(
+    docker.calls.filter((call) => call.path.startsWith("/containers/create"))
+      .length,
+    firstCreateCount,
+  );
+});
+
+test("concurrent retries share one service reconciliation", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  const first = reconciler.reconcile(request);
+  const second = reconciler.reconcile(request);
+
+  assert.equal(first, second);
+  await first;
+  assert.equal(
+    docker.calls.filter((call) => call.path.startsWith("/containers/create"))
+      .length,
+    1,
+  );
+});
+
+test("stopping keeps the managed container for later recovery", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  await reconciler.reconcile(request);
+
+  const result = await reconciler.reconcile({ ...request, desired: "stopped" });
+  assert.deepEqual(result, { containerId: "container-1", state: "stopped" });
+  assert.equal(docker.containers.get("container-1")?.running, false);
+});
+
+test("a desired-state revision may stop its service's prior container revision", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  await reconciler.reconcile(request);
+
+  const result = await reconciler.reconcile({
+    ...request,
+    desired: "stopped",
+    revisionId: "c9ad69e5-5609-4d29-a462-31436b2b9e2f",
+  });
+  assert.deepEqual(result, { containerId: "container-1", state: "stopped" });
+});
+
+test("refuses a conflicting Docker network and never creates an unmanaged container", async () => {
+  const docker = new FakeDocker();
+  docker.networks.set(`knotplane-env-${request.environmentId}`, {
+    "io.knotplane.managed": "false",
+  });
+
+  await assert.rejects(
+    new Reconciler(docker).reconcile(request),
+    /conflicting ownership labels/,
+  );
+  assert.equal(docker.containers.size, 0);
+});
+
+test("does not pull an unavailable image", async () => {
+  const docker = new FakeDocker();
+  docker.imagePresent = false;
+
+  await assert.rejects(
+    new Reconciler(docker).reconcile(request),
+    /No such image/,
+  );
+  assert.equal(
+    docker.calls.some((call) => call.path.includes("/images/create")),
+    false,
+  );
+});
+
+test("rejects dangerous request values before contacting Docker", () => {
+  assert.throws(
+    () => validateReconcileRequest({ ...request, image: "busybox; rm -rf /" }),
+    /local Docker image reference/,
+  );
+  assert.throws(
+    () => validateReconcileRequest({ ...request, serviceId: "not-a-uuid" }),
+    /serviceId must be a UUID/,
+  );
+  for (
+    const url of [
+      "git@github.com:acme/demo.git",
+      "https://github.com/acme/demo",
+      "https://github.com:8443/acme/demo.git",
+      "https://owner:token@github.com/acme/demo.git",
+      "https://github.com/acme/demo.git?ref=main",
+      "https://github.com/acme/demo.git#main",
+    ]
+  ) {
+    assert.throws(
+      () =>
+        validateReconcileRequest({
+          ...request,
+          image: undefined,
+          source: { kind: "git", url },
+          kind: "bot",
+        }),
+      /public HTTPS Git URL/,
+    );
+  }
+  assert.throws(
+    () =>
+      validateReconcileRequest({
+        ...request,
+        image: undefined,
+        source: {
+          kind: "git",
+          url: "https://github.com/acme/demo.git",
+          ref: "bad ref",
+        },
+        kind: "bot",
+      }),
+    /ref contains unsupported characters/,
+  );
+  assert.throws(
+    () =>
+      validateReconcileRequest({
+        ...request,
+        image: undefined,
+        source: {
+          kind: "git",
+          url: "https://github.com/acme/demo.git",
+          subdirectory: "../outside",
+        },
+        kind: "bot",
+      }),
+    /subdirectory must stay inside the repository/,
+  );
+  assert.throws(
+    () =>
+      validateReconcileRequest({
+        ...request,
+        source: { kind: "image", image: "busybox:1.36" },
+      }),
+    /source or a legacy image/,
+  );
+  assert.deepEqual(
+    validateReconcileRequest({
+      ...request,
+      image: undefined,
+      source: {
+        kind: "git",
+        url: "https://github.com/acme/demo.git",
+        ref: "main",
+        subdirectory: "apps/worker/",
+      },
+      kind: "bot",
+    }).source,
+    {
+      kind: "git",
+      url: "https://github.com/acme/demo.git",
+      ref: "main",
+      subdirectory: "apps/worker",
+    },
+  );
+});
+
+test("web readiness retries ingress TCP probes until the application accepts connections", async () => {
+  const docker = new FakeDocker();
+  docker.ingressProbeFailures = 2;
+  const previousProject = process.env.KNOTPLANE_COMPOSE_PROJECT;
+  process.env.KNOTPLANE_COMPOSE_PROJECT = "test-project";
+  try {
+    const result = await new Reconciler(docker).reconcile({
+      ...request,
+      image: undefined,
+      source: { kind: "image", image: "busybox:1.36" },
+      kind: "web",
+      port: 3000,
+      domains: [],
+    });
+    assert.equal(result.state, "running");
+    assert.equal(
+      docker.calls.filter((call) => call.path === "/containers/ingress-1/exec")
+        .length,
+      3,
+    );
+  } finally {
+    if (previousProject === undefined) {
+      delete process.env.KNOTPLANE_COMPOSE_PROJECT;
+    } else process.env.KNOTPLANE_COMPOSE_PROJECT = previousProject;
+  }
+});
+
+test("a failed bot revision stops its candidate and restores the prior bot", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  await reconciler.reconcile(request);
+  const failedRevision = "c9ad69e5-5609-4d29-a462-31436b2b9e2f";
+  docker.failRevisionId = failedRevision;
+
+  await assert.rejects(
+    reconciler.reconcile({ ...request, revisionId: failedRevision }),
+    /health check failed/,
+  );
+  assert.equal(docker.containers.get("container-1")?.running, true);
+  assert.equal(docker.containers.get("container-2")?.running, false);
+});
+
+test("a failed health check leaves an already-running applied revision in place", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  await reconciler.reconcile(request);
+  const applied = docker.containers.get("container-1");
+  if (!applied) throw new Error("Expected initial service container");
+  applied.health = "unhealthy";
+
+  await assert.rejects(reconciler.reconcile(request), /health check failed/);
+  assert.equal(applied.running, true);
+});

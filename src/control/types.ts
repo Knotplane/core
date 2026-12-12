@@ -1,0 +1,53 @@
+export type DesiredState = "running" | "stopped";
+export type ServiceState =
+  | "pending"
+  | "running"
+  | "stopped"
+  | "failed"
+  | "unknown";
+export type OperationState =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+export type ServiceKind = "web" | "bot";
+export type ServiceSource =
+  | { kind: "image"; image: string }
+  | { kind: "git"; url: string; ref?: string; subdirectory?: string };
+export interface ServiceSpec {
+  source: ServiceSource;
+  kind: ServiceKind;
+  port?: number;
+  domains: string[];
+  variables: Record<string, string>;
+  bindings: Record<string, string>;
+  limits: { cpu?: number; memoryMB?: number; pids?: number };
+}
+
+export interface ControlOptions {
+  dataDir: string;
+  agentSocket: string;
+  sessionTtlMs?: number;
+  agentTimeoutMs?: number;
+}
+
+export interface ServiceSummary {
+  id: string;
+  environmentId: string;
+  name: string;
+  image: string;
+  desired: DesiredState;
+  state: ServiceState;
+  containerId: string | null;
+  lastError: string | null;
+  operationId: string | null;
+  revisionId: string;
+  kind: ServiceKind;
+  port?: number;
+  domains: string[];
+  git: { url: string; ref?: string; subdirectory?: string } | null;
+  bindings: Record<string, string>;
+  limits: { cpu?: number; memoryMB?: number; pids?: number };
+  variableNames: string[];
+}

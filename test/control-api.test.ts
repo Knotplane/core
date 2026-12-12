@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createApp } from "../src/control/app.ts";
+import type { AgentClient } from "../src/control/agent-client.ts";
+import type { Reconciler } from "../src/control/reconciler.ts";
+import type { ResourceReconciler } from "../src/control/resource-reconciler.ts";
+import { Store } from "../src/control/store.ts";
+
+function jsonRequest(
+  path: string,
+  body: unknown,
+  cookie?: string,
+  key?: string,
+): Request {
+  return new Request(`http://control.test${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: "http://control.test",
+      ...(cookie ? { cookie } : {}),
+      ...(key ? { "idempotency-key": key } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+test("control API initializes, authenticates, queues services and hides variable values", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-api-"));
+  const store = new Store(directory);
+  const agent = {
+    healthy: async () => true,
+    logs: async () => ({ logs: "" }),
+  } as unknown as AgentClient;
+  const app = createApp({
+    store,
+    agent,
+    reconciler: {
+      reconcileOne: async () => undefined,
+    } as unknown as Reconciler,
+    resources: store.resources,
+    resourceReconciler: {
+      reconcileOne: async () => undefined,
+    } as unknown as ResourceReconciler,
+    publicDir: directory,
+    sessionTtlMs: 60_000,
+  });
+  try {
+    const setup = await app.request(
+      jsonRequest("/api/v1/setup", {
+        token: store.setupToken(),
+        password: "a safely long local password",
+      }),
+    );
+    assert.equal(setup.status, 201);
+    const cookie = setup.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(cookie);
+
+    const projectResponse = await app.request(
+      jsonRequest("/api/v1/projects", { name: "Example" }, cookie),
+    );
+    const project = (await projectResponse.json()) as { id: string };
+    const environmentResponse = await app.request(
+      jsonRequest(
+        "/api/v1/environments",
+        { projectId: project.id, name: "Production" },
+        cookie,
+      ),
+    );
+    const environment = (await environmentResponse.json()) as { id: string };
+    const service = {
+      environmentId: environment.id,
+      name: "worker",
+      image: "busybox:1.36",
+      variables: { API_TOKEN: "never-return-this" },
+    };
+    const first = await app.request(
+      jsonRequest("/api/v1/services", service, cookie, "create-worker"),
+    );
+    assert.equal(first.status, 202);
+    const replay = await app.request(
+      jsonRequest("/api/v1/services", service, cookie, "create-worker"),
+    );
+    assert.equal(replay.status, 202);
+    assert.deepEqual(await replay.json(), await first.clone().json());
+
+    const state = await app.request(
+      new Request("http://control.test/api/v1/state", { headers: { cookie } }),
+    );
+    const stateText = await state.text();
+    assert.ok(stateText.includes("API_TOKEN"));
+    assert.equal(stateText.includes("never-return-this"), false);
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("control rejects unsupported sources before creating a service or operation", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-source-api-"));
+  const store = new Store(directory);
+  const app = createApp({
+    store,
+    agent: {
+      healthy: async () => true,
+      logs: async () => ({ logs: "" }),
+    } as unknown as AgentClient,
+    reconciler: {
+      reconcileOne: async () => undefined,
+    } as unknown as Reconciler,
+    resources: store.resources,
+    resourceReconciler: {
+      reconcileOne: async () => undefined,
+    } as unknown as ResourceReconciler,
+    publicDir: directory,
+    sessionTtlMs: 60_000,
+  });
+  try {
+    const setup = await app.request(
+      jsonRequest("/api/v1/setup", {
+        token: store.setupToken(),
+        password: "a safely long local password",
+      }),
+    );
+    const cookie = setup.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(cookie);
+    const project = (await (
+      await app.request(
+        jsonRequest("/api/v1/projects", { name: "Sources" }, cookie),
+      )
+    ).json()) as { id: string };
+    const environment = (await (
+      await app.request(
+        jsonRequest(
+          "/api/v1/environments",
+          { projectId: project.id, name: "Production" },
+          cookie,
+        ),
+      )
+    ).json()) as { id: string };
+    const base = { environmentId: environment.id, name: "source-test" };
+    const badSpecs = [
+      { ...base, git: { url: "git@github.com:acme/demo.git" } },
+      { ...base, git: { url: "https://github.com/acme/demo" } },
+      { ...base, git: { url: "https://github.com:8443/acme/demo.git" } },
+      {
+        ...base,
+        git: { url: "https://owner:token@github.com/acme/demo.git" },
+      },
+      { ...base, git: { url: "https://github.com/acme/demo.git?ref=main" } },
+      { ...base, git: { url: "https://github.com/acme/demo.git#main" } },
+      {
+        ...base,
+        git: { url: "https://github.com/acme/demo.git", ref: "bad ref" },
+      },
+      {
+        ...base,
+        git: {
+          url: "https://github.com/acme/demo.git",
+          subdirectory: "../outside",
+        },
+      },
+      { ...base, image: "BusyBox:latest" },
+      {
+        ...base,
+        image: "busybox:1.36",
+        git: { url: "https://github.com/acme/demo.git" },
+      },
+      { ...base, image: "busybox:1.36", variables: { bad_name: "value" } },
+      {
+        ...base,
+        image: "busybox:1.36",
+        variables: { KNOTPLANE_BINDINGS: "value" },
+      },
+      {
+        ...base,
+        image: "busybox:1.36",
+        variables: { DB: "value" },
+        bindings: { DB: "cc641b9a-d1b1-4ec5-9f7c-5b63e5422af8" },
+      },
+    ];
+    for (const spec of badSpecs) {
+      const response = await app.request(
+        jsonRequest("/api/v1/services", spec, cookie),
+      );
+      assert.equal(response.status, 400);
+    }
+    assert.equal(store.state().services.length, 0);
+    assert.equal(
+      (store.db.prepare("SELECT COUNT(*) AS count FROM operations").get() as {
+        count: number;
+      }).count,
+      0,
+    );
+
+    const digest = "a".repeat(64);
+    const created = await app.request(
+      jsonRequest(
+        "/api/v1/services",
+        { ...base, image: `busybox@sha256:${digest}` },
+        cookie,
+        "valid-image",
+      ),
+    );
+    assert.equal(created.status, 202);
+    const createdBody = (await created.json()) as { serviceId: string };
+    const deployed = await app.request(
+      jsonRequest(
+        `/api/v1/services/${createdBody.serviceId}/deploy`,
+        {
+          git: {
+            url: "https://github.com/acme/demo.git",
+            ref: "main",
+            subdirectory: "apps/worker/",
+          },
+        },
+        cookie,
+        "valid-git",
+      ),
+    );
+    assert.equal(deployed.status, 202);
+    assert.equal(store.state().services.length, 1);
+    assert.equal(
+      (store.db.prepare("SELECT COUNT(*) AS count FROM operations").get() as {
+        count: number;
+      }).count,
+      2,
+    );
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

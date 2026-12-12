@@ -1,0 +1,84 @@
+import type { AgentClient } from "./agent-client.ts";
+import type { Store } from "./store.ts";
+
+export class Reconciler {
+  private active = false;
+  private readonly store: Store;
+  private readonly agent: AgentClient;
+  constructor(store: Store, agent: AgentClient) {
+    this.store = store;
+    this.agent = agent;
+  }
+  async reconcileOne(): Promise<void> {
+    if (this.active) return;
+    this.active = true;
+    try {
+      const operation = this.store.nextOperation();
+      if (!operation) return;
+      const service = this.store.serviceForOperation(operation);
+      if (!service) {
+        this.store.cancelOperation(operation);
+        return;
+      }
+      let environment: Record<string, string> = {};
+      if (service.desired === "running") {
+        try {
+          environment = this.store.runtimeFor(service);
+        } catch (error) {
+          const message =
+            error instanceof Error
+              ? error.message
+              : "Runtime bindings are unavailable";
+          if (/^Binding .+ is unavailable$/.test(message)) {
+            this.store.deferOperation(operation, message);
+            return;
+          }
+          this.store.failOperation(
+            operation,
+            this.store.redactSecretsForService(service.id, message),
+          );
+          return;
+        }
+      }
+      if (!this.store.startOperation(operation.id)) return;
+      try {
+        const result = await this.agent.reconcile({
+          instanceId: this.store.instanceId(),
+          projectId: service.projectId,
+          environmentId: service.environmentId,
+          serviceId: service.id,
+          revisionId: service.revisionId,
+          source: service.spec.source,
+          kind: service.spec.kind,
+          ...(service.spec.port === undefined
+            ? {}
+            : { port: service.spec.port }),
+          domains: service.spec.domains,
+          env: environment,
+          limits: service.spec.limits,
+          desired: service.desired,
+        });
+        this.store.completeOperation(operation, result);
+      } catch (error) {
+        this.store.failOperation(
+          operation,
+          this.store.redactSecretsForService(
+            service.id,
+            error instanceof Error
+              ? error.message.slice(0, 800)
+              : "Agent reconciliation failed",
+          ),
+        );
+      }
+    } finally {
+      this.active = false;
+    }
+  }
+  start(intervalMs = 750): () => void {
+    this.store.ensureRecoveryOperations();
+    void this.reconcileOne();
+    const timer = setInterval(() => void this.reconcileOne(), intervalMs);
+    timer.unref();
+    return () => clearInterval(timer);
+  }
+}

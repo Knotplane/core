@@ -1,0 +1,20 @@
+services:
+  ingress:
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --providers.providersThrottleDuration=100ms
+      - --api.dashboard=false
+      - --log.level=INFO
+      - --accesslog=true
+      - --certificatesresolvers.letsencrypt.acme.email=${KNOTPLANE_ACME_EMAIL:?Set KNOTPLANE_ACME_EMAIL}
+      - --certificatesresolvers.letsencrypt.acme.storage=/certificates/acme.json
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
+    ports: !override
+      - "${KNOTPLANE_ROUTE_BIND:-0.0.0.0}:80:80"
+      - "${KNOTPLANE_ROUTE_BIND:-0.0.0.0}:443:443"
+  agent:
+    environment:
+      KNOTPLANE_ACME_RESOLVER: letsencrypt

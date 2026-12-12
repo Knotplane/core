@@ -1,0 +1,857 @@
+import {
+  decodeDockerLogStream,
+  DockerApiError,
+  dockerRequest,
+  type DockerTransport,
+} from "./docker.ts";
+import { ImageDelivery, TraefikRoutePublisher } from "./delivery.ts";
+import {
+  type P0ServiceSource,
+  validateP0ImageReference,
+  validateP0ServiceSource,
+} from "../source-validation.ts";
+
+export type DesiredState = "running" | "stopped";
+
+export type ServiceSource = P0ServiceSource;
+
+export type ServiceKind = "web" | "bot";
+
+export type ServiceLimits = {
+  cpu?: number;
+  memoryMB?: number;
+  pids?: number;
+};
+
+export type ReconcileRequest = {
+  instanceId: string;
+  projectId: string;
+  environmentId: string;
+  serviceId: string;
+  revisionId: string;
+  /** P0A compatibility. New callers use source.kind = image. */
+  image?: string;
+  source?: ServiceSource;
+  kind?: ServiceKind;
+  port?: number;
+  domains?: string[];
+  env?: Record<string, string>;
+  limits?: ServiceLimits;
+  desired: DesiredState;
+};
+
+export type ReconcileResult = {
+  containerId: string | null;
+  state: DesiredState;
+  image?: string;
+  imageDigest?: string | null;
+};
+
+type DockerContainer = {
+  Id: string;
+  Names?: string[];
+  Labels?: Record<string, string>;
+  State?: string;
+  Image?: string;
+};
+
+type DockerInspection = {
+  Id: string;
+  Config?: { Image?: string; Labels?: Record<string, string> };
+  State?: { Running?: boolean; Health?: { Status?: string } };
+  NetworkSettings?: { Networks?: Record<string, { IPAddress?: string }> };
+};
+
+const labelPrefix = "io.knotplane.";
+const managedLabel = `${labelPrefix}managed`;
+const uuidPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const environmentKeyPattern = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const domainPattern =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+export function validateReconcileRequest(value: unknown): ReconcileRequest {
+  const input = asObject(value);
+  if (!input) throw new Error("Request body must be a JSON object");
+
+  const identifiers = [
+    "instanceId",
+    "projectId",
+    "environmentId",
+    "serviceId",
+    "revisionId",
+  ] as const;
+  for (const name of identifiers) {
+    if (typeof input[name] !== "string" || !uuidPattern.test(input[name])) {
+      throw new Error(`${name} must be a UUID`);
+    }
+  }
+  const usingLegacyImage = input.source === undefined;
+  const source = validateSource(input.source, input.image);
+  if (input.source !== undefined && input.image !== undefined) {
+    throw new Error("Provide a source or a legacy image, not both");
+  }
+  const kind = input.kind ?? (usingLegacyImage ? "bot" : "web");
+  if (kind !== "web" && kind !== "bot") {
+    throw new Error("kind must be web or bot");
+  }
+  const port = input.port;
+  if (
+    port !== undefined &&
+    (typeof port !== "number" || !Number.isInteger(port) || port < 1 ||
+      port > 65_535)
+  ) {
+    throw new Error("port must be an integer from 1 to 65535");
+  }
+  if (kind === "web" && port === undefined) {
+    throw new Error("web services require a port");
+  }
+  const domains = validateDomains(input.domains);
+  const env = validateEnvironment(input.env);
+  const limits = validateLimits(input.limits);
+  if (input.desired !== "running" && input.desired !== "stopped") {
+    throw new Error("desired must be running or stopped");
+  }
+  return {
+    ...input,
+    source,
+    kind,
+    ...(port === undefined ? {} : { port }),
+    domains,
+    env,
+    limits,
+  } as unknown as ReconcileRequest;
+}
+
+function validateSource(value: unknown, legacyImage: unknown): ServiceSource {
+  if (value === undefined) {
+    try {
+      return { kind: "image", image: validateP0ImageReference(legacyImage) };
+    } catch {
+      throw new Error("image must be a local Docker image reference");
+    }
+  }
+  try {
+    return validateP0ServiceSource(value);
+  } catch (failure) {
+    const message = failure instanceof Error
+      ? failure.message
+      : "source is invalid";
+    if (message === "Image reference is invalid") {
+      throw new Error("source.image must be a local Docker image reference");
+    }
+    if (message.startsWith("Git URL")) {
+      throw new Error(
+        "source.url must be a public HTTPS Git URL ending in .git",
+      );
+    }
+    if (message.startsWith("Git ref")) {
+      throw new Error("source.ref contains unsupported characters");
+    }
+    if (message.startsWith("Git subdirectory")) {
+      throw new Error("source.subdirectory must stay inside the repository");
+    }
+    throw failure;
+  }
+}
+
+function validateDomains(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (
+    !Array.isArray(value) || value.length > 20 ||
+    value.some((domain) =>
+      typeof domain !== "string" || !domainPattern.test(domain)
+    )
+  ) {
+    throw new Error("domains must contain up to 20 valid DNS hostnames");
+  }
+  return [...new Set(value.map((domain) => domain.toLowerCase()))];
+}
+
+function validateEnvironment(value: unknown): Record<string, string> {
+  if (value === undefined) return {};
+  const environment = asObject(value);
+  if (!environment || Object.keys(environment).length > 100) {
+    throw new Error("env must contain at most 100 variables");
+  }
+  for (const [key, item] of Object.entries(environment)) {
+    if (
+      !environmentKeyPattern.test(key) || typeof item !== "string" ||
+      item.length > 16_384 || item.includes("\u0000")
+    ) {
+      throw new Error("env contains an invalid variable");
+    }
+  }
+  return environment as Record<string, string>;
+}
+
+function validateLimits(value: unknown): ServiceLimits {
+  if (value === undefined) return {};
+  const limits = asObject(value);
+  if (!limits) throw new Error("limits must be an object");
+  const cpu = limits.cpu;
+  const memoryMB = limits.memoryMB;
+  const pids = limits.pids;
+  if (
+    cpu !== undefined &&
+    (typeof cpu !== "number" || !Number.isFinite(cpu) || cpu <= 0 || cpu > 64)
+  ) throw new Error("limits.cpu must be between 0 and 64");
+  if (
+    memoryMB !== undefined &&
+    (typeof memoryMB !== "number" || !Number.isInteger(memoryMB) ||
+      memoryMB < 16 || memoryMB > 1_048_576)
+  ) throw new Error("limits.memoryMB must be an integer from 16 to 1048576");
+  if (
+    pids !== undefined &&
+    (typeof pids !== "number" || !Number.isInteger(pids) || pids < 16 ||
+      pids > 1_000_000)
+  ) throw new Error("limits.pids must be an integer from 16 to 1000000");
+  return limits as ServiceLimits;
+}
+
+function labels(
+  request: ReconcileRequest,
+  imageId?: string,
+  imageDigest?: string | null,
+): Record<string, string> {
+  return {
+    [managedLabel]: "true",
+    [`${labelPrefix}instance-id`]: request.instanceId,
+    [`${labelPrefix}project-id`]: request.projectId,
+    [`${labelPrefix}environment-id`]: request.environmentId,
+    [`${labelPrefix}service-id`]: request.serviceId,
+    [`${labelPrefix}revision-id`]: request.revisionId,
+    ...(imageId ? { [`${labelPrefix}image-id`]: imageId } : {}),
+    ...(imageDigest ? { [`${labelPrefix}image-digest`]: imageDigest } : {}),
+  };
+}
+
+function hasServiceOwnership(
+  labelsToInspect: Record<string, string> | undefined,
+  request: ReconcileRequest,
+): boolean {
+  return labelsToInspect?.[managedLabel] === "true" &&
+    labelsToInspect[`${labelPrefix}instance-id`] === request.instanceId &&
+    labelsToInspect[`${labelPrefix}project-id`] === request.projectId &&
+    labelsToInspect[`${labelPrefix}environment-id`] === request.environmentId &&
+    labelsToInspect[`${labelPrefix}service-id`] === request.serviceId;
+}
+
+function serviceMatches(
+  labelsToInspect: Record<string, string> | undefined,
+  request: ReconcileRequest,
+): boolean {
+  return labelsToInspect?.[managedLabel] === "true" &&
+    labelsToInspect[`${labelPrefix}instance-id`] === request.instanceId &&
+    labelsToInspect[`${labelPrefix}service-id`] === request.serviceId;
+}
+
+export function environmentNetworkName(environmentId: string): string {
+  return `knotplane-env-${environmentId}`;
+}
+
+export function revisionContainerName(
+  serviceId: string,
+  revisionId: string,
+): string {
+  return `knotplane-service-${serviceId}-${revisionId}`;
+}
+
+function jsonQuery(value: unknown): string {
+  return encodeURIComponent(JSON.stringify(value));
+}
+
+function revisionTarget(revisionId: string): string {
+  return `knotplane-revision-${revisionId.replaceAll("-", "")}`;
+}
+
+function dockerPathSegment(value: string): string {
+  return encodeURIComponent(value).replace(/%2F/g, "%2F");
+}
+
+export class Reconciler {
+  private readonly serviceLocks = new Map<string, Promise<void>>();
+  private readonly pending = new Map<string, Promise<ReconcileResult>>();
+  private readonly docker: DockerTransport;
+  private readonly delivery: ImageDelivery;
+  private readonly routes: TraefikRoutePublisher;
+
+  constructor(
+    docker: DockerTransport,
+    routeDirectory = process.env.KNOTPLANE_ROUTE_DIRECTORY ?? ".data/routes",
+  ) {
+    this.docker = docker;
+    this.delivery = new ImageDelivery(docker);
+    this.routes = new TraefikRoutePublisher(routeDirectory);
+  }
+
+  reconcile(request: ReconcileRequest): Promise<ReconcileResult> {
+    const requestKey = JSON.stringify(request);
+    const duplicate = this.pending.get(requestKey);
+    if (duplicate) return duplicate;
+    const key = `${request.instanceId}:${request.serviceId}`;
+    const previous = this.serviceLocks.get(key) ?? Promise.resolve();
+    const work = previous.catch(() => undefined).then(() =>
+      this.reconcileOne(request)
+    );
+    const tail = work.then(() => undefined, () => undefined);
+    this.serviceLocks.set(key, tail);
+    this.pending.set(requestKey, work);
+    void tail.finally(() => {
+      if (this.serviceLocks.get(key) === tail) this.serviceLocks.delete(key);
+    });
+    void work.then(
+      () => this.pending.delete(requestKey),
+      () => this.pending.delete(requestKey),
+    );
+    return work;
+  }
+
+  async health(): Promise<void> {
+    await dockerRequest(this.docker, "GET", "/_ping");
+  }
+
+  async logs(
+    scope: Pick<
+      ReconcileRequest,
+      "instanceId" | "projectId" | "environmentId" | "serviceId"
+    >,
+    requestedTail: number,
+  ): Promise<string> {
+    for (const [name, value] of Object.entries(scope)) {
+      if (!uuidPattern.test(value)) throw new Error(`${name} must be a UUID`);
+    }
+    const tail = Math.max(
+      1,
+      Math.min(500, Number.isInteger(requestedTail) ? requestedTail : 200),
+    );
+    const filters = {
+      label: [
+        `${managedLabel}=true`,
+        `${labelPrefix}service-id=${scope.serviceId}`,
+        `${labelPrefix}instance-id=${scope.instanceId}`,
+      ],
+    };
+    const result = await dockerRequest(
+      this.docker,
+      "GET",
+      `/containers/json?all=true&filters=${jsonQuery(filters)}`,
+    );
+    if (!Array.isArray(result)) {
+      throw new Error("Docker returned an invalid container list");
+    }
+    const candidates = result.map((item) => item as DockerContainer).filter((
+      container,
+    ) => hasServiceOwnership(container.Labels, scope as ReconcileRequest));
+    const container = candidates.find((item) => item.State === "running") ??
+      candidates[0];
+    if (!container) return "";
+    if (!this.docker.requestBuffer) {
+      throw new Error("Docker log streaming is unavailable");
+    }
+    const output = await this.docker.requestBuffer(
+      "GET",
+      `/containers/${
+        dockerPathSegment(container.Id)
+      }/logs?stdout=true&stderr=true&timestamps=true&tail=${tail}`,
+    );
+    if (output.status < 200 || output.status >= 300) {
+      throw new Error("Docker could not retrieve container logs");
+    }
+    return decodeDockerLogStream(output.body).slice(-256_000);
+  }
+
+  private async reconcileOne(
+    request: ReconcileRequest,
+  ): Promise<ReconcileResult> {
+    const containers = await this.findServiceContainers(request);
+
+    if (request.desired === "stopped") {
+      if (request.kind === "web") {
+        await this.routes.unpublish(request.serviceId);
+      }
+      let stoppedId: string | null = null;
+      for (const container of containers) {
+        const inspection = await this.inspectAndVerify(container.Id, request);
+        if (inspection.State?.Running) await this.stop(inspection.Id);
+        stoppedId ??= inspection.Id;
+      }
+      return { containerId: stoppedId, state: "stopped" };
+    }
+
+    let container = containers.find((item) =>
+      item.Labels?.[`${labelPrefix}revision-id`] === request.revisionId
+    );
+    const hadCurrentRevision = Boolean(container);
+    await this.ensureEnvironmentNetwork(request);
+    if (request.kind === "web") {
+      await this.ensureIngressEnvironmentNetwork(request);
+    }
+    const image = await this.materializeImage(request, container);
+    let stoppedBotContainers: string[] = [];
+    let startedCandidate = false;
+    try {
+      if (request.kind === "bot") {
+        await this.routes.unpublish(request.serviceId);
+      }
+      if (request.kind === "bot") {
+        stoppedBotContainers = await this.stopOtherRunningContainers(
+          containers,
+          request,
+          request.revisionId,
+        );
+      }
+      if (!container) {
+        container = await this.createOrFindContainer(
+          request,
+          image.image,
+          image.imageId,
+          image.digest,
+        );
+      }
+      const inspection = await this.inspectAndVerify(container.Id, request);
+      if (inspection.Config?.Image !== image.image) {
+        throw new Error(
+          "Service image differs from the existing container. Create a new deployment revision before changing images.",
+        );
+      }
+      if (!inspection.State?.Running) {
+        await this.start(inspection.Id);
+        startedCandidate = true;
+      }
+      await this.waitForReadiness(inspection.Id, request);
+      if (request.kind === "web" && (request.domains?.length ?? 0) > 0) {
+        await this.routes.publish({
+          serviceId: request.serviceId,
+          hostnames: request.domains ?? [],
+          port: request.port as number,
+          target: revisionTarget(request.revisionId),
+          ...(process.env.KNOTPLANE_ACME_RESOLVER
+            ? { certificateResolver: process.env.KNOTPLANE_ACME_RESOLVER }
+            : {}),
+        });
+        await this.stopOtherRunningContainers(
+          containers,
+          request,
+          request.revisionId,
+        );
+      } else if (request.kind === "web") {
+        await this.routes.unpublish(request.serviceId);
+        await this.stopOtherRunningContainers(
+          containers,
+          request,
+          request.revisionId,
+        );
+      }
+      return {
+        containerId: inspection.Id,
+        state: "running",
+        image: image.image,
+        imageDigest: image.digest,
+      };
+    } catch (error) {
+      if (startedCandidate && container) {
+        await this.stop(container.Id).catch(() => undefined);
+      }
+      if (request.kind === "bot") {
+        await this.restartContainers(stoppedBotContainers);
+      }
+      if (
+        request.kind === "web" && !hadCurrentRevision && !startedCandidate &&
+        container
+      ) await this.stop(container.Id).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async findServiceContainers(
+    request: ReconcileRequest,
+  ): Promise<DockerContainer[]> {
+    const filters = {
+      label: [
+        `${managedLabel}=true`,
+        `${labelPrefix}instance-id=${request.instanceId}`,
+        `${labelPrefix}service-id=${request.serviceId}`,
+      ],
+    };
+    const result = await dockerRequest(
+      this.docker,
+      "GET",
+      `/containers/json?all=true&filters=${jsonQuery(filters)}`,
+    );
+    if (!Array.isArray(result)) {
+      throw new Error("Docker returned an invalid container list");
+    }
+    return result.map((item) => item as DockerContainer).filter((container) =>
+      serviceMatches(container.Labels, request)
+    );
+  }
+
+  private async inspectAndVerify(
+    id: string,
+    request: ReconcileRequest,
+  ): Promise<DockerInspection> {
+    const inspection = await dockerRequest(
+      this.docker,
+      "GET",
+      `/containers/${dockerPathSegment(id)}/json`,
+    ) as DockerInspection;
+    if (!hasServiceOwnership(inspection.Config?.Labels, request)) {
+      throw new Error(
+        "Refusing to operate on a container whose Knotplane ownership labels do not match",
+      );
+    }
+    return inspection;
+  }
+
+  private async ensureEnvironmentNetwork(
+    request: ReconcileRequest,
+  ): Promise<void> {
+    const name = environmentNetworkName(request.environmentId);
+    try {
+      const network = await dockerRequest(
+        this.docker,
+        "GET",
+        `/networks/${dockerPathSegment(name)}`,
+      ) as { Labels?: Record<string, string> };
+      const networkLabels = network.Labels;
+      if (
+        networkLabels?.[managedLabel] !== "true" ||
+        networkLabels[`${labelPrefix}instance-id`] !== request.instanceId ||
+        networkLabels[`${labelPrefix}environment-id`] !== request.environmentId
+      ) {
+        throw new Error(
+          "A Docker network with this Knotplane environment name has conflicting ownership labels",
+        );
+      }
+      return;
+    } catch (error) {
+      if (!(error instanceof DockerApiError) || error.status !== 404) {
+        throw error;
+      }
+    }
+
+    const networkLabels = {
+      [managedLabel]: "true",
+      [`${labelPrefix}instance-id`]: request.instanceId,
+      [`${labelPrefix}project-id`]: request.projectId,
+      [`${labelPrefix}environment-id`]: request.environmentId,
+    };
+    try {
+      await dockerRequest(this.docker, "POST", "/networks/create", {
+        Name: name,
+        Driver: "bridge",
+        Internal: false,
+        Attachable: false,
+        Labels: networkLabels,
+      });
+    } catch (error) {
+      if (!(error instanceof DockerApiError) || error.status !== 409) {
+        throw error;
+      }
+      const network = await dockerRequest(
+        this.docker,
+        "GET",
+        `/networks/${dockerPathSegment(name)}`,
+      ) as { Labels?: Record<string, string> };
+      if (
+        network.Labels?.[managedLabel] !== "true" ||
+        network.Labels[`${labelPrefix}instance-id`] !== request.instanceId ||
+        network.Labels[`${labelPrefix}environment-id`] !== request.environmentId
+      ) {
+        throw new Error(
+          "A Docker network with this Knotplane environment name has conflicting ownership labels",
+        );
+      }
+    }
+  }
+
+  private async ensureIngressEnvironmentNetwork(
+    request: ReconcileRequest,
+  ): Promise<void> {
+    const ingressId = await this.ingressContainerId();
+    const networkName = environmentNetworkName(request.environmentId);
+    try {
+      await dockerRequest(
+        this.docker,
+        "POST",
+        `/networks/${networkName}/connect`,
+        { Container: ingressId },
+      );
+    } catch (error) {
+      if (
+        !(error instanceof DockerApiError) ||
+        (error.status !== 403 && error.status !== 409 && error.status !== 500)
+      ) throw error;
+      const network = await dockerRequest(
+        this.docker,
+        "GET",
+        `/networks/${networkName}`,
+      ) as { Containers?: Record<string, unknown> };
+      if (!network.Containers || !(ingressId in network.Containers)) {
+        throw error;
+      }
+    }
+  }
+
+  private async ingressContainerId(): Promise<string> {
+    const composeProject = process.env.KNOTPLANE_COMPOSE_PROJECT;
+    if (
+      !composeProject || !/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(composeProject)
+    ) {
+      throw new Error(
+        "KNOTPLANE_COMPOSE_PROJECT must identify this Knotplane Compose project",
+      );
+    }
+    const ingressFilters = {
+      label: [
+        "com.docker.compose.service=ingress",
+        `com.docker.compose.project=${composeProject}`,
+      ],
+    };
+    const ingress = await dockerRequest(
+      this.docker,
+      "GET",
+      `/containers/json?all=true&filters=${jsonQuery(ingressFilters)}`,
+    ) as DockerContainer[];
+    if (ingress.length !== 1) {
+      throw new Error("Expected exactly one Knotplane ingress container");
+    }
+    return ingress[0].Id;
+  }
+
+  private async createOrFindContainer(
+    request: ReconcileRequest,
+    image: string,
+    imageId: string,
+    imageDigest: string | null,
+  ): Promise<DockerContainer> {
+    const name = revisionContainerName(request.serviceId, request.revisionId);
+    const networkName = environmentNetworkName(request.environmentId);
+    const env = Object.entries(request.env ?? {}).map(([key, value]) =>
+      `${key}=${value}`
+    );
+    const endpoints: Record<string, { Aliases?: string[] }> = {
+      [networkName]: request.kind === "web"
+        ? { Aliases: [revisionTarget(request.revisionId)] }
+        : {},
+    };
+    try {
+      const created = await dockerRequest(
+        this.docker,
+        "POST",
+        `/containers/create?name=${encodeURIComponent(name)}`,
+        {
+          Image: image,
+          ...(env.length > 0 ? { Env: env } : {}),
+          Labels: labels(request, imageId, imageDigest),
+          HostConfig: {
+            NetworkMode: networkName,
+            ...(request.limits?.cpu
+              ? { NanoCpus: Math.round(request.limits.cpu * 1_000_000_000) }
+              : {}),
+            ...(request.limits?.memoryMB
+              ? { Memory: request.limits.memoryMB * 1024 * 1024 }
+              : {}),
+            ...(request.limits?.pids ? { PidsLimit: request.limits.pids } : {}),
+          },
+          NetworkingConfig: { EndpointsConfig: endpoints },
+        },
+      ) as { Id?: unknown };
+      if (typeof created.Id !== "string") {
+        throw new Error("Docker did not return a container ID");
+      }
+      return {
+        Id: created.Id,
+        Labels: labels(request, imageId, imageDigest),
+        Image: image,
+      };
+    } catch (error) {
+      if (!(error instanceof DockerApiError) || error.status !== 409) {
+        throw error;
+      }
+      const containers = await this.findServiceContainers(request);
+      const existing = containers.find((item) =>
+        item.Labels?.[`${labelPrefix}revision-id`] === request.revisionId
+      );
+      if (!existing) {
+        throw new Error(
+          "Container name conflict is not owned by this service revision",
+        );
+      }
+      return existing;
+    }
+  }
+
+  private async materializeImage(
+    request: ReconcileRequest,
+    existing?: DockerContainer,
+  ): Promise<{ image: string; imageId: string; digest: string | null }> {
+    if (existing && existing.Labels?.[`${labelPrefix}image-id`]) {
+      const inspection = await this.inspectAndVerify(existing.Id, request);
+      const pinnedImage = inspection.Config?.Image;
+      if (typeof pinnedImage !== "string" || pinnedImage.length === 0) {
+        throw new Error(
+          "Existing service revision has no pinned image reference",
+        );
+      }
+      return this.delivery.inspect(pinnedImage);
+    }
+    const source = request.source;
+    if (!source && request.image) return this.delivery.inspect(request.image);
+    if (!source) throw new Error("A service source is required");
+    if (source.kind === "image") {
+      try {
+        return await this.delivery.inspect(source.image);
+      } catch (error) {
+        if (!(error instanceof DockerApiError) || error.status !== 404) {
+          throw error;
+        }
+        return this.delivery.pull(source.image);
+      }
+    }
+    return this.delivery.buildFromTrustedGit({
+      repository: source.url,
+      ref: source.ref ?? "HEAD",
+      ...(source.subdirectory ? { subdirectory: source.subdirectory } : {}),
+      image:
+        `knotplane-build-${request.serviceId}-${request.revisionId}:latest`,
+    });
+  }
+
+  private async stopOtherRunningContainers(
+    containers: DockerContainer[],
+    request: ReconcileRequest,
+    activeRevision: string,
+  ): Promise<string[]> {
+    const stopped: string[] = [];
+    for (const container of containers) {
+      if (container.Labels?.[`${labelPrefix}revision-id`] === activeRevision) {
+        continue;
+      }
+      const inspection = await this.inspectAndVerify(container.Id, request);
+      if (inspection.State?.Running) {
+        await this.stop(inspection.Id);
+        stopped.push(inspection.Id);
+      }
+    }
+    return stopped;
+  }
+
+  private async restartContainers(ids: string[]): Promise<void> {
+    for (const id of ids) await this.start(id).catch(() => undefined);
+  }
+
+  private async waitForReadiness(
+    id: string,
+    request: ReconcileRequest,
+  ): Promise<void> {
+    const deadline = Date.now() + 30_000;
+    let lastProbeError: Error | null = null;
+    while (Date.now() < deadline) {
+      const inspection = await dockerRequest(
+        this.docker,
+        "GET",
+        `/containers/${dockerPathSegment(id)}/json`,
+      ) as DockerInspection;
+      if (!inspection.State?.Running) {
+        throw new Error("Container exited before it became ready");
+      }
+      const health = inspection.State.Health?.Status;
+      if (health === undefined || health === "healthy") {
+        if (request.kind === "web" && request.port !== undefined) {
+          try {
+            await this.probeServicePort(request, request.port);
+          } catch (error) {
+            lastProbeError = error instanceof Error
+              ? error
+              : new Error("Ingress TCP readiness probe failed");
+            await new Promise<void>((resolve) => setTimeout(resolve, 250));
+            continue;
+          }
+        }
+        return;
+      }
+      if (health === "unhealthy") {
+        throw new Error("Container health check failed");
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    }
+    throw lastProbeError ??
+      new Error("Timed out waiting for container readiness");
+  }
+
+  private async probeServicePort(
+    request: ReconcileRequest,
+    port: number,
+  ): Promise<void> {
+    const ingressId = await this.ingressContainerId();
+    const target = revisionTarget(request.revisionId);
+    const created = await this.docker.request(
+      "POST",
+      `/containers/${dockerPathSegment(ingressId)}/exec`,
+      {
+        AttachStdout: true,
+        AttachStderr: true,
+        Cmd: ["/usr/bin/nc", "-z", "-w", "2", target, String(port)],
+      },
+    );
+    if (created.status < 200 || created.status >= 300) {
+      throw new Error("Could not create ingress readiness probe");
+    }
+    const execId = asObject(created.body)?.Id;
+    if (typeof execId !== "string") {
+      throw new Error("Ingress readiness probe did not return an exec ID");
+    }
+    const started = await this.docker.request(
+      "POST",
+      `/exec/${dockerPathSegment(execId)}/start`,
+      { Detach: false, Tty: false },
+    );
+    if (started.status < 200 || started.status >= 300) {
+      throw new Error("Ingress readiness probe failed to start");
+    }
+    const completed = await dockerRequest(
+      this.docker,
+      "GET",
+      `/exec/${dockerPathSegment(execId)}/json`,
+    ) as { ExitCode?: unknown };
+    if (completed.ExitCode !== 0) {
+      throw new Error("Ingress TCP readiness probe failed");
+    }
+  }
+
+  private async start(id: string): Promise<void> {
+    try {
+      await dockerRequest(
+        this.docker,
+        "POST",
+        `/containers/${dockerPathSegment(id)}/start`,
+      );
+    } catch (error) {
+      if (!(error instanceof DockerApiError) || error.status !== 304) {
+        throw error;
+      }
+    }
+  }
+
+  private async stop(id: string): Promise<void> {
+    try {
+      await dockerRequest(
+        this.docker,
+        "POST",
+        `/containers/${dockerPathSegment(id)}/stop?t=10`,
+      );
+    } catch (error) {
+      if (!(error instanceof DockerApiError) || error.status !== 304) {
+        throw error;
+      }
+    }
+  }
+}

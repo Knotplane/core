@@ -1,0 +1,10 @@
+{
+  "name": "knotplane-e2e-fixture",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "dependencies": {
+    "pg": "8.16.3",
+    "redis": "5.8.2"
+  }
+}

@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { Store } from "../src/control/store.ts";
+
+function withStore(run: (store: Store) => void): void {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-control-"));
+  const store = new Store(directory);
+  try {
+    run(store);
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("setup token is generated once and removed after setup", () =>
+  withStore((store) => {
+    const token = store.setupToken();
+    assert.ok(token);
+    assert.equal(token, store.setupToken());
+    store.completeSetup("hashed-password");
+    assert.equal(store.initialized(), true);
+    assert.equal(store.setupToken(), null);
+  }));
+
+test("service mutations are persisted as immutable revisions and idempotent operations", () =>
+  withStore((store) => {
+    const project = store.createProject("Project one");
+    const environment = store.createEnvironment(project.id, "Production");
+    const spec = {
+      source: { kind: "image" as const, image: "nginx:alpine" },
+      kind: "bot" as const,
+      domains: [],
+      variables: { TOKEN: "temporary" },
+      bindings: {},
+      limits: {},
+    };
+    const first = store.createService(
+      environment.id,
+      "worker",
+      spec,
+      "first-create",
+    );
+    const replay = store.createService(
+      environment.id,
+      "worker",
+      spec,
+      "first-create",
+    );
+    assert.deepEqual(replay, first);
+    const initial = store.state().services[0];
+    assert.equal(initial.revisionId.length, 36);
+    const stop = store.setDesired(first.serviceId, "stopped", "stop-key");
+    assert.notEqual(stop.operationId, first.operationId);
+    assert.equal(store.state().services[0].revisionId, initial.revisionId);
+  }));
+
+test("a domain can only belong to one current web service", () =>
+  withStore((store) => {
+    const project = store.createProject("Project two");
+    const environment = store.createEnvironment(project.id, "Production");
+    const web = {
+      source: { kind: "image" as const, image: "nginx:alpine" },
+      kind: "web" as const,
+      port: 8080,
+      domains: ["app.example.test"],
+      variables: {},
+      bindings: {},
+      limits: {},
+    };
+    store.createService(environment.id, "web-one", web, null);
+    assert.throws(
+      () => store.createService(environment.id, "web-two", web, null),
+      /already assigned/,
+    );
+  }));
+
+test("rollback restores the most recent successful earlier revision and skips failed revisions", () =>
+  withStore((store) => {
+    const project = store.createProject("Project three");
+    const environment = store.createEnvironment(project.id, "Production");
+    const resource = store.resources.createResource(
+      environment.id,
+      "cache",
+      "valkey",
+    );
+    const v1 = {
+      source: { kind: "image" as const, image: "busybox:1.36" },
+      kind: "bot" as const,
+      domains: [],
+      variables: { VERSION: "one" },
+      bindings: { CACHE: resource.resourceId },
+      limits: {},
+    };
+    const created = store.createService(environment.id, "worker", v1, null);
+    const first = store.nextOperation();
+    assert.ok(first);
+    assert.equal(store.startOperation(first.id), true);
+    store.completeOperation(first, { containerId: "v1", state: "running" });
+
+    const v2 = { ...v1, variables: { VERSION: "two" }, bindings: {} };
+    store.deploy(created.serviceId, v2, null);
+    const second = store.nextOperation();
+    assert.ok(second);
+    assert.equal(store.startOperation(second.id), true);
+    store.completeOperation(second, { containerId: "v2", state: "running" });
+
+    const rollback = store.rollback(created.serviceId, null);
+    const afterRollback = store.state().services[0];
+    assert.equal(afterRollback.variableNames.includes("VERSION"), true);
+    assert.deepEqual(afterRollback.bindings, { CACHE: resource.resourceId });
+    assert.notEqual(afterRollback.revisionId, second.revisionId);
+    const rollbackOperation = store.getOperation(rollback.operationId);
+    assert.ok(rollbackOperation);
+    assert.equal(store.startOperation(rollbackOperation.id), true);
+    store.completeOperation(rollbackOperation, {
+      containerId: "v1",
+      state: "running",
+    });
+
+    const failed = store.deploy(
+      created.serviceId,
+      { ...v1, variables: { VERSION: "broken" }, bindings: {} },
+      null,
+    );
+    const failedOperation = store.getOperation(failed.operationId);
+    assert.ok(failedOperation);
+    assert.equal(store.startOperation(failedOperation.id), true);
+    store.failOperation(failedOperation, "build failed");
+    const recovery = store.rollback(created.serviceId, null);
+    const recoveryState = store.state().services[0];
+    assert.notEqual(recovery.operationId, failed.operationId);
+    assert.equal(recoveryState.bindings.CACHE, resource.resourceId);
+  }));

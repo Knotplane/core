@@ -1,0 +1,71 @@
+name: knotplane
+
+services:
+  control:
+    build:
+      context: .
+    image: knotplane/control:local
+    command: ["node", "src/control/main.ts"]
+    environment:
+      HOST: 0.0.0.0
+      PORT: "4310"
+      DATA_DIR: /data
+      AGENT_SOCKET: /run/knotplane/agent.sock
+    volumes:
+      - knotplane-data:/data
+      - knotplane-agent:/run/knotplane
+    networks:
+      - management
+    ports:
+      - "${KNOTPLANE_ADMIN_BIND:-127.0.0.1}:4310:4310"
+    restart: unless-stopped
+
+  agent:
+    build:
+      context: .
+    image: knotplane/control:local
+    command: ["node", "src/agent/main.ts"]
+    environment:
+      DATA_DIR: /run/knotplane
+      AGENT_SOCKET: /run/knotplane/agent.sock
+      DOCKER_SOCKET: /var/run/docker.sock
+      KNOTPLANE_ROUTE_DIRECTORY: /routes
+      KNOTPLANE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-knotplane}
+    volumes:
+      - knotplane-agent:/run/knotplane
+      - knotplane-routes:/routes
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - management
+    restart: unless-stopped
+
+  ingress:
+    image: traefik:v3.8
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --providers.providersThrottleDuration=100ms
+      - --api.dashboard=false
+      - --log.level=INFO
+      - --accesslog=true
+      - --serversTransport.insecureSkipVerify=false
+    volumes:
+      - knotplane-routes:/etc/traefik/dynamic:ro
+      - knotplane-certificates:/certificates
+    networks:
+      - management
+    ports:
+      - "${KNOTPLANE_ROUTE_BIND:-127.0.0.1}:${KNOTPLANE_HTTP_PORT:-8080}:80"
+      - "${KNOTPLANE_ROUTE_BIND:-127.0.0.1}:${KNOTPLANE_HTTPS_PORT:-8443}:443"
+    restart: unless-stopped
+
+volumes:
+  knotplane-data:
+  knotplane-agent:
+  knotplane-routes:
+  knotplane-certificates:
+
+networks:
+  management: {}
