@@ -62,6 +62,9 @@ export class Reconciler {
           domains: service.spec.domains,
           env: environment,
           limits: service.spec.limits,
+          ...(operation.kind === "restart" || operation.kind === "rollback" || !service.spec.preDeploy?.length
+            ? {}
+            : { preDeploy: service.spec.preDeploy }),
           desired: service.desired,
         };
         const result = operation.kind === "restart"

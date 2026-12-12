@@ -11,7 +11,7 @@ export type OperationState =
   | "succeeded"
   | "failed"
   | "cancelled";
-export type OperationKind = "reconcile" | "restart";
+export type OperationKind = "reconcile" | "restart" | "rollback";
 export type ServiceKind = "web" | "bot";
 export type ServiceSource =
   | { kind: "image"; image: string }
@@ -25,6 +25,8 @@ export interface ServiceSpec {
   bindings: Record<string, string>;
   /** Optional environment-local HTTP URLs injected into this service's runtime. */
   links?: Record<string, string>;
+  /** Optional argv executed once for a new revision before it can receive traffic. */
+  preDeploy?: string[];
   limits: { cpu?: number; memoryMB?: number; pids?: number };
 }
 
@@ -52,6 +54,7 @@ export interface ServiceSummary {
   git: { url: string; ref?: string; subdirectory?: string } | null;
   bindings: Record<string, string>;
   links: Record<string, string>;
+  preDeploy?: string[];
   limits: { cpu?: number; memoryMB?: number; pids?: number };
   variableNames: string[];
 }

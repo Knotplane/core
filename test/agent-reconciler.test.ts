@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { DockerResponse, DockerTransport } from "../src/agent/docker.ts";
 import {
@@ -23,6 +26,7 @@ type Container = {
   labels: Record<string, string>;
   image: string;
   running: boolean;
+  exitCode?: number;
   health?: "starting" | "healthy" | "unhealthy";
   networkAliases?: string[];
 };
@@ -35,6 +39,7 @@ class FakeDocker implements DockerTransport {
   conflictOnCreate = false;
   ingressProbeFailures = 0;
   failRevisionId: string | null = null;
+  preDeployExitCode: number | null = 0;
   private nextId = 1;
   private nextExecId = 1;
   private readonly execExitCodes = new Map<string, number>();
@@ -114,7 +119,7 @@ class FakeDocker implements DockerTransport {
       const value = body as {
         Image: string;
         Labels: Record<string, string>;
-        HostConfig: { NetworkMode: string };
+        HostConfig: { NetworkMode: string; RestartPolicy?: { Name?: string } };
         NetworkingConfig?: { EndpointsConfig?: Record<string, { Aliases?: string[] }> };
       };
       const id = `container-${this.nextId++}`;
@@ -131,6 +136,11 @@ class FakeDocker implements DockerTransport {
         networkAliases: Object.values(value.NetworkingConfig?.EndpointsConfig ?? {})[0]?.Aliases,
       });
       return { status: 201, body: { Id: id } };
+    }
+    const removeMatch = path.match(/^\/containers\/([^/?]+)\?force=true&v=true$/);
+    if (removeMatch && method === "DELETE") {
+      this.containers.delete(decodeURIComponent(removeMatch[1]));
+      return { status: 204, body: "" };
     }
     if (path === "/containers/ingress-1/exec" && method === "POST") {
       const execId = `exec-${this.nextExecId++}`;
@@ -157,6 +167,7 @@ class FakeDocker implements DockerTransport {
             Config: { Image: container.image, Labels: container.labels },
             State: {
               Running: container.running,
+              ...(container.exitCode === undefined ? {} : { ExitCode: container.exitCode }),
               ...(container.health
                 ? { Health: { Status: container.health } }
                 : {}),
@@ -167,6 +178,11 @@ class FakeDocker implements DockerTransport {
       }
       if (match[2] === "start") {
         if (container.running) return { status: 304, body: {} };
+        if (container.labels["io.knotplane.pre-deploy"] === "true" && this.preDeployExitCode !== null) {
+          container.running = false;
+          container.exitCode = this.preDeployExitCode;
+          return { status: 204, body: "" };
+        }
         container.running = true;
         return { status: 204, body: "" };
       }
@@ -470,4 +486,138 @@ test("a failed health check leaves an already-running applied revision in place"
 
   await assert.rejects(reconciler.reconcile(request), /health check failed/);
   assert.equal(applied.running, true);
+});
+
+function temporaryStateDirectory(): string {
+  return mkdtempSync(join(tmpdir(), "knotplane-pre-deploy-"));
+}
+
+test("runs a pre-deploy argv once with the immutable image before creating its service", async () => {
+  const docker = new FakeDocker();
+  const directory = temporaryStateDirectory();
+  try {
+    const reconciler = new Reconciler(docker, ".routes", directory, 0);
+    const result = await reconciler.reconcile({
+      ...request,
+      env: { CHECK_URL: "http://db.knotplane.internal:5432" },
+      preDeploy: ["/app/check", "--read-only"],
+    });
+    assert.equal(result.containerId, "container-2");
+    const creates = docker.calls.filter((call) => call.path.startsWith("/containers/create"));
+    assert.equal(creates.length, 2);
+    assert.deepEqual(creates[0].body, {
+      Image: "image-1",
+      Entrypoint: ["/app/check", "--read-only"],
+      Cmd: [],
+      Env: ["CHECK_URL=http://db.knotplane.internal:5432"],
+      Labels: {
+        "io.knotplane.managed": "true",
+        "io.knotplane.instance-id": request.instanceId,
+        "io.knotplane.project-id": request.projectId,
+        "io.knotplane.environment-id": request.environmentId,
+        "io.knotplane.service-id": request.serviceId,
+        "io.knotplane.revision-id": request.revisionId,
+        "io.knotplane.image-id": "image-1",
+        "io.knotplane.pre-deploy": "true",
+      },
+      HostConfig: {
+        NetworkMode: `knotplane-env-${request.environmentId}`,
+        RestartPolicy: { Name: "no" },
+      },
+      NetworkingConfig: {
+        EndpointsConfig: { [`knotplane-env-${request.environmentId}`]: {} },
+      },
+    });
+    assert.equal(docker.containers.has("container-1"), false, "the command container is removed");
+
+    await reconciler.reconcile({ ...request, preDeploy: ["/app/check", "--read-only"] });
+    assert.equal(
+      docker.calls.filter((call) => call.path.startsWith("/containers/create")).length,
+      2,
+      "the successful pre-deploy command is not rerun for this revision",
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a failed or interrupted pre-deploy preserves the previously running revision and fails closed", async () => {
+  const docker = new FakeDocker();
+  const directory = temporaryStateDirectory();
+  try {
+    const reconciler = new Reconciler(docker, ".routes", directory, 0);
+    await reconciler.reconcile(request);
+    docker.preDeployExitCode = 1;
+    const nextRevision = "c9ad69e5-5609-4d29-a462-31436b2b9e2f";
+    await assert.rejects(
+      reconciler.reconcile({ ...request, revisionId: nextRevision, preDeploy: ["/app/check"] }),
+      /Pre-deploy did not complete safely/,
+    );
+    assert.equal(docker.containers.get("container-1")?.running, true);
+    assert.equal(docker.containers.size, 1, "failed pre-deploy cannot create a candidate service");
+    const createsAfterFailure = docker.calls.filter((call) => call.path.startsWith("/containers/create")).length;
+    await assert.rejects(
+      reconciler.reconcile({ ...request, revisionId: nextRevision, preDeploy: ["/app/check"] }),
+      /Pre-deploy did not complete safely/,
+    );
+    assert.equal(
+      docker.calls.filter((call) => call.path.startsWith("/containers/create")).length,
+      createsAfterFailure,
+      "a failed command is never implicitly retried",
+    );
+
+    docker.preDeployExitCode = null;
+    const timedOutRevision = "e2e9bb18-a1ec-49c2-b9da-bc53a83b7af9";
+    await assert.rejects(
+      reconciler.reconcile({ ...request, revisionId: timedOutRevision, preDeploy: ["/app/check"] }),
+      /Pre-deploy did not complete safely/,
+    );
+    assert.equal(docker.containers.get("container-1")?.running, true);
+    assert.equal(docker.containers.size, 1, "timed-out commands are removed before a service can start");
+
+    const interruptedRevision = "d342bb18-a1ec-49c2-b9da-bc53a83b7af9";
+    const markerDirectory = join(directory, "pre-deploy");
+    await import("node:fs/promises").then(({ mkdir, writeFile }) => Promise.all([
+      mkdir(markerDirectory, { recursive: true }),
+      writeFile(
+        join(markerDirectory, `${request.instanceId}-${request.serviceId}-${interruptedRevision}.json`),
+        JSON.stringify({ status: "running", instanceId: request.instanceId, serviceId: request.serviceId, revisionId: interruptedRevision }),
+      ),
+    ]));
+    docker.containers.set("abandoned-pre-deploy", {
+      id: "abandoned-pre-deploy",
+      image: "image-1",
+      running: true,
+      labels: {
+        "io.knotplane.managed": "true",
+        "io.knotplane.pre-deploy": "true",
+        "io.knotplane.instance-id": request.instanceId,
+        "io.knotplane.project-id": request.projectId,
+        "io.knotplane.environment-id": request.environmentId,
+        "io.knotplane.service-id": request.serviceId,
+        "io.knotplane.revision-id": interruptedRevision,
+      },
+    });
+    await assert.rejects(
+      reconciler.reconcile({ ...request, revisionId: interruptedRevision, preDeploy: ["/app/check"] }),
+      /Pre-deploy did not complete safely/,
+    );
+    assert.equal(docker.containers.get("container-1")?.running, true);
+    assert.equal(docker.containers.has("abandoned-pre-deploy"), false, "only the exact owned abandoned job is cleaned");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("rejects unsafe pre-deploy command shapes before it can contact Docker", () => {
+  for (const preDeploy of [[], ["   "], ["ok\nno"], ["ok", "\u0000"], Array.from({ length: 65 }, () => "x")]) {
+    assert.throws(
+      () => validateReconcileRequest({ ...request, preDeploy }),
+      /preDeploy/,
+    );
+  }
+  assert.deepEqual(
+    validateReconcileRequest({ ...request, preDeploy: ["/app/check", "--read-only"] }).preDeploy,
+    ["/app/check", "--read-only"],
+  );
 });

@@ -19,6 +19,7 @@ import type {
   EnvironmentSummary,
 } from "./types.ts";
 import { ResourceStore, type SecretVault } from "./resources.ts";
+import { preDeployCommand } from "./service-spec.ts";
 
 const internalServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const runtimeAliasPattern = /^[A-Z][A-Z0-9_]{0,62}$/;
@@ -237,14 +238,15 @@ export class Store {
     idempotencyKey: string | null,
     plannedLinkTargets: ReadonlySet<string> = new Set(),
   ): { serviceId: string; operationId: string } {
+    const normalizedSpec = normalizePreDeploy(spec);
     const replay = this.operationForAnyKey(idempotencyKey);
     if (replay) return replay;
     const environment = this.db
       .prepare("SELECT 1 FROM environments WHERE id = ?")
       .get(environmentId);
     if (!environment) throw new Error("Environment not found");
-    this.validateLinks(environmentId, name, spec, plannedLinkTargets);
-    this.ensureDomainsAvailable(spec.domains, null);
+    this.validateLinks(environmentId, name, normalizedSpec, plannedLinkTargets);
+    this.ensureDomainsAvailable(normalizedSpec.domains, null);
     const serviceId = randomUUID();
     const revisionId = randomUUID();
     const operationId = randomUUID();
@@ -259,7 +261,7 @@ export class Store {
           serviceId,
           environmentId,
           name,
-          sourceImage(spec),
+          sourceImage(normalizedSpec),
           revisionId,
           now,
           now,
@@ -268,12 +270,12 @@ export class Store {
         .prepare(
           "INSERT INTO revisions(id, service_id, spec_json, created_at) VALUES (?, ?, ?, ?)",
         )
-        .run(revisionId, serviceId, JSON.stringify(publicSpec(spec)), now);
+        .run(revisionId, serviceId, JSON.stringify(publicSpec(normalizedSpec)), now);
       this.resources.saveRevisionRuntime(
         revisionId,
         environmentId,
-        spec.variables,
-        spec.bindings,
+        normalizedSpec.variables,
+        normalizedSpec.bindings,
       );
       this.insertOperation(
         operationId,
@@ -283,7 +285,7 @@ export class Store {
         now,
         idempotencyKey,
       );
-      this.audit("owner", "service.created", serviceId, spec.source.kind);
+      this.audit("owner", "service.created", serviceId, normalizedSpec.source.kind);
       this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (error) {
       this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
@@ -367,13 +369,19 @@ export class Store {
     preserveVariables = false,
     preserveBindings = false,
     preserveLinks = false,
+    preservePreDeploy = false,
     plannedLinkTargets: ReadonlySet<string> = new Set(),
   ): { serviceId: string; operationId: string } {
+    const normalizedSpec = normalizePreDeploy(spec);
     const existing = this.operationForKey(serviceId, idempotencyKey);
     if (existing) return { serviceId, operationId: existing };
     const current = this.serviceWithSpec(serviceId);
     if (!current) throw new Error("Service not found");
-    const deploymentSpec = preserveLinks ? { ...spec, links: current.spec.links } : spec;
+    const deploymentSpec = {
+      ...normalizedSpec,
+      ...(preserveLinks ? { links: current.spec.links } : {}),
+      ...(preservePreDeploy ? { preDeploy: current.spec.preDeploy } : {}),
+    };
     this.validateLinks(current.environmentId, current.name, deploymentSpec, plannedLinkTargets);
     this.validateLinkedDependants(current, deploymentSpec);
     this.ensureDomainsAvailable(deploymentSpec.domains, serviceId);
@@ -457,6 +465,7 @@ export class Store {
         "running",
         now,
         idempotencyKey,
+        "rollback",
       );
       this.audit("owner", "service.rolled_back", serviceId, revision.id);
       this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
@@ -562,7 +571,12 @@ export class Store {
   failOperation(operation: OperationRow, error: string): void {
     const now = Date.now();
     const attempts = operation.attempts + 1;
-    const retry = operation.kind !== "restart" && attempts < 3;
+    // A pre-deploy command can have externally visible effects. The agent
+    // records its terminal outcome for this revision, so an automatic retry
+    // would only repeat an ambiguous failure. A new explicit revision is the
+    // recovery path.
+    const preDeployFailed = error === "Pre-deploy did not complete safely";
+    const retry = operation.kind !== "restart" && !preDeployFailed && attempts < 3;
     const nextAttempt =
       now + Math.min(30_000, 1_000 * 2 ** Math.max(0, attempts - 1));
     this.db.exec("SAVEPOINT knotplane_store_mutation");
@@ -578,18 +592,33 @@ export class Store {
           now,
           operation.id,
         );
-      this.db
-        .prepare(
-          "UPDATE services SET state = ?, last_error = ?, updated_at = ? WHERE id = ? AND revision_id = ? AND desired = ?",
-        )
-        .run(
-          retry ? "pending" : "failed",
-          error,
-          now,
-          operation.serviceId,
-          operation.revisionId,
-          operation.desired,
-        );
+      const prior = preDeployFailed
+        ? this.db.prepare(
+          "SELECT s.applied_revision_id, s.container_id, r.spec_json FROM services s LEFT JOIN revisions r ON r.id = s.applied_revision_id WHERE s.id = ?",
+        ).get(operation.serviceId) as { applied_revision_id: string | null; container_id: string | null; spec_json: string | null } | undefined
+        : undefined;
+      if (prior?.applied_revision_id && prior.container_id && prior.applied_revision_id !== operation.revisionId && prior.spec_json) {
+        const applied = parseSpec(prior.spec_json);
+        // The pre-deploy agent has not created or switched the candidate
+        // container yet. Return the record to the last known serving revision
+        // without scheduling a rollback or touching its route.
+        this.db.prepare(
+          "UPDATE services SET image = ?, desired = 'running', state = 'running', revision_id = ?, last_error = ?, updated_at = ? WHERE id = ? AND revision_id = ?",
+        ).run(sourceImage(applied), prior.applied_revision_id, error, now, operation.serviceId, operation.revisionId);
+      } else {
+        this.db
+          .prepare(
+            "UPDATE services SET state = ?, last_error = ?, updated_at = ? WHERE id = ? AND revision_id = ? AND desired = ?",
+          )
+          .run(
+            retry ? "pending" : "failed",
+            error,
+            now,
+            operation.serviceId,
+            operation.revisionId,
+            operation.desired,
+          );
+      }
       this.audit(
         "agent",
         retry ? "operation.retrying" : "operation.failed",
@@ -793,6 +822,7 @@ export class Store {
           : null,
       bindings: runtime.bindings,
       links: spec.links ?? {},
+      ...(spec.preDeploy ? { preDeploy: [...spec.preDeploy] } : {}),
       limits: spec.limits,
       variableNames: runtime.variableNames,
     };
@@ -906,7 +936,9 @@ export class Store {
       serviceId: String(row.service_id),
       revisionId: String(row.revision_id),
       desired: row.desired as DesiredState,
-      kind: row.kind === "restart" ? "restart" : "reconcile",
+      kind: row.kind === "restart" || row.kind === "rollback"
+        ? row.kind
+        : "reconcile",
       state: row.state as OperationState,
       error: row.error as string | null,
       attempts: Number(row.attempts),
@@ -971,7 +1003,7 @@ function isPrivateServiceName(value: string): boolean {
   return internalServiceNamePattern.test(value);
 }
 function publicSpec(spec: ServiceSpec): ServiceSpec {
-  return { ...spec, variables: {} };
+  return { ...normalizePreDeploy(spec), variables: {} };
 }
 function parseSpec(serialized: string): ServiceSpec {
   const value = JSON.parse(serialized) as Partial<ServiceSpec> & {
@@ -992,6 +1024,11 @@ function parseSpec(serialized: string): ServiceSpec {
     (value.source.kind !== "image" && value.source.kind !== "git")
   )
     throw new Error("Stored service revision is invalid");
+  const preDeploy = value.preDeploy === undefined
+    ? undefined
+    : preDeployCommand(value.preDeploy);
+  if (preDeploy === null)
+    throw new Error("Stored pre-deploy command is invalid");
   return {
     source: value.source,
     kind: value.kind === "web" ? "web" : "bot",
@@ -1000,6 +1037,18 @@ function parseSpec(serialized: string): ServiceSpec {
     variables: value.variables ?? {},
     bindings: value.bindings ?? {},
     links: value.links ?? {},
+    ...(preDeploy?.length ? { preDeploy } : {}),
     limits: value.limits ?? {},
+  };
+}
+
+function normalizePreDeploy(spec: ServiceSpec): ServiceSpec {
+  const preDeploy = preDeployCommand(spec.preDeploy);
+  if (preDeploy === null)
+    throw new Error("A valid pre-deploy command is required");
+  const { preDeploy: _discarded, ...withoutPreDeploy } = spec;
+  return {
+    ...withoutPreDeploy,
+    ...(preDeploy?.length ? { preDeploy } : {}),
   };
 }

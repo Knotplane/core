@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { UnixDockerTransport } from "./docker.ts";
 import { Reconciler, validateReconcileRequest, validateRestartRequest } from "./reconciler.ts";
-import { ResourceReconciler, validateResourceReconcileRequest } from "./resources.ts";
+import { ResourceReconciler, validatePostgresBackupRequest, validateResourceReconcileRequest } from "./resources.ts";
 
 const maximumBodyBytes = 64 * 1024;
 
@@ -55,6 +55,18 @@ export function createAgentServer(reconciler: Reconciler, resources?: ResourceRe
         respond(response, 200, await resources.reconcile(input));
         return;
       }
+      if (method === "POST" && pathname === "/postgres/backup") {
+        if (!resources) throw new Error("Resource reconciler is unavailable");
+        const input = validatePostgresBackupRequest(await readJson(request), "backup");
+        respond(response, 200, await resources.backupPostgres(input));
+        return;
+      }
+      if (method === "POST" && pathname === "/postgres/restore") {
+        if (!resources) throw new Error("Resource reconciler is unavailable");
+        const input = validatePostgresBackupRequest(await readJson(request), "restore");
+        respond(response, 200, await resources.restorePostgres(input));
+        return;
+      }
       if (method === "GET" && pathname === "/logs") {
         const url = new URL(request.url ?? "/", "http://agent.local");
         const tailValue = Number(url.searchParams.get("tail") ?? "200");
@@ -84,7 +96,10 @@ async function main(): Promise<void> {
   await fs.rm(socketPath, { force: true });
   const docker = new UnixDockerTransport(dockerSocket, 10 * 60_000);
   const reconciler = new Reconciler(docker);
-  const server = createAgentServer(reconciler, new ResourceReconciler(docker));
+  const server = createAgentServer(reconciler, new ResourceReconciler(docker, {
+    dataDirectory,
+    backupDirectory: process.env.KNOTPLANE_BACKUP_DIRECTORY ?? "/backups",
+  }));
   server.once("error", (error) => {
     process.stderr.write(`Agent listener failed: ${error.message}\n`);
     process.exitCode = 1;

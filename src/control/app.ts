@@ -17,6 +17,7 @@ import type { DesiredState } from "./types.ts";
 import { serviceSpec } from "./service-spec.ts";
 import { Changes } from "./changes.ts";
 import { GitHub } from "./github.ts";
+import { Backups } from "./backups.ts";
 
 interface AppDependencies {
   store: Store;
@@ -28,6 +29,7 @@ interface AppDependencies {
   resourceReconciler: ResourceReconciler;
   changes?: Changes;
   github?: GitHub;
+  backups?: Backups;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
@@ -132,6 +134,7 @@ export function createApp(dependencies: AppDependencies): Hono {
   } = dependencies;
   const changes = dependencies.changes ?? new Changes(store);
   const github = dependencies.github ?? new GitHub(store, changes);
+  const backups = dependencies.backups ?? new Backups(store, resources, agent);
   const app = new Hono();
 
   app.get(
@@ -222,6 +225,7 @@ export function createApp(dependencies: AppDependencies): Hono {
       resources: resources.listResources(),
       changes: changes.list(),
       gitConnections: github.list(),
+      backups: backups.list(),
     });
   });
   app.post("/api/v1/projects", async (context) => {
@@ -298,6 +302,43 @@ export function createApp(dependencies: AppDependencies): Hono {
       return context.json(changes.act(context.req.param("id"), action, body.specHash));
     } catch (failure) {
       return error(failure instanceof Error ? failure.message : "Could not update change", 409);
+    }
+  });
+  app.post("/api/v1/backups", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const resourceId = stringField(body?.resourceId, "resourceId", /^[0-9a-f-]{36}$/);
+    if (!resourceId) return error("A PostgreSQL resourceId is required");
+    try {
+      const job = backups.create(resourceId, context.req.header("idempotency-key")?.slice(0, 160));
+      void backups.tick();
+      return context.json(job, 202);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not create backup", 409);
+    }
+  });
+  app.get("/api/v1/backups/:id", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    const job = backups.get(context.req.param("id"));
+    return job ? context.json(job) : error("Backup not found", 404);
+  });
+  app.post("/api/v1/backups/:id/restore", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const environmentName = stringField(body?.environmentName, "environmentName");
+    if (!environmentName) return error("A restore environmentName is required");
+    try {
+      const job = backups.restore(context.req.param("id"), environmentName, context.req.header("idempotency-key")?.slice(0, 160));
+      void resourceReconciler.reconcileOne();
+      void backups.tick();
+      return context.json(job, 202);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not restore backup", 409);
     }
   });
   app.post("/api/v1/previews", async (context) => {
@@ -442,6 +483,7 @@ export function createApp(dependencies: AppDependencies): Hono {
         body.variables === undefined,
         body.bindings === undefined,
         body.links === undefined,
+        body.preDeploy === undefined,
       );
       void reconciler.reconcileOne();
       return context.json(result, 202);

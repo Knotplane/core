@@ -4,6 +4,8 @@ import {
   dockerRequest,
   type DockerTransport,
 } from "./docker.ts";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { ImageDelivery, TraefikRoutePublisher } from "./delivery.ts";
 import {
   type P0ServiceSource,
@@ -23,6 +25,9 @@ export type ServiceLimits = {
   pids?: number;
 };
 
+/** A one-shot command that must succeed before a new revision can start. */
+export type PreDeploy = string[];
+
 export type ReconcileRequest = {
   instanceId: string;
   projectId: string;
@@ -39,6 +44,7 @@ export type ReconcileRequest = {
   domains?: string[];
   env?: Record<string, string>;
   limits?: ServiceLimits;
+  preDeploy?: PreDeploy;
   desired: DesiredState;
 };
 
@@ -64,7 +70,7 @@ type DockerContainer = {
 type DockerInspection = {
   Id: string;
   Config?: { Image?: string; Labels?: Record<string, string> };
-  State?: { Running?: boolean; Health?: { Status?: string } };
+  State?: { Running?: boolean; ExitCode?: number; Health?: { Status?: string } };
   NetworkSettings?: { Networks?: Record<string, { IPAddress?: string; Aliases?: string[] }> };
 };
 
@@ -76,6 +82,14 @@ const environmentKeyPattern = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const domainPattern =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const privateServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const preDeployMarkerDirectory = "pre-deploy";
+
+type PreDeployMarker = {
+  status: "running" | "succeeded" | "failed";
+  instanceId: string;
+  serviceId: string;
+  revisionId: string;
+};
 
 function asObject(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -126,6 +140,7 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
   }
   const env = validateEnvironment(input.env);
   const limits = validateLimits(input.limits);
+  const preDeploy = validatePreDeploy(input.preDeploy);
   if (input.desired !== "running" && input.desired !== "stopped") {
     throw new Error("desired must be running or stopped");
   }
@@ -137,7 +152,27 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     domains,
     env,
     limits,
+    ...(preDeploy ? { preDeploy } : {}),
   } as unknown as ReconcileRequest;
+}
+
+function validatePreDeploy(value: unknown): PreDeploy | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length < 1 || value.length > 64) {
+    throw new Error("preDeploy must contain from 1 to 64 command arguments");
+  }
+  let length = 0;
+  for (const argument of value) {
+    if (typeof argument !== "string" || argument.length === 0 ||
+      argument.length > 1_024 || /[\u0000\r\n]/.test(argument)) {
+      throw new Error("preDeploy contains an invalid command argument");
+    }
+    length += argument.length;
+  }
+  if (length > 8_192 || value[0].trim().length === 0) {
+    throw new Error("preDeploy contains an invalid command argument");
+  }
+  return [...value];
 }
 
 export function validateRestartRequest(value: unknown): RestartRequest {
@@ -258,10 +293,24 @@ function hasServiceOwnership(
   request: ReconcileRequest,
 ): boolean {
   return labelsToInspect?.[managedLabel] === "true" &&
+    labelsToInspect[`${labelPrefix}pre-deploy`] !== "true" &&
     labelsToInspect[`${labelPrefix}instance-id`] === request.instanceId &&
     labelsToInspect[`${labelPrefix}project-id`] === request.projectId &&
     labelsToInspect[`${labelPrefix}environment-id`] === request.environmentId &&
     labelsToInspect[`${labelPrefix}service-id`] === request.serviceId;
+}
+
+function hasPreDeployOwnership(
+  labelsToInspect: Record<string, string> | undefined,
+  request: ReconcileRequest,
+): boolean {
+  return labelsToInspect?.[managedLabel] === "true" &&
+    labelsToInspect[`${labelPrefix}pre-deploy`] === "true" &&
+    labelsToInspect[`${labelPrefix}instance-id`] === request.instanceId &&
+    labelsToInspect[`${labelPrefix}project-id`] === request.projectId &&
+    labelsToInspect[`${labelPrefix}environment-id`] === request.environmentId &&
+    labelsToInspect[`${labelPrefix}service-id`] === request.serviceId &&
+    labelsToInspect[`${labelPrefix}revision-id`] === request.revisionId;
 }
 
 function serviceMatches(
@@ -269,6 +318,7 @@ function serviceMatches(
   request: ReconcileRequest,
 ): boolean {
   return labelsToInspect?.[managedLabel] === "true" &&
+    labelsToInspect[`${labelPrefix}pre-deploy`] !== "true" &&
     labelsToInspect[`${labelPrefix}instance-id`] === request.instanceId &&
     labelsToInspect[`${labelPrefix}service-id`] === request.serviceId;
 }
@@ -302,14 +352,22 @@ export class Reconciler {
   private readonly docker: DockerTransport;
   private readonly delivery: ImageDelivery;
   private readonly routes: TraefikRoutePublisher;
+  private readonly stateDirectory: string;
+  private readonly preDeployTimeoutMs: number;
 
   constructor(
     docker: DockerTransport,
     routeDirectory = process.env.KNOTPLANE_ROUTE_DIRECTORY ?? ".data/routes",
+    stateDirectory = process.env.DATA_DIR ?? ".data",
+    preDeployTimeoutMs = Number.parseInt(process.env.KNOTPLANE_PRE_DEPLOY_TIMEOUT_MS ?? "60000", 10),
   ) {
     this.docker = docker;
     this.delivery = new ImageDelivery(docker);
     this.routes = new TraefikRoutePublisher(routeDirectory);
+    this.stateDirectory = stateDirectory;
+    this.preDeployTimeoutMs = Number.isSafeInteger(preDeployTimeoutMs) && preDeployTimeoutMs >= 0
+      ? preDeployTimeoutMs
+      : 60_000;
   }
 
   reconcile(request: ReconcileRequest): Promise<ReconcileResult> {
@@ -435,6 +493,9 @@ export class Reconciler {
       await this.ensureIngressEnvironmentNetwork(request);
     }
     const image = await this.materializeImage(request, container);
+    if (!hadCurrentRevision && request.preDeploy) {
+      await this.runPreDeploy(request, image.imageId);
+    }
     let stoppedBotContainers: string[] = [];
     let startedCandidate = false;
     try {
@@ -511,6 +572,166 @@ export class Reconciler {
         container
       ) await this.stop(container.Id).catch(() => undefined);
       throw error;
+    }
+  }
+
+  /**
+   * A marker is intentionally created before Docker work begins. If the agent
+   * dies while a command is running, a future reconcile fails closed instead
+   * of running a migration-like command a second time.
+   */
+  private preDeployMarkerPath(request: ReconcileRequest): string {
+    return join(
+      this.stateDirectory,
+      preDeployMarkerDirectory,
+      `${request.instanceId}-${request.serviceId}-${request.revisionId}.json`,
+    );
+  }
+
+  private readPreDeployMarker(request: ReconcileRequest): PreDeployMarker | null {
+    const path = this.preDeployMarkerPath(request);
+    if (!existsSync(path)) return null;
+    try {
+      const marker = JSON.parse(readFileSync(path, "utf8")) as Partial<PreDeployMarker>;
+      if (
+        (marker.status !== "running" && marker.status !== "succeeded" && marker.status !== "failed") ||
+        marker.instanceId !== request.instanceId || marker.serviceId !== request.serviceId ||
+        marker.revisionId !== request.revisionId
+      ) throw new Error("invalid marker");
+      return marker as PreDeployMarker;
+    } catch {
+      throw new Error("Pre-deploy did not complete safely");
+    }
+  }
+
+  private createPreDeployMarker(request: ReconcileRequest): void {
+    const directory = join(this.stateDirectory, preDeployMarkerDirectory);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const marker: PreDeployMarker = {
+      status: "running",
+      instanceId: request.instanceId,
+      serviceId: request.serviceId,
+      revisionId: request.revisionId,
+    };
+    try {
+      writeFileSync(this.preDeployMarkerPath(request), JSON.stringify(marker), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+    } catch {
+      throw new Error("Pre-deploy did not complete safely");
+    }
+  }
+
+  private updatePreDeployMarker(request: ReconcileRequest, status: "succeeded" | "failed"): void {
+    const marker: PreDeployMarker = {
+      status,
+      instanceId: request.instanceId,
+      serviceId: request.serviceId,
+      revisionId: request.revisionId,
+    };
+    try {
+      writeFileSync(this.preDeployMarkerPath(request), JSON.stringify(marker), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "w",
+      });
+    } catch {
+      throw new Error("Pre-deploy did not complete safely");
+    }
+  }
+
+  private async runPreDeploy(request: ReconcileRequest, imageId: string): Promise<void> {
+    const marker = this.readPreDeployMarker(request);
+    if (marker) {
+      await this.cleanupPreDeployContainers(request);
+      if (marker.status === "succeeded") return;
+      throw new Error("Pre-deploy did not complete safely");
+    }
+    this.createPreDeployMarker(request);
+    let containerId: string | null = null;
+    try {
+      const networkName = environmentNetworkName(request.environmentId);
+      const environment = Object.entries(request.env ?? {}).map(([key, value]) => `${key}=${value}`);
+      const created = await dockerRequest(
+        this.docker,
+        "POST",
+        "/containers/create",
+        {
+          Image: imageId,
+          Entrypoint: request.preDeploy,
+          Cmd: [],
+          ...(environment.length > 0 ? { Env: environment } : {}),
+          Labels: { ...labels(request, imageId), [`${labelPrefix}pre-deploy`]: "true" },
+          HostConfig: {
+            NetworkMode: networkName,
+            RestartPolicy: { Name: "no" },
+            ...(request.limits?.cpu ? { NanoCpus: Math.round(request.limits.cpu * 1_000_000_000) } : {}),
+            ...(request.limits?.memoryMB ? { Memory: request.limits.memoryMB * 1024 * 1024 } : {}),
+            ...(request.limits?.pids ? { PidsLimit: request.limits.pids } : {}),
+          },
+          NetworkingConfig: { EndpointsConfig: { [networkName]: {} } },
+        },
+      ) as { Id?: unknown };
+      if (typeof created.Id !== "string") throw new Error("Pre-deploy did not complete safely");
+      containerId = created.Id;
+      await dockerRequest(this.docker, "POST", `/containers/${dockerPathSegment(containerId)}/start`);
+      const deadline = Date.now() + this.preDeployTimeoutMs;
+      for (;;) {
+        const inspection = await dockerRequest(
+          this.docker,
+          "GET",
+          `/containers/${dockerPathSegment(containerId)}/json`,
+        ) as DockerInspection;
+        if (!inspection.State?.Running) {
+          if (inspection.State?.ExitCode === 0) {
+            this.updatePreDeployMarker(request, "succeeded");
+            return;
+          }
+          throw new Error("Pre-deploy did not complete safely");
+        }
+        if (Date.now() >= deadline) throw new Error("Pre-deploy did not complete safely");
+        await new Promise<void>((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
+      }
+    } catch {
+      this.updatePreDeployMarker(request, "failed");
+      throw new Error("Pre-deploy did not complete safely");
+    } finally {
+      if (containerId) {
+        await this.docker.request("DELETE", `/containers/${dockerPathSegment(containerId)}?force=true&v=true`).catch(() => undefined);
+      }
+    }
+  }
+
+  /** Remove only abandoned command containers that still have this exact scope. */
+  private async cleanupPreDeployContainers(request: ReconcileRequest): Promise<void> {
+    const filters = {
+      label: [
+        `${managedLabel}=true`,
+        `${labelPrefix}pre-deploy=true`,
+        `${labelPrefix}instance-id=${request.instanceId}`,
+        `${labelPrefix}service-id=${request.serviceId}`,
+        `${labelPrefix}revision-id=${request.revisionId}`,
+      ],
+    };
+    try {
+      const listed = await dockerRequest(
+        this.docker,
+        "GET",
+        `/containers/json?all=true&filters=${jsonQuery(filters)}`,
+      );
+      if (!Array.isArray(listed)) return;
+      for (const item of listed) {
+        const container = item as DockerContainer;
+        if (!hasPreDeployOwnership(container.Labels, request)) continue;
+        await this.docker.request(
+          "DELETE",
+          `/containers/${dockerPathSegment(container.Id)}?force=true&v=true`,
+        ).catch(() => undefined);
+      }
+    } catch {
+      // The durable marker remains fail-closed if Docker is temporarily unavailable.
     }
   }
 

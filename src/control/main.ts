@@ -8,6 +8,7 @@ import { Store } from "./store.ts";
 import { ResourceReconciler } from "./resource-reconciler.ts";
 import { Changes } from "./changes.ts";
 import { GitHub } from "./github.ts";
+import { Backups } from "./backups.ts";
 
 const dataDir = resolve(process.env.DATA_DIR ?? ".data");
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -22,6 +23,8 @@ const reconciler = new Reconciler(store, agent);
 const resourceReconciler = new ResourceReconciler(resources, store, agent);
 const changes = new Changes(store);
 const github = new GitHub(store, changes);
+const backups = new Backups(store, resources, agent);
+backups.recover();
 const stopResourceReconciler = resourceReconciler.start();
 const stopReconciler = reconciler.start();
 const app = createApp({
@@ -32,6 +35,7 @@ const app = createApp({
   resourceReconciler,
   changes,
   github,
+  backups,
   publicDir: resolve("public"),
   sessionTtlMs: 12 * 60 * 60 * 1_000,
 });
@@ -43,6 +47,10 @@ const changeTick = setInterval(() => {
   }
 }, 1_000);
 changeTick.unref();
+const backupTick = setInterval(() => {
+  void backups.tick();
+}, 750);
+backupTick.unref();
 const port = Number.parseInt(process.env.PORT ?? "4310", 10);
 const host = process.env.HOST ?? "127.0.0.1";
 const server = serve({ fetch: app.fetch, port, hostname: host }, () =>
@@ -53,6 +61,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     stopReconciler();
     stopResourceReconciler();
     clearInterval(changeTick);
+    clearInterval(backupTick);
     server.close(() => {
       store.close();
       process.exit(0);

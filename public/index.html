@@ -26,7 +26,7 @@
         <div class="workspace">
           <header class="workspace-head">
             <div class="workspace-identity"><a class="rail-brand" href="/" aria-label="Knotplane home">K</a><div class="project-picker"><select id="project-select" aria-label="プロジェクト"></select><button id="new-project-button" class="icon-button" title="プロジェクトを追加">＋</button></div><span class="header-divider" aria-hidden="true"></span><nav id="environment-tabs" class="environment-tabs" aria-label="環境"></nav></div>
-            <div class="head-actions"><button id="new-preview-button" class="quiet">Preview</button><button id="new-service-button" class="button primary">＋ 作成 <kbd>⌘K</kbd></button></div><div class="workspace-account"><span id="connection-status" class="connection">接続確認中</span><button id="logout-button" class="quiet" hidden>ログアウト</button></div><button id="mobile-menu" class="mobile-menu" aria-label="メニュー">•••</button>
+            <div class="head-actions"><button id="new-preview-button" class="quiet">Preview</button><button id="new-service-button" class="button primary">＋ 作成 <kbd>⌘K</kbd></button></div><div class="workspace-account"><button id="alerts-button" class="alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="alerts-count" hidden>0</span></button><span id="connection-status" class="connection">接続確認中</span><button id="logout-button" class="quiet" hidden>ログアウト</button></div><button id="mobile-alerts-button" class="mobile-alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="mobile-alerts-count" hidden>0</span></button><button id="mobile-menu" class="mobile-menu" aria-label="メニュー">•••</button>
           </header>
           <section class="environment-strip"><div><strong id="environment-title">環境を選択</strong><span id="environment-note"></span></div><div id="environment-actions"></div></section>
           <section class="canvas-wrap"><div id="canvas-empty" class="canvas-empty" hidden><p class="kicker">EMPTY PROJECT</p><h2>最初のサービスを置こう</h2><p>同じ環境のサービスは、すべて名前で到達できます。線はBindingsを渡した記録です。</p><button id="empty-deploy" class="button primary">＋ 作成</button></div><div id="graph-canvas" class="graph-canvas" aria-label="サービスとリソースの接続図"><svg id="graph-lines" aria-hidden="true"></svg><div id="graph-nodes"></div></div></section>
@@ -36,6 +36,7 @@
       </section>
     </main>
     <div id="modal-backdrop" class="modal-backdrop" hidden><section id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><button id="modal-close" class="modal-close" aria-label="閉じる">×</button><div id="modal-content"></div></section></div>
+    <aside id="alerts-popover" class="alerts-popover" aria-label="この環境の通知" hidden></aside>
     <div id="toast" class="toast" role="status" hidden></div>
     <script src="/canvas.js" defer></script>
     <script src="/app.js" defer></script>

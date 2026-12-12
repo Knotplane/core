@@ -7,6 +7,9 @@ import {
 } from "../source-validation.ts";
 
 const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const preDeployMaximumArguments = 64;
+const preDeployMaximumArgumentLength = 1_024;
+const preDeployMaximumTotalLength = 8_192;
 
 export function serviceSpec(body: Record<string, unknown>, logicalBindings = false): ServiceSpec | null {
   const kind = body.kind === undefined ? "bot" : body.kind;
@@ -40,6 +43,8 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   const validBinding = logicalBindings ? /^[a-z][a-z0-9-]{0,62}$/ : /^[0-9a-f-]{36}$/;
   if (Object.values(bindings).some((id) => !validBinding.test(id))) return null;
   if (links && Object.values(links).some((service) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(service))) return null;
+  const preDeploy = preDeployCommand(body.preDeploy);
+  if (preDeploy === null) return null;
   const limitsValue = body.limits === undefined ? {} : body.limits;
   if (!limitsValue || typeof limitsValue !== "object" || Array.isArray(limitsValue)) return null;
   const limitsInput = limitsValue as Record<string, unknown>;
@@ -50,7 +55,20 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   if (typeof limitsInput.cpu === "number") limits.cpu = limitsInput.cpu;
   if (typeof limitsInput.memoryMB === "number") limits.memoryMB = limitsInput.memoryMB;
   if (typeof limitsInput.pids === "number") limits.pids = limitsInput.pids;
-  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, variables, bindings, ...(links === undefined ? {} : { links }), limits };
+  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, variables, bindings, ...(links === undefined ? {} : { links }), ...(preDeploy === undefined ? {} : { preDeploy }), limits };
+}
+
+/** Validates an argv declaration without permitting a shell expression. */
+export function preDeployCommand(value: unknown): string[] | undefined | null {
+  if (value === undefined) return undefined;
+  // An empty array deliberately clears a previously configured hook. It is
+  // normalized away before a revision is persisted or sent to the agent.
+  if (!Array.isArray(value) || value.length > preDeployMaximumArguments) return null;
+  if (value.some((part) => typeof part !== "string" || part.length === 0 || part.length > preDeployMaximumArgumentLength || /[\0\r\n]/.test(part))) return null;
+  if (value.length === 0) return [];
+  const command = value as string[];
+  if (!command[0]?.trim() || command.reduce((total, part) => total + part.length, 0) > preDeployMaximumTotalLength) return null;
+  return [...command];
 }
 
 function objectOfStrings(value: unknown, maximumEntries: number, maximumLength: number): Record<string, string> | null {

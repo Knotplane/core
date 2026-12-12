@@ -31,10 +31,13 @@ services:
       AGENT_SOCKET: /run/knotplane/agent.sock
       DOCKER_SOCKET: /var/run/docker.sock
       KNOTPLANE_ROUTE_DIRECTORY: /routes
+      KNOTPLANE_BACKUP_DIRECTORY: /backups
+      KNOTPLANE_BACKUP_MAX_BYTES: ${KNOTPLANE_BACKUP_MAX_BYTES:-67108864}
       KNOTPLANE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-knotplane}
     volumes:
       - knotplane-agent:/run/knotplane
       - knotplane-routes:/routes
+      - knotplane-backups:/backups
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - management
@@ -67,6 +70,7 @@ volumes:
   knotplane-agent:
   knotplane-routes:
   knotplane-certificates:
+  knotplane-backups:
 
 networks:
   management: {}

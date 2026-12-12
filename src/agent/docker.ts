@@ -7,7 +7,7 @@ export type DockerResponse = {
 
 export interface DockerTransport {
   request(method: string, path: string, body?: unknown): Promise<DockerResponse>;
-  requestBuffer?(method: string, path: string): Promise<{ status: number; body: Buffer }>;
+  requestBuffer?(method: string, path: string, body?: unknown, contentType?: string, maximumBytes?: number): Promise<{ status: number; body: Buffer }>;
 }
 
 export class DockerApiError extends Error {
@@ -67,18 +67,52 @@ export class UnixDockerTransport implements DockerTransport {
     });
   }
 
-  async requestBuffer(method: string, path: string): Promise<{ status: number; body: Buffer }> {
+  async requestBuffer(
+    method: string,
+    path: string,
+    body?: unknown,
+    contentType?: string,
+    maximumBytes?: number,
+  ): Promise<{ status: number; body: Buffer }> {
+    const payload = Buffer.isBuffer(body)
+      ? body
+      : body === undefined
+        ? undefined
+        : Buffer.from(JSON.stringify(body));
     return new Promise((resolve, reject) => {
       const request = http.request(
-        { socketPath: this.socketPath, method, path, timeout: this.timeoutMs },
+        {
+          socketPath: this.socketPath,
+          method,
+          path,
+          timeout: this.timeoutMs,
+          headers: payload
+            ? { "content-type": contentType ?? (Buffer.isBuffer(body) ? "application/octet-stream" : "application/json"), "content-length": payload.length }
+            : undefined,
+        },
         (response) => {
+          const announced = Number(response.headers["content-length"] ?? 0);
+          if (maximumBytes !== undefined && Number.isFinite(announced) && announced > maximumBytes) {
+            response.resume();
+            reject(new Error("Docker response exceeds the configured size limit"));
+            return;
+          }
           const chunks: Buffer[] = [];
-          response.on("data", (chunk: Buffer) => chunks.push(chunk));
+          let size = 0;
+          response.on("data", (chunk: Buffer) => {
+            size += chunk.length;
+            if (maximumBytes !== undefined && size > maximumBytes) {
+              request.destroy(new Error("Docker response exceeds the configured size limit"));
+              return;
+            }
+            chunks.push(chunk);
+          });
           response.on("end", () => resolve({ status: response.statusCode ?? 500, body: Buffer.concat(chunks) }));
         },
       );
       request.on("timeout", () => request.destroy(new Error("Docker API timed out")));
       request.on("error", reject);
+      if (payload) request.write(payload);
       request.end();
     });
   }
@@ -107,15 +141,49 @@ export async function dockerRequest(
 
 /** Docker multiplexes non-TTY stdout and stderr in eight-byte framed chunks. */
 export function decodeDockerLogStream(buffer: Buffer): string {
-  if (buffer.length < 8) return buffer.toString("utf8");
+  return decodeDockerMultiplexedStream(buffer).toString("utf8");
+}
+
+/** Returns the merged stdout/stderr payload from a non-TTY Docker stream. */
+export function decodeDockerMultiplexedStream(buffer: Buffer): Buffer {
+  if (buffer.length < 8) return buffer;
   const chunks: Buffer[] = [];
   let offset = 0;
   while (offset + 8 <= buffer.length) {
     const size = buffer.readUInt32BE(offset + 4);
     const end = offset + 8 + size;
-    if (end > buffer.length) return buffer.toString("utf8");
+    if (end > buffer.length) return buffer;
     chunks.push(buffer.subarray(offset + 8, end));
     offset = end;
   }
-  return offset === buffer.length ? Buffer.concat(chunks).toString("utf8") : buffer.toString("utf8");
+  return offset === buffer.length ? Buffer.concat(chunks) : buffer;
+}
+
+/** Extracts only stdout from a non-TTY Docker stream, preserving binary output. */
+export function decodeDockerStdoutStream(buffer: Buffer, strict = false): Buffer {
+  if (buffer.length === 0) return buffer;
+  if (buffer.length < 8) {
+    if (strict) throw new Error("Docker exec stream is malformed");
+    return buffer;
+  }
+  const chunks: Buffer[] = [];
+  let offset = 0;
+  while (offset + 8 <= buffer.length) {
+    const stream = buffer[offset];
+    const size = buffer.readUInt32BE(offset + 4);
+    const end = offset + 8 + size;
+    if (end > buffer.length) {
+      if (strict) throw new Error("Docker exec stream is malformed");
+      return buffer;
+    }
+    if (stream !== 1 && stream !== 2) {
+      if (strict) throw new Error("Docker exec stream is malformed");
+      return buffer;
+    }
+    if (stream === 1) chunks.push(buffer.subarray(offset + 8, end));
+    offset = end;
+  }
+  if (offset === buffer.length) return Buffer.concat(chunks);
+  if (strict) throw new Error("Docker exec stream is malformed");
+  return buffer;
 }

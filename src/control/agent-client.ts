@@ -15,6 +15,7 @@ interface ReconcileInput {
   domains: string[];
   env: Record<string, string>;
   limits: ServiceSpec["limits"];
+  preDeploy?: string[];
   desired: DesiredState;
 }
 interface RestartInput extends ReconcileInput {
@@ -37,6 +38,14 @@ interface ResourceReconcileInput {
   credentials: ResourceCredentials;
   desired: DesiredState;
 }
+export interface PostgresBackupInput {
+  resource: ResourceReconcileInput;
+  containerId: string;
+  backupId: string;
+  sourceResourceId: string;
+  checksum?: string;
+}
+export interface PostgresBackupResult { bytes: number; checksum: string }
 
 function unixRequest<T>(
   socketPath: string,
@@ -137,6 +146,24 @@ export class AgentClient {
       this.socketPath,
       "POST",
       "/resources/reconcile",
+      input,
+      this.timeoutMs,
+    );
+  }
+  backupPostgres(input: PostgresBackupInput): Promise<PostgresBackupResult> {
+    return unixRequest<PostgresBackupResult>(
+      this.socketPath,
+      "POST",
+      "/postgres/backup",
+      input,
+      this.timeoutMs,
+    );
+  }
+  restorePostgres(input: PostgresBackupInput): Promise<PostgresBackupResult> {
+    return unixRequest<PostgresBackupResult>(
+      this.socketPath,
+      "POST",
+      "/postgres/restore",
       input,
       this.timeoutMs,
     );

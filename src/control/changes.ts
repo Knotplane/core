@@ -348,7 +348,7 @@ export class Changes {
     const id = this.serviceId(environmentId, item.name);
     const plannedLinkTargets = new Set(payload.services.map((entry) => entry.name));
     return id
-      ? this.store.deploy(id, spec, `change:${changeId}:${item.name}:deploy:${item.attempt}`, false, false, false, plannedLinkTargets).operationId
+      ? this.store.deploy(id, spec, `change:${changeId}:${item.name}:deploy:${item.attempt}`, false, false, false, false, plannedLinkTargets).operationId
       : this.store.createService(environmentId, item.name, spec, `change:${changeId}:${item.name}:create:${item.attempt}`, plannedLinkTargets).operationId;
   }
 
@@ -409,6 +409,7 @@ export class Changes {
         ...(preview && service.kind === "web" ? { domains: [`${this.previewDomain(targetId, service.name)}.localhost`] } : {}),
         bindings: Object.fromEntries(Object.entries(service.bindings).map(([alias, id]) => [alias, sourceResources.find((item) => item.id === id)?.name ?? ""])),
         ...(service.links ? { links: copy(service.links) } : {}),
+        ...(service.spec.preDeploy ? { preDeploy: copy(service.spec.preDeploy) } : {}),
         limits: copy(service.limits),
       })),
       actions: [],
@@ -440,7 +441,7 @@ export class Changes {
       const bindings = map(item.bindings);
       const variables = Object.hasOwn(item, "variables") ? map(item.variables) : undefined;
       if (variables) validateReferences(variables, bindings);
-      return { name: item.name, kind: validated.kind, ...(image ? { image } : { git: git! }), ...(validated.port === undefined ? {} : { port: validated.port }), ...(Object.hasOwn(item, "domains") ? { domains: validated.domains } : {}), ...(Object.hasOwn(item, "bindings") ? { bindings } : {}), ...(variables === undefined ? {} : { variables }), ...(Object.hasOwn(item, "links") ? { links: map(item.links) } : {}), limits: validated.limits };
+      return { name: item.name, kind: validated.kind, ...(image ? { image } : { git: git! }), ...(validated.port === undefined ? {} : { port: validated.port }), ...(Object.hasOwn(item, "domains") ? { domains: validated.domains } : {}), ...(Object.hasOwn(item, "bindings") ? { bindings } : {}), ...(variables === undefined ? {} : { variables }), ...(Object.hasOwn(item, "links") ? { links: map(item.links) } : {}), ...(Object.hasOwn(item, "preDeploy") && validated.preDeploy !== undefined ? { preDeploy: validated.preDeploy } : {}), limits: validated.limits };
     });
     const actions = asActions.map((item) => {
       if (!isRecord(item) || typeof item.serviceId !== "string" || !["start", "stop", "restart", "rollback"].includes(String(item.action))) throw new Error("A service action is invalid");
@@ -465,12 +466,13 @@ export class Changes {
       return [alias, id];
     }));
     const links = service.links === undefined && current ? current.spec.links : service.links;
+    const preDeploy = service.preDeploy === undefined && current ? current.spec.preDeploy : service.preDeploy;
     const domains = service.domains === undefined && current ? current.spec.domains : service.domains ?? [];
-    return { source: service.image ? { kind: "image", image: service.image } : { kind: "git", ...service.git! }, kind: service.kind, ...(service.port ? { port: service.port } : {}), domains, variables, bindings, ...(links && Object.keys(links).length ? { links } : {}), limits: service.limits } as ServiceSpec;
+    return { source: service.image ? { kind: "image", image: service.image } : { kind: "git", ...service.git! }, kind: service.kind, ...(service.port ? { port: service.port } : {}), domains, variables, bindings, ...(links && Object.keys(links).length ? { links } : {}), ...(preDeploy && preDeploy.length ? { preDeploy: [...preDeploy] } : {}), limits: service.limits } as ServiceSpec;
   }
 
   private changedFields(left: ServiceSpec, right: ServiceSpec): string[] {
-    return ["source", "kind", "port", "domains", "variables", "bindings", "links", "limits"].filter((field) => JSON.stringify(left[field as keyof ServiceSpec]) !== JSON.stringify(right[field as keyof ServiceSpec]));
+    return ["source", "kind", "port", "domains", "variables", "bindings", "links", "preDeploy", "limits"].filter((field) => JSON.stringify(left[field as keyof ServiceSpec]) !== JSON.stringify(right[field as keyof ServiceSpec]));
   }
   private services(environmentId: string): Array<ReturnType<Store["state"]>["services"][number] & { spec: ServiceSpec }> { return this.store.state().services.filter((item) => item.environmentId === environmentId) as Array<ReturnType<Store["state"]>["services"][number] & { spec: ServiceSpec }>; }
   private resources(environmentId: string) { return this.store.resources.listResources().filter((item) => item.environmentId === environmentId); }

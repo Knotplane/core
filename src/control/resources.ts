@@ -51,6 +51,13 @@ export interface ResourceRuntime {
   credentials: ResourceCredentials;
 }
 
+/** Internal recovery view. Credentials never leave the control-agent socket. */
+export interface ResourceInstance extends ResourceRuntime {
+  containerId: string | null;
+  state: ResourceState;
+  restorePending: boolean;
+}
+
 export interface ResourceCredentials {
   adminPassword: string;
   applicationUser: string;
@@ -196,6 +203,7 @@ export class ResourceStore {
       );
       CREATE INDEX IF NOT EXISTS resources_environment ON resources(environment_id);
     `);
+    this.ensureColumn("resources", "restore_pending", "INTEGER NOT NULL DEFAULT 0");
   }
 
   createResource(
@@ -332,7 +340,7 @@ export class ResourceStore {
       ).map((item) => item.resource_id),
     );
     const resources = this.db
-      .prepare("SELECT id, desired FROM resources")
+      .prepare("SELECT id, desired FROM resources WHERE restore_pending = 0")
       .all() as Array<{ id: string; desired: "running" | "stopped" }>;
     for (const resource of resources) {
       if (active.has(resource.id)) continue;
@@ -395,7 +403,7 @@ export class ResourceStore {
   listResources(): ResourceSummary[] {
     const rows = this.db
       .prepare(
-        "SELECT id, environment_id, name, type, state, last_error FROM resources ORDER BY name",
+        "SELECT id, environment_id, name, type, state, last_error, restore_pending FROM resources ORDER BY name",
       )
       .all() as Array<Record<string, unknown>>;
     return rows.map((row) => ({
@@ -403,7 +411,7 @@ export class ResourceStore {
       environmentId: String(row.environment_id),
       name: String(row.name),
       type: row.type as ResourceType,
-      state: row.state as ResourceState,
+      state: Number(row.restore_pending) === 1 && row.state !== "failed" ? "pending" : row.state as ResourceState,
       lastError: row.last_error as string | null,
     }));
   }
@@ -429,6 +437,34 @@ export class ResourceStore {
         String(row.encrypted_value),
       ),
     };
+  }
+
+  resourceInstance(resourceId: string): ResourceInstance | null {
+    const row = this.db.prepare(
+      `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, r.container_id, r.state, r.restore_pending, e.project_id, c.encrypted_value
+       FROM resources r JOIN environments e ON e.id = r.environment_id
+       JOIN resource_credentials c ON c.resource_id = r.id WHERE r.id = ?`,
+    ).get(resourceId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id), projectId: String(row.project_id), environmentId: String(row.environment_id),
+      name: String(row.name), type: row.type as ResourceType, desired: row.desired as "running" | "stopped",
+      revisionId: String(row.revision_id), containerId: row.container_id as string | null,
+      state: row.state as ResourceState, restorePending: Number(row.restore_pending) === 1,
+      credentials: this.vault.decrypt<ResourceCredentials>(String(row.encrypted_value)),
+    };
+  }
+
+  setRestorePending(resourceId: string, pending: boolean): void {
+    const result = this.db.prepare("UPDATE resources SET restore_pending = ?, updated_at = ? WHERE id = ?")
+      .run(pending ? 1 : 0, Date.now(), resourceId);
+    if (result.changes !== 1) throw new Error("Resource not found");
+  }
+
+  failRestore(resourceId: string, message: string): void {
+    const result = this.db.prepare("UPDATE resources SET state = 'failed', restore_pending = 1, last_error = ?, updated_at = ? WHERE id = ?")
+      .run(message.slice(0, 800), Date.now(), resourceId);
+    if (result.changes !== 1) throw new Error("Resource not found");
   }
 
   completeResource(
@@ -477,7 +513,7 @@ export class ResourceStore {
     validateReferences(validatedVariables, bindingEntries);
     for (const resourceId of Object.values(bindingEntries)) {
       const resource = this.db
-        .prepare("SELECT 1 FROM resources WHERE id = ? AND environment_id = ?")
+        .prepare("SELECT 1 FROM resources WHERE id = ? AND environment_id = ? AND restore_pending = 0")
         .get(resourceId, environmentId);
       if (!resource)
         throw new Error(
@@ -610,7 +646,7 @@ export class ResourceStore {
     for (const [alias, resourceId] of Object.entries(requestedBindings)) {
       const resource = this.db
         .prepare(
-          "SELECT type FROM resources WHERE id = ? AND environment_id = ? AND state = 'running'",
+          "SELECT type FROM resources WHERE id = ? AND environment_id = ? AND state = 'running' AND restore_pending = 0",
         )
         .get(resourceId, environmentId) as { type: ResourceType } | undefined;
       if (!resource) throw new Error(`Binding ${alias} is unavailable`);
@@ -673,7 +709,7 @@ export class ResourceStore {
     for (const [alias, resourceId] of Object.entries(requestedBindings)) {
       const resource = this.db
         .prepare(
-          "SELECT type FROM resources WHERE id = ? AND environment_id = ? AND state = 'running'",
+          "SELECT type FROM resources WHERE id = ? AND environment_id = ? AND state = 'running' AND restore_pending = 0",
         )
         .get(resourceId, environmentId) as { type: ResourceType } | undefined;
       if (!resource) throw new Error(`Binding ${alias} is unavailable`);
@@ -716,6 +752,11 @@ export class ResourceStore {
       error: row.error as string | null,
       nextAttemptAt: Number(row.next_attempt_at),
     };
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!columns.some((item) => item.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 }
 

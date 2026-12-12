@@ -1,4 +1,7 @@
-import { DockerApiError, dockerRequest, type DockerTransport } from "./docker.ts";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { DockerApiError, decodeDockerStdoutStream, dockerRequest, type DockerTransport } from "./docker.ts";
 import { assertStreamSucceeded } from "./delivery.ts";
 
 export type ManagedResourceType = "postgresql" | "valkey";
@@ -20,6 +23,14 @@ export type ManagedResourceRequest = {
 };
 
 export type ManagedResourceResult = { containerId: string | null; state: "running" | "stopped" };
+export type PostgresBackupRequest = {
+  resource: ManagedResourceRequest;
+  containerId: string;
+  backupId: string;
+  sourceResourceId: string;
+  checksum?: string;
+};
+export type PostgresBackupResult = { bytes: number; checksum: string };
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const namePattern = /^[a-z][a-z0-9-]{0,62}$/;
@@ -28,6 +39,8 @@ const databasePattern = /^db_[a-z0-9]{12}$/;
 const applicationUserPattern = /^app_[a-z0-9]{12}$/;
 const labelPrefix = "io.knotplane.";
 const managedLabel = `${labelPrefix}managed`;
+const postgresBackupMagic = "KNOTPLANE_PG_BACKUP_V1";
+const defaultBackupLimit = 64 * 1024 * 1024;
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -56,13 +69,81 @@ export function validateResourceReconcileRequest(value: unknown): ManagedResourc
   return input as unknown as ManagedResourceRequest;
 }
 
+export function validatePostgresBackupRequest(value: unknown, operation: "backup" | "restore"): PostgresBackupRequest {
+  const input = record(value);
+  if (!input) throw new Error("Request body must be a JSON object");
+  const resource = validateResourceReconcileRequest(input.resource);
+  if (resource.type !== "postgresql" || resource.desired !== "running") throw new Error("A running PostgreSQL resource is required");
+  if (typeof input.containerId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input.containerId)) throw new Error("containerId is invalid");
+  if (typeof input.backupId !== "string" || !uuidPattern.test(input.backupId)) throw new Error("backupId must be a UUID");
+  if (typeof input.sourceResourceId !== "string" || !uuidPattern.test(input.sourceResourceId)) throw new Error("sourceResourceId must be a UUID");
+  if (input.checksum !== undefined && (typeof input.checksum !== "string" || !/^[a-f0-9]{64}$/.test(input.checksum))) throw new Error("checksum is invalid");
+  if (operation === "backup" && input.sourceResourceId !== resource.resourceId) throw new Error("The backup source resource does not match its container");
+  if (operation === "restore" && input.sourceResourceId === resource.resourceId) throw new Error("A backup cannot restore over its source resource");
+  if (operation === "restore" && !input.checksum) throw new Error("A restore checksum is required");
+  return { resource, containerId: input.containerId, backupId: input.backupId, sourceResourceId: input.sourceResourceId, ...(typeof input.checksum === "string" ? { checksum: input.checksum } : {}) };
+}
+
 type DockerContainer = { Id: string; Labels?: Record<string, string> };
 type Inspection = { Id: string; Config?: { Image?: string; Labels?: Record<string, string> }; State?: { Running?: boolean; Health?: { Status?: string } } };
 
 export class ResourceReconciler {
   private readonly docker: DockerTransport;
   private readonly pending = new Map<string, Promise<ManagedResourceResult>>();
-  constructor(docker: DockerTransport) { this.docker = docker; }
+  private readonly backupDirectory: string;
+  private readonly backupKeyPath: string;
+  private readonly backupLimit: number;
+  constructor(docker: DockerTransport, options: { backupDirectory?: string; dataDirectory?: string; backupLimit?: number } = {}) {
+    this.docker = docker;
+    this.backupDirectory = options.backupDirectory ?? process.env.KNOTPLANE_BACKUP_DIRECTORY ?? ".backups";
+    this.backupKeyPath = path.join(options.dataDirectory ?? process.env.DATA_DIR ?? ".data", "postgres-backup.key");
+    this.backupLimit = options.backupLimit ?? parseBackupLimit(process.env.KNOTPLANE_BACKUP_MAX_BYTES);
+  }
+
+  async backupPostgres(input: PostgresBackupRequest): Promise<PostgresBackupResult> {
+    const request = validatePostgresBackupRequest(input, "backup");
+    const id = await this.requireRunningPostgres(request.resource, request.containerId);
+    const dump = await this.exec(id, ["pg_dump", "--format=custom", "--no-owner", "--no-acl", "--dbname", request.resource.credentials.database], request.resource.credentials);
+    if (dump.length === 0 || dump.length > this.backupLimit) throw new Error("PostgreSQL backup exceeds the configured size limit");
+    const context = backupContext(request.resource, request.backupId, request.sourceResourceId);
+    const encrypted = await this.encrypt(dump, context);
+    if (encrypted.length > this.backupLimit + 4096) throw new Error("PostgreSQL backup exceeds the configured size limit");
+    await fs.mkdir(this.backupDirectory, { recursive: true, mode: 0o700 });
+    await fs.chmod(this.backupDirectory, 0o700);
+    const destination = backupPath(this.backupDirectory, request.backupId);
+    const temporary = `${destination}.${randomBytes(8).toString("hex")}.tmp`;
+    try {
+      const handle = await fs.open(temporary, "wx", 0o600);
+      try { await handle.writeFile(encrypted); await handle.sync(); } finally { await handle.close(); }
+      await fs.link(temporary, destination);
+      await fs.rm(temporary, { force: true });
+    } catch (error) {
+      await fs.rm(temporary, { force: true }).catch(() => undefined);
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("A PostgreSQL backup with this ID already exists");
+      throw error;
+    }
+    return { bytes: encrypted.length, checksum: checksum(encrypted) };
+  }
+
+  async restorePostgres(input: PostgresBackupRequest): Promise<PostgresBackupResult> {
+    const request = validatePostgresBackupRequest(input, "restore");
+    const id = await this.requireRunningPostgres(request.resource, request.containerId);
+    const encrypted = await readBounded(backupPath(this.backupDirectory, request.backupId), this.backupLimit + 4096);
+    const actual = checksum(encrypted);
+    if (!timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(request.checksum!, "hex"))) throw new Error("PostgreSQL backup checksum does not match");
+    const dump = await this.decrypt(encrypted, backupContext(request.resource, request.backupId, request.sourceResourceId));
+    if (dump.length === 0 || dump.length > this.backupLimit) throw new Error("PostgreSQL backup is invalid");
+    await this.assertEmptyApplicationDatabase(id, request.resource.credentials);
+    const restoreName = `knotplane-restore-${request.backupId}-${randomBytes(8).toString("hex")}.dump`;
+    const restorePath = `/tmp/${restoreName}`;
+    try {
+      await this.putArchive(id, restoreName, dump);
+      await this.exec(id, ["pg_restore", "--no-owner", "--no-acl", "--single-transaction", "--exit-on-error", "--dbname", request.resource.credentials.database, restorePath], request.resource.credentials);
+    } finally {
+      await this.exec(id, ["rm", "-f", restorePath], request.resource.credentials).catch(() => undefined);
+    }
+    return { bytes: encrypted.length, checksum: actual };
+  }
 
   reconcile(request: ManagedResourceRequest): Promise<ManagedResourceResult> {
     const existing = this.pending.get(request.resourceId);
@@ -240,4 +321,175 @@ export class ResourceReconciler {
     const result = await dockerRequest(this.docker, "GET", `/exec/${segment(execId)}/json`) as { ExitCode?: number };
     if (result.ExitCode !== 0) throw new Error("PostgreSQL application role initialization failed");
   }
+
+  private async requireRunningPostgres(request: ManagedResourceRequest, containerId: string): Promise<string> {
+    const inspection = await this.inspect(containerId, request);
+    if (inspection.Id !== containerId || !inspection.State?.Running) throw new Error("The PostgreSQL container is not running");
+    if (inspection.Config?.Image !== "postgres:16-alpine") throw new Error("The managed container is not a supported PostgreSQL resource");
+    return inspection.Id;
+  }
+
+  private async exec(
+    containerId: string,
+    command: string[],
+    credentials: ManagedResourceRequest["credentials"],
+  ): Promise<Buffer> {
+    const created = await this.docker.request("POST", `/containers/${segment(containerId)}/exec`, {
+      AttachStdout: true,
+      AttachStderr: true,
+      Tty: false,
+      User: "0",
+      Env: [
+        `PGUSER=${credentials.applicationUser}`,
+        `PGPASSWORD=${credentials.applicationPassword}`,
+        `PGDATABASE=${credentials.database}`,
+      ],
+      Cmd: command,
+    });
+    if (created.status >= 300) throw new Error("PostgreSQL backup command could not be started");
+    const execId = record(created.body)?.Id;
+    if (typeof execId !== "string") throw new Error("PostgreSQL backup command did not return an exec ID");
+    if (!this.docker.requestBuffer) throw new Error("Docker transport does not support PostgreSQL backup streams");
+    const started = await this.docker.requestBuffer(
+      "POST",
+      `/exec/${segment(execId)}/start`,
+      { Detach: false, Tty: false },
+      undefined,
+      multiplexedWireLimit(this.backupLimit),
+    );
+    if (started.status >= 300) throw new Error("PostgreSQL backup command failed");
+    const stdout = decodeDockerStdoutStream(started.body, true);
+    if (stdout.length > this.backupLimit) throw new Error("PostgreSQL backup exceeds the configured size limit");
+    const result = await dockerRequest(this.docker, "GET", `/exec/${segment(execId)}/json`) as { ExitCode?: unknown };
+    if (result.ExitCode !== 0) throw new Error("PostgreSQL backup command failed");
+    return stdout;
+  }
+
+  private async assertEmptyApplicationDatabase(
+    containerId: string,
+    credentials: ManagedResourceRequest["credentials"],
+  ): Promise<void> {
+    const output = await this.exec(containerId, [
+      "psql", "-v", "ON_ERROR_STOP=1", "-At", "-c",
+      "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+    ], credentials);
+    if (output.toString("utf8").trim() !== "0") throw new Error("The restore target database is not empty");
+  }
+
+  private async putArchive(containerId: string, name: string, dump: Buffer): Promise<void> {
+    if (!this.docker.requestBuffer) throw new Error("Docker transport does not support PostgreSQL restore archives");
+    const result = await this.docker.requestBuffer(
+      "PUT",
+      `/containers/${segment(containerId)}/archive?path=%2Ftmp`,
+      tarFile(name, dump),
+      "application/x-tar",
+      4096,
+    );
+    if (result.status < 200 || result.status >= 300) throw new Error("PostgreSQL restore archive could not be staged");
+  }
+
+  private async encryptionKey(create = false): Promise<Buffer> {
+    await fs.mkdir(path.dirname(this.backupKeyPath), { recursive: true, mode: 0o700 });
+    if (!create) return this.readExistingBackupKey();
+    try { return await this.readExistingBackupKey(); }
+    catch (error) { if (!(error instanceof Error) || error.message !== "PostgreSQL backup key is unavailable") throw error; }
+    try {
+      try {
+        const backupFiles = await fs.readdir(this.backupDirectory);
+        if (backupFiles.some((filename) => filename.endsWith(".kpgb"))) throw new Error("PostgreSQL backup key is missing while encrypted backups exist");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      const key = randomBytes(32);
+      const handle = await fs.open(this.backupKeyPath, "wx", 0o600);
+      try { await handle.writeFile(key); await handle.sync(); } finally { await handle.close(); }
+      return key;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      return this.readExistingBackupKey();
+    }
+  }
+
+  private async readExistingBackupKey(): Promise<Buffer> {
+    try {
+      const details = await fs.stat(this.backupKeyPath);
+      if (!details.isFile() || (details.mode & 0o077) !== 0) throw new Error("PostgreSQL backup key permissions are unsafe");
+      const key = await fs.readFile(this.backupKeyPath);
+      if (key.length !== 32) throw new Error("PostgreSQL backup key is invalid");
+      return key;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("PostgreSQL backup key is unavailable");
+      throw error;
+    }
+  }
+
+  private async encrypt(value: Buffer, context: Buffer): Promise<Buffer> {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", await this.encryptionKey(true), iv);
+    cipher.setAAD(context);
+    const ciphertext = Buffer.concat([cipher.update(value), cipher.final()]);
+    const header = Buffer.from(JSON.stringify({ magic: postgresBackupMagic, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64") }) + "\n", "utf8");
+    return Buffer.concat([header, ciphertext]);
+  }
+
+  private async decrypt(value: Buffer, context: Buffer): Promise<Buffer> {
+    const newline = value.indexOf(0x0a);
+    if (newline < 1 || newline > 512) throw new Error("PostgreSQL backup is invalid");
+    let header: { magic?: unknown; iv?: unknown; tag?: unknown };
+    try { header = JSON.parse(value.subarray(0, newline).toString("utf8")) as typeof header; }
+    catch { throw new Error("PostgreSQL backup is invalid"); }
+    if (header.magic !== postgresBackupMagic || typeof header.iv !== "string" || typeof header.tag !== "string") throw new Error("PostgreSQL backup is invalid");
+    const key = await this.encryptionKey(false);
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(header.iv, "base64"));
+      decipher.setAAD(context);
+      decipher.setAuthTag(Buffer.from(header.tag, "base64"));
+      return Buffer.concat([decipher.update(value.subarray(newline + 1)), decipher.final()]);
+    } catch { throw new Error("PostgreSQL backup authentication failed"); }
+  }
+}
+
+function parseBackupLimit(value: string | undefined): number {
+  if (value === undefined || value === "") return defaultBackupLimit;
+  const limit = Number(value);
+  if (!Number.isSafeInteger(limit) || limit < 1024 * 1024 || limit > 512 * 1024 * 1024) throw new Error("KNOTPLANE_BACKUP_MAX_BYTES must be between 1 MiB and 512 MiB");
+  return limit;
+}
+
+/** Docker's non-TTY framing adds eight bytes per practical 512-byte chunk. */
+function multiplexedWireLimit(stdoutLimit: number): number {
+  return stdoutLimit + Math.ceil(stdoutLimit / 512) * 8 + 64 * 1024;
+}
+
+function backupPath(directory: string, backupId: string): string { return path.join(directory, `${backupId}.kpgb`); }
+
+function backupContext(resource: ManagedResourceRequest, backupId: string, sourceResourceId: string): Buffer {
+  return Buffer.from(JSON.stringify({ version: 1, instanceId: resource.instanceId, projectId: resource.projectId, sourceResourceId, backupId }), "utf8");
+}
+
+function checksum(value: Buffer): string { return createHash("sha256").update(value).digest("hex"); }
+
+async function readBounded(filename: string, maximum: number): Promise<Buffer> {
+  const details = await fs.lstat(filename);
+  if (!details.isFile() || (details.mode & 0o077) !== 0 || details.size < 1 || details.size > maximum) throw new Error("PostgreSQL backup is unavailable");
+  return fs.readFile(filename);
+}
+
+function tarFile(name: string, body: Buffer): Buffer {
+  if (!/^knotplane-restore-[0-9a-f-]{36}-[a-f0-9]{16}\.dump$/.test(name)) throw new Error("PostgreSQL restore archive name is invalid");
+  const header = Buffer.alloc(512);
+  header.write(name, 0, "ascii");
+  header.write("0000600\0", 100, "ascii");
+  header.write("0000000\0", 108, "ascii");
+  header.write("0000000\0", 116, "ascii");
+  header.write(body.length.toString(8).padStart(11, "0") + "\0", 124, "ascii");
+  header.write("00000000000\0", 136, "ascii");
+  header.fill(0x20, 148, 156);
+  header.write("0", 156, "ascii");
+  header.write("ustar\0", 257, "ascii");
+  header.write("00", 263, "ascii");
+  const sum = header.reduce((total, byte) => total + byte, 0);
+  header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
+  const padding = Buffer.alloc((512 - (body.length % 512)) % 512);
+  return Buffer.concat([header, body, padding, Buffer.alloc(1024)]);
 }

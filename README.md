@@ -90,6 +90,28 @@ PostgreSQLとValkeyはBindingで指定し、接続URLと資格情報は画面・
 返りません。サービス名は小文字のDNS安全な名前にし、URL参照先は同一Environmentの
 Webサービスに限られます。
 
+サービスには任意で `preDeploy` を指定できます。これは一つのコマンドを表す
+argv配列で、先頭要素が実行ファイル、以降が引数です。shell文字列ではないため、
+shell展開・パイプ・リダイレクトは行いません。
+
+```json
+{
+  "preDeploy": ["npm", "run", "migrate"]
+}
+```
+
+新しいrevisionのイメージを解決した後、公開routeを切り替える前に、同じEnvironmentと
+環境変数でこのコマンドを実行します。終了コード0の場合だけ新revisionへ切り替わります。
+失敗時は変更を `partially_failed` として記録し、既存revisionと公開routeをそのまま維持します。
+同じrevisionに対して失敗したpre-deployを自動再実行しません。Secretはargvに含めず、通常の
+service設定の環境変数として渡してください。DB migrationなどpre-deployが行った副作用は
+自動では取り消されないため、migration自体の後方互換性・rollbackはアプリケーション側で
+設計してください。
+
+`preDeploy` を省略した再デプロイ・Change・Preview同期では、既存のコマンドを維持します。
+`"preDeploy": []` は明示的な解除で、新しいrevisionにはコマンドを保存・実行しません。
+空でない指定では、各argv要素は空でない文字列で、先頭は空白だけにできません。
+
 `production` と `prod` は保護されます。CanvasまたはCLIの変更内容を確認して
 承認すると適用されます。Previewは本番の構成を独立したResourceとDomainへ複製し、
 本番のDBデータ・Secret値・Domainをコピーしません。Previewを閉じるとWorkloadと
@@ -147,12 +169,33 @@ readinessを確認します。イメージの再ビルド・再デプロイ・�
 control planeが再起動した手動再起動は安全のため失敗として記録され、勝手には再実行
 されません。通常のCanvas/APIの状態取得もサービスを再起動しません。
 
-バックアップは Compose の `knotplane-data` volume
-を丸ごと取得してください。中には control の SQLite (`/data/control.sqlite`)
-と、その値を復号する `/data/secret-key`
-が一緒にあります。片方だけを復元すると既存の環境変数・resource credential
-を復号できません。`knotplane-agent`、`knotplane-routes`、resource ごとの named
-volume も、復旧目標に応じて同じ時点で保全します。
+Knotplaneの制御情報を復旧するには Compose の `knotplane-data` volumeを丸ごと取得してください。
+ここにはcontrolのSQLite（`/data/control.sqlite`）と、その値を復号する`/data/secret-key`が
+あります。片方だけを復元すると既存の環境変数・resource credentialを復号できません。
+
+PostgreSQLの論理バックアップを復旧可能に保つには、同じバックアップ時点の次の三つを保全します。
+
+- `knotplane-backups` named volume内の暗号化アーティファクト（`/backups/*.kpgb`）
+- `knotplane-agent` named volume内の暗号鍵（agentの`/run/knotplane/postgres-backup.key`）
+- `knotplane-data` named volume内のcontrol metadata、`/data/control.sqlite`、`/data/secret-key`
+
+`postgres-backup.key`を失うと既存の`.kpgb`は復号できず、読み出せません。既定の一件あたりの
+論理バックアップ上限は64 MiBです（`KNOTPLANE_BACKUP_MAX_BYTES`で1 MiBから512 MiBまで変更可能）。
+現時点では自動削除・保持期間管理・冗長なoff-host保存はありません。同一ホスト上の別named volumeは
+ホスト障害や誤操作から守る災害対策ではないため、三つを整合した時点で暗号化して外部の安全な保管先へ
+複製してください。`knotplane-routes`、resourceごとのnamed volumeも、復旧目標に応じて同じ時点で
+保全します。
+
+PostgreSQL resource は Canvas または CLI から論理バックアップを作成できます。バックアップは
+Knotplane が作成した暗号化済みスナップショットだけを扱い、復元は同じProjectの新しい
+Environmentに新しいPostgreSQL resourceとして行います。稼働中のDB、既存Environment、
+既存resourceを上書きする操作はありません。復元後は対象EnvironmentのアプリにBindingを
+追加して内容を確認してから、必要な切替を明示的に行ってください。
+
+この最初の実装は `pg_dump` / `pg_restore` による時点バックアップです。PITRではありません。
+PITRにはbase backupに加えて継続したWAL archiveと復元可能時刻の管理が必要です。保持期間、
+外部保存先、Volume snapshot、外部通知も今後のP1B範囲です。バックアップや復元の失敗はCanvasの
+Alert一覧と履歴に残りますが、外部の監視も併用してください。
 
 ## P0 の範囲
 
@@ -245,4 +288,29 @@ KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
 KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
 KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
 node test/e2e/restart.mjs
+```
+
+PostgreSQL logical backup のE2Eは、アプリのBinding経由でスナップショット前後の行を作成し、
+source DBを再起動しても新しい値が保持されること、復元先にはスナップショット時点の値だけが
+入ること、source DBは変更されないことを確認します。信頼できるKnotplane生成バックアップしか
+復元しません。
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
+KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
+KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
+node test/e2e/backup.mjs
+```
+
+Pre-deploy command のE2Eは、保護環境で成功したargv形式のcommandだけを新しいrevisionの
+切替前に実行すること、失敗したcommandでは既存revisionと公開routeが維持されることを確認します。
+commandはshell文字列として評価されず、配列の先頭を実行ファイルとして扱います。
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
+KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
+KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
+node test/e2e/pre-deploy.mjs
 ```

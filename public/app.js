@@ -1,5 +1,5 @@
 (() => {
-  const state = { data: null, session: null, projectId: null, environmentId: null, selected: null, connectFrom: null, draft: {}, poll: null, canvas: null, inspectorTab: "overview" };
+  const state = { data: null, session: null, projectId: null, environmentId: null, selected: null, connectFrom: null, draft: {}, poll: null, canvas: null, inspectorTab: "overview", alertsOpen: false, backupSubmitting: new Set() };
   const $ = (value) => document.querySelector(value);
   const byId = (items, id) => (items || []).find((item) => item.id === id);
   const esc = (value) => String(value ?? "").replace(/[&<>\"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -9,6 +9,7 @@
   const project = () => byId(state.data?.projects, state.projectId);
   const environmentServices = () => (state.data?.services || []).filter((item) => item.environmentId === state.environmentId);
   const environmentResources = () => (state.data?.resources || []).filter((item) => item.environmentId === state.environmentId);
+  const environmentBackups = () => (state.data?.backups || []).filter((item) => item.environmentId === state.environmentId || item.targetEnvironmentId === state.environmentId);
   const draftFor = (service) => state.draft[service.id] || { bindings: { ...(service.bindings || {}) }, links: { ...(service.links || {}) } };
   const effectiveBindings = (service) => draftFor(service).bindings;
   const effectiveLinks = (service) => draftFor(service).links;
@@ -46,7 +47,7 @@
     const environments = (state.data.environments || []).filter((item) => item.projectId === state.projectId && !item.closedAt);
     if (!environments.some((item) => item.id === state.environmentId)) state.environmentId = environments.find((item) => item.name === "production")?.id || environments[0]?.id || null;
   }
-  function render() { renderProjectPicker(); renderEnvironmentTabs(); renderCanvas(); renderChanges(); }
+  function render() { renderProjectPicker(); renderEnvironmentTabs(); renderCanvas(); renderChanges(); renderAlerts(); }
   function renderProjectPicker() {
     const select = $("#project-select"); select.replaceChildren();
     for (const item of state.data.projects || []) { const option = new Option(item.name, item.id, false, item.id === state.projectId); select.add(option); }
@@ -82,8 +83,12 @@
     const service = byId(environmentServices(), item.id); area.className = "inspector-body";
     if (!service) {
       const users = environmentServices().filter((candidate) => Object.values(candidate.bindings || {}).includes(item.id));
-      area.innerHTML = `<p class="kicker">RESOURCE</p><h2>${esc(item.name)}</h2><p class="type-pill">${esc(item.type)} · ${esc(item.state)}</p><p>接続中のサービス</p><div class="binding-summary">${users.length ? users.map((candidate) => esc(candidate.name)).join("<br>") : "まだ接続されていません"}</div><button id="inspect-resource-add" class="button soft">サービスをつなぐ</button>`;
-      $("#inspect-resource-add").onclick = () => { const candidate = environmentServices()[0]; if (candidate) openConnectModal(candidate, item); else openServiceModal(); }; return;
+      const postgres = item.type === "postgresql";
+      const jobs = environmentBackups().filter((job) => job.resourceId === item.id || job.targetResourceId === item.id).sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+      area.innerHTML = `<p class="kicker">RESOURCE</p><h2>${esc(item.name)}</h2><p class="type-pill">${esc(item.type)} · ${esc(item.state)}</p><p>接続中のサービス</p><div class="binding-summary">${users.length ? users.map((candidate) => esc(candidate.name)).join("<br>") : "まだ接続されていません"}</div><button id="inspect-resource-add" class="button soft">サービスをつなぐ</button>${postgres ? backupPanel(item, jobs) : ""}`;
+      $("#inspect-resource-add").onclick = () => { const candidate = environmentServices()[0]; if (candidate) openConnectModal(candidate, item); else openServiceModal(); };
+      if (postgres) wireBackupPanel(item, jobs);
+      return;
     }
     const bound = Object.entries(effectiveBindings(service)).map(([alias, id]) => [alias, byId(state.data.resources, id)]).filter(([, resource]) => resource);
     const links = Object.entries(effectiveLinks(service)).map(([alias, name]) => [alias, environmentServices().find((candidate) => candidate.name === name)]).filter(([, target]) => target);
@@ -104,6 +109,97 @@
     area.querySelectorAll("[data-inspector-tab]").forEach((button) => button.onclick = () => { state.inspectorTab = button.dataset.inspectorTab; renderInspector(); });
     $("#copy-private-url")?.addEventListener("click", () => navigator.clipboard.writeText(`http://${service.name}.knotplane.internal:${Number(service.port)}`).then(() => toast("Private URLをコピーしました")).catch(() => toast("コピーできませんでした")));
     $("#inspect-git")?.addEventListener("click", openGitModal); $("#git-from-inspector")?.addEventListener("click", () => { openServiceModal(service); const source = $("#service-form")?.elements.source; if (source) { source.value = "git"; source.dispatchEvent(new Event("change")); } });
+  }
+  function backupStatus(job) {
+    const value = String(job.status || "queued");
+    return value === "succeeded" ? "完了" : value === "failed" ? "失敗" : value === "running" ? "実行中" : "待機中";
+  }
+  function timestamp(value) {
+    const date = new Date(Number(value));
+    return Number.isFinite(date.valueOf()) ? new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium", timeStyle: "medium" }).format(date) : "時刻を確認中";
+  }
+  function byteSize(value) {
+    const bytes = Number(value);
+    if (!Number.isFinite(bytes) || bytes < 0) return "サイズを確認中";
+    return bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  function backupPanel(resource, jobs) {
+    const row = (job) => {
+      const restore = job.kind === "backup" && job.status === "succeeded" ? `<button class="tiny" data-restore-backup="${esc(job.id)}">別環境へ復元</button>` : "";
+      const retry = job.status === "failed" ? `<button class="tiny" data-retry-backup="${esc(job.id)}">もう一度</button>` : "";
+      const target = job.kind === "restore" && job.status === "succeeded" && job.targetEnvironmentId ? `<button class="tiny" data-open-restored="${esc(job.targetEnvironmentId)}">環境を開く</button>` : "";
+      const timeLabel = job.kind === "backup" ? "取得日時" : "開始日時";
+      const recordedAt = job.kind === "backup" ? (job.completedAt || job.createdAt) : job.createdAt;
+      const detail = [`${timeLabel} ${timestamp(recordedAt)}`, job.kind === "backup" && job.bytes ? `保存サイズ ${byteSize(job.bytes)}` : "", job.targetEnvironmentName ? `復元先 ${job.targetEnvironmentName}` : "", job.error || ""].filter(Boolean).map(esc).join(" · ");
+      return `<article class="backup-row status-${esc(job.status)}"><div><strong>${job.kind === "restore" ? "復元" : "スナップショット"} · ${backupStatus(job)}</strong><small>${detail}</small></div><div>${restore}${retry}${target}</div></article>`;
+    };
+    const currentRows = jobs.slice(0, 6).map(row).join("");
+    const olderRows = jobs.slice(6).map(row).join("");
+    return `<section class="backup-panel"><div class="backup-heading"><div><p class="kicker">RECOVERY</p><h3>バックアップ</h3></div><button id="create-backup" class="tiny primary">今すぐ作成</button></div><p class="backup-note">このDBの内容を暗号化して、この端末のローカル保存領域に保管します。<strong>自動削除なし</strong>。復元は必ず新しい独立環境へ行い、現在のDBは変更しません。</p><div class="backup-history">${currentRows || "<span class=\"empty-small\">まだバックアップはありません。</span>"}${olderRows ? `<details class="backup-older"><summary>以前のバックアップを表示（${jobs.length - 6}件）</summary><div class="backup-history">${olderRows}</div></details>` : ""}</div></section>`;
+  }
+  function wireBackupPanel(resource, jobs) {
+    $("#create-backup")?.addEventListener("click", () => createBackup(resource));
+    document.querySelectorAll("[data-restore-backup]").forEach((element) => element.addEventListener("click", () => openRestoreModal(jobs.find((job) => job.id === element.dataset.restoreBackup), resource)));
+    document.querySelectorAll("[data-retry-backup]").forEach((element) => element.addEventListener("click", () => retryBackup(jobs.find((job) => job.id === element.dataset.retryBackup), resource)));
+    document.querySelectorAll("[data-open-restored]").forEach((element) => element.addEventListener("click", () => openRestoredEnvironment(element.dataset.openRestored)));
+  }
+  async function createBackup(resource) {
+    const key = `backup:${resource.id}`;
+    if (state.backupSubmitting.has(key)) return;
+    state.backupSubmitting.add(key); const action = $("#create-backup"); if (action) action.disabled = true;
+    try { await api("/backups", { method: "POST", body: { resourceId: resource.id } }); toast("バックアップを開始しました"); await refresh(); }
+    catch (error) { toast(error.message); }
+    finally { state.backupSubmitting.delete(key); if (action) action.disabled = false; }
+  }
+  function restoreSlug(value) { return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "restore"; }
+  function defaultRestoreName(resource) {
+    const taken = new Set((state.data?.environments || []).filter((environment) => environment.projectId === state.projectId).map((environment) => String(environment.name).toLowerCase()));
+    const stamp = new Date().toISOString().replace(/\D/g, "").slice(4, 14);
+    const base = `${restoreSlug(resource.name)}-restore-${stamp}`.slice(0, 63).replace(/-+$/g, "") || "restore";
+    let candidate = base, suffix = 2;
+    while (taken.has(candidate)) { const ending = `-${suffix}`; candidate = `${base.slice(0, 63 - ending.length).replace(/-+$/g, "") || "restore"}${ending}`; suffix += 1; }
+    return candidate;
+  }
+  function openRestoreModal(job, resource) {
+    if (!job) return;
+    modal(`<p class="kicker">RESTORE TO ISOLATED ENVIRONMENT</p><h2>${esc(resource.name)} を別環境へ復元</h2><p>新しい環境と新しいPostgreSQLだけを作成します。現在の環境、DB、Binding、データは変更しません。</p><form id="restore-form"><label>新しい環境名<input name="environmentName" value="${esc(defaultRestoreName(resource))}" pattern="[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?" maxlength="63" required></label><p class="webhook-note">このバックアップが取得された時点の内容を復元します。作成先は既存の環境名にできず、復元後に自動で環境を切り替えることもありません。</p><button class="button primary">新しい環境へ復元</button></form>`);
+    $("#restore-form").onsubmit = async (event) => { event.preventDefault(); const form = event.currentTarget, values = new FormData(form), name = String(values.get("environmentName") || "").trim(), key = `restore:${job.id}`; if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(name)) return toast("環境名は小文字の英数字とハイフンで、先頭と末尾を英数字にしてください"); if ((state.data?.environments || []).some((environment) => environment.projectId === state.projectId && String(environment.name).toLowerCase() === name.toLowerCase())) return toast("その環境名はすでに使われています"); if (state.backupSubmitting.has(key)) return; state.backupSubmitting.add(key); const submit = form.querySelector("button[type=submit], button:not([type])"); if (submit) submit.disabled = true; try { await api(`/backups/${job.id}/restore`, { method: "POST", body: { environmentName: name } }); closeModal(); toast("別環境への復元を開始しました"); await refresh(); } catch (error) { toast(error.message); } finally { state.backupSubmitting.delete(key); if (submit) submit.disabled = false; } };
+  }
+  function retryBackup(job, resource) {
+    if (!job) return;
+    if (job.kind === "restore") return openRestoreModal({ ...job, id: job.backupId || job.id, kind: "backup", status: "succeeded" }, resource);
+    createBackup(resource);
+  }
+  function openRestoredEnvironment(id) {
+    if (!id || !state.data?.environments?.some((environment) => environment.id === id)) return toast("復元先の環境を確認中です");
+    state.environmentId = id; state.selected = null; state.connectFrom = null; render();
+  }
+  function alertDetail(detail) { return /pre[- ]?deploy.*(?:complete|safe)/i.test(String(detail || "")) ? "デプロイの切替前に停止しました。Pre-deploy command の設定を確認してください。" : String(detail || "詳細を確認してください"); }
+  function backupFailureResolved(job, jobs) {
+    const failedAt = Number(job.completedAt || job.createdAt || 0);
+    if (job.kind === "backup") return jobs.some((candidate) => candidate.kind === "backup" && candidate.resourceId === job.resourceId && candidate.status === "succeeded" && Number(candidate.completedAt || candidate.createdAt || 0) > failedAt);
+    return jobs.some((candidate) => candidate.kind === "restore" && candidate.backupId === job.backupId && candidate.status === "succeeded" && Number(candidate.completedAt || candidate.createdAt || 0) > failedAt);
+  }
+  function dedupeAlerts(alerts) {
+    const grouped = new Map();
+    for (const alert of alerts) { const key = `${alert.targetId || alert.kind}:${alert.detail}`; const prior = grouped.get(key); if (prior) prior.count += 1; else grouped.set(key, { ...alert, count: 1 }); }
+    return [...grouped.values()].map((alert) => ({ ...alert, title: alert.count > 1 ? `${alert.title}（同じ問題 ${alert.count}件）` : alert.title }));
+  }
+  function currentAlerts() {
+    const failure = (kind, item, detail, targetId) => ({ key: `${kind}:${item.id || item.name}`, kind, title: `${item.name || "操作"} が失敗しました`, detail: alertDetail(detail), targetId });
+    const serviceAlerts = environmentServices().filter((item) => item.state === "failed" || item.lastError).map((item) => failure("service", item, item.lastError, item.id));
+    const resourceAlerts = environmentResources().filter((item) => item.state === "failed" || item.lastError).map((item) => failure("resource", item, item.lastError, item.id));
+    const changeAlerts = (state.data?.changes || []).filter((item) => item.environmentId === state.environmentId && item.status === "partially_failed").map((item) => { const failed = item.items?.find((entry) => entry.error); const target = [...environmentServices(), ...environmentResources()].find((candidate) => candidate.name === failed?.name); return { key: `change:${item.id}`, kind: "change", title: "変更の適用に失敗しました", detail: alertDetail(failed?.error || "再試行または内容の確認が必要です"), targetId: target?.id }; });
+    const jobs = environmentBackups();
+    const backupAlerts = jobs.filter((item) => item.status === "failed" && !backupFailureResolved(item, jobs)).map((item) => ({ key: `backup:${item.id}`, kind: "backup", title: `${item.kind === "restore" ? "復元" : "バックアップ"}に失敗しました`, detail: alertDetail(item.error), targetId: item.targetEnvironmentId === state.environmentId && item.targetResourceId ? item.targetResourceId : item.resourceId }));
+    return dedupeAlerts([...serviceAlerts, ...resourceAlerts, ...changeAlerts, ...backupAlerts]);
+  }
+  function renderAlerts() {
+    const alerts = currentAlerts(), buttons = [$("#alerts-button"), $("#mobile-alerts-button")].filter(Boolean), badges = [$("#alerts-count"), $("#mobile-alerts-count")].filter(Boolean), popover = $("#alerts-popover");
+    badges.forEach((badge) => { badge.hidden = alerts.length === 0; badge.textContent = String(alerts.length); }); buttons.forEach((button) => { button.classList.toggle("has-alerts", alerts.length > 0); button.setAttribute("aria-expanded", String(state.alertsOpen)); }); popover.hidden = !state.alertsOpen;
+    if (!state.alertsOpen) return;
+    popover.innerHTML = `<header><strong>通知</strong><span>${alerts.length ? `${alerts.length}件の要確認` : "問題はありません"}</span></header>${alerts.length ? alerts.map((alert) => `<button class="alert-row" data-alert-target="${esc(alert.targetId || "")}"><strong>${esc(alert.title)}</strong><small>${esc(alert.detail)}</small></button>`).join("") : "<p class=\"empty-small\">失敗した操作はありません。復旧すると自動的にこの一覧から消えます。</p>"}`;
+    popover.querySelectorAll("[data-alert-target]").forEach((element) => element.addEventListener("click", () => { const target = [...environmentServices(), ...environmentResources()].find((item) => item.id === element.dataset.alertTarget); if (target) { state.selected = target; state.alertsOpen = false; render(); } }));
   }
   function renderChanges() {
     const list = $("#changes-list"); list.replaceChildren(); const changes = (state.data.changes || []).filter((item) => item.environmentId === state.environmentId && !["applied", "discarded", "rejected"].includes(item.status));
@@ -135,9 +231,9 @@
     $("#connect-form").onsubmit = (event) => { event.preventDefault(); const values = new FormData(event.currentTarget); const alias = String(values.get("alias")); const targetValue = resource ? target.id : target.name; if (aliases[alias] && aliases[alias] !== targetValue) return toast(`${alias} は別の接続に使われています`); const draft = draftFor(service); if (resource) draft.bindings[alias] = target.id; else { draft.links[alias] = target.name; if (values.get("reciprocal") === "on") { const reverse = draftFor(target); const reverseAlias = `${service.name.replace(/[^a-z0-9]+/g, "_").toUpperCase()}_URL`; if (reverse.links[reverseAlias] && reverse.links[reverseAlias] !== service.name) return toast(`${reverseAlias} は別の接続に使われています`); reverse.links[reverseAlias] = service.name; state.draft[target.id] = reverse; } } state.draft[service.id] = draft; closeModal(); state.selected = service; toast("Bindingを下書きに追加しました"); render(); };
   }
   function toLogicalService(service, bindings = service.bindings, links = service.links, omitVariables = true) {
-    const logical = Object.fromEntries(Object.entries(bindings || {}).map(([alias, id]) => [alias, byId(state.data.resources, id)?.name]).filter(([, name]) => name)); const value = { name: service.name, kind: service.kind, ...(service.git ? { git: service.git } : { image: service.image }), ...(service.kind === "web" && service.port ? { port: service.port, domains: service.domains || [] } : {}), bindings: logical, links: links || {}, limits: service.limits || {} }; if (!omitVariables) value.variables = {}; return value;
+    const logical = Object.fromEntries(Object.entries(bindings || {}).map(([alias, id]) => [alias, byId(state.data.resources, id)?.name]).filter(([, name]) => name)); const value = { name: service.name, kind: service.kind, ...(service.git ? { git: service.git } : { image: service.image }), ...(service.kind === "web" && service.port ? { port: service.port, domains: service.domains || [] } : {}), bindings: logical, links: links || {}, limits: service.limits || {}, ...(service.preDeploy ? { preDeploy: service.preDeploy } : {}) }; if (!omitVariables) value.variables = {}; return value;
   }
-  function directServiceSpec(service, bindings = service.bindings, links = service.links) { return { kind: service.kind, ...(service.git ? { git: service.git } : { image: service.image }), ...(service.kind === "web" && service.port ? { port: service.port, domains: service.domains || [] } : {}), bindings, links: links || {}, limits: service.limits || {} }; }
+  function directServiceSpec(service, bindings = service.bindings, links = service.links) { return { kind: service.kind, ...(service.git ? { git: service.git } : { image: service.image }), ...(service.kind === "web" && service.port ? { port: service.port, domains: service.domains || [] } : {}), bindings, links: links || {}, limits: service.limits || {}, ...(service.preDeploy ? { preDeploy: service.preDeploy } : {}) }; }
   async function unbind(service, alias) { const draft = draftFor(service); delete draft.bindings[alias]; state.draft[service.id] = draft; render(); }
   async function unlink(service, alias) { const draft = draftFor(service); delete draft.links[alias]; state.draft[service.id] = draft; render(); }
   async function stageDraft() { const services = environmentServices().filter((service) => state.draft[service.id]).map((service) => { const draft = draftFor(service); return toLogicalService(service, draft.bindings, draft.links, true); }); if (!services.length) return; try { const change = await api("/changes", { method: "POST", body: { environmentId: state.environmentId, services } }); state.draft = {}; if (!isProtected(selectedEnvironment())) { await api(`/changes/${change.id}/apply`, { method: "POST", body: { specHash: change.specHash } }); toast("Bindingの適用を開始しました"); } else toast("Bindingをステージしました。変更を確認してください。"); await refresh(); } catch (error) { toast(error.message); } }
@@ -180,7 +276,7 @@
     modal(`<p class="kicker">CREATE</p><h2>何を置きますか</h2><div class="create-menu"><button data-create="git"><span>GitHub repository</span><small>pushでデプロイ</small></button><button data-create="image"><span>Docker image</span><small>イメージから実行</small></button><button data-create="postgresql"><span>PostgreSQL</span><small>永続データベース</small></button><button data-create="valkey"><span>Valkey</span><small>キャッシュとキュー</small></button></div>`);
     $("#modal-content").querySelectorAll("[data-create]").forEach((button) => button.onclick = () => { const type = button.dataset.create; closeModal(); if (type === "git") { openServiceModal(); const source = $("#service-form")?.elements.source; if (source) { source.value = "git"; source.dispatchEvent(new Event("change")); } } else if (type === "image") openServiceModal(); else openResourceModalWithType(type); });
   }
-  function openMobileMenu() { modal(`<p class="kicker">MENU</p><h2>${esc(project()?.name || "Knotplane")}</h2><div class="create-menu"><button data-mobile-action="network"><span>内部ネットワーク</span><small>Private URLs</small></button><button data-mobile-action="preview"><span>Previewを作成</span><small>一時環境</small></button><button data-mobile-action="sync"><span>環境を同期</span><small>構成だけをコピー</small></button><button data-mobile-action="logout"><span>ログアウト</span><small>Controlからサインアウト</small></button></div>`); $("#modal-content").querySelectorAll("[data-mobile-action]").forEach((button) => button.onclick = async () => { const action = button.dataset.mobileAction; closeModal(); if (action === "network") openNetworkModal(); else if (action === "preview") openPreviewModal(); else if (action === "sync") openSyncModal(); else { await $("#logout-button").onclick(); } }); }
+  function openMobileMenu() { const alertCount = currentAlerts().length; modal(`<p class="kicker">MENU</p><h2>${esc(project()?.name || "Knotplane")}</h2><div class="create-menu"><button data-mobile-action="alerts"><span>通知${alertCount ? `（${alertCount}件）` : ""}</span><small>${alertCount ? "確認が必要な項目" : "問題はありません"}</small></button><button data-mobile-action="network"><span>内部ネットワーク</span><small>Private URLs</small></button><button data-mobile-action="preview"><span>Previewを作成</span><small>一時環境</small></button><button data-mobile-action="sync"><span>環境を同期</span><small>構成だけをコピー</small></button><button data-mobile-action="logout"><span>ログアウト</span><small>Controlからサインアウト</small></button></div>`); $("#modal-content").querySelectorAll("[data-mobile-action]").forEach((button) => button.onclick = async () => { const action = button.dataset.mobileAction; closeModal(); if (action === "alerts") { state.alertsOpen = true; renderAlerts(); } else if (action === "network") openNetworkModal(); else if (action === "preview") openPreviewModal(); else if (action === "sync") openSyncModal(); else { await $("#logout-button").onclick(); } }); }
   function openResourceModalWithType(type) { openResourceModal(); const field = $("#resource-form")?.elements.type; if (field) field.value = type; }
   function openSyncModal() {
     const target = selectedEnvironment();
@@ -194,13 +290,25 @@
   function suggestedServiceName(value, currentId) { const base = String(value || "").replace(/\.git$/i, "").split("/").filter(Boolean).pop()?.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "web"; const taken = new Set(environmentServices().filter((service) => service.id !== currentId).map((service) => service.name)); let candidate = base.slice(0, 63).replace(/-+$/g, "") || "web", suffix = 2; while (taken.has(candidate)) { candidate = `${base.slice(0, Math.max(1, 62 - String(suffix).length))}-${suffix}`; suffix += 1; } return candidate; }
   function openServiceModal(service) {
     const environment = selectedEnvironment(); if (!environment) return toast("先に環境を作成してください"); const isGit = Boolean(service?.git);
-    modal(`<p class="kicker">${service ? "SERVICE SETTINGS" : "DEPLOY SERVICE"}</p><h2>${service ? esc(service.name) : "サービスをデプロイ"}</h2><form id="service-form"><label>サービス名 <span>Webは小文字の英数字とハイフン</span><input name="name" value="${esc(service?.name || "web-api")}" ${service ? "readonly" : ""} placeholder="web-api" required></label><label>種類<select name="kind"><option value="web" ${service?.kind !== "bot" ? "selected" : ""}>Web / API</option><option value="bot" ${service?.kind === "bot" ? "selected" : ""}>Bot / Worker</option></select></label><label>ソース<select name="source"><option value="image" ${!isGit ? "selected" : ""}>Docker image</option><option value="git" ${isGit ? "selected" : ""}>Git repository</option></select></label><div id="image-fields"><label>Image<input name="image" value="${esc(service?.image || "knotplane-demo:local")}"></label></div><div id="git-fields" ${isGit ? "" : "hidden"}><label>GitHub repository<input name="gitUrl" value="${esc(service?.git?.url || "")}" placeholder="owner/repo または https://github.com/owner/repo"></label><p class="webhook-note">公開GitHubリポジトリとDockerfileが必要です。pushの自動デプロイは作成後にWebhookを設定します。</p><label>Branch / commit<input name="gitRef" value="${esc(service?.git?.ref || "main")}"></label><label>サブディレクトリ<input name="gitSubdirectory" value="${esc(service?.git?.subdirectory || "")}"></label></div><div id="web-fields"><label>Port<input name="port" type="number" min="1" max="65535" value="${esc(service?.port || 3000)}"></label><label>Domain <span>カンマ区切り</span><input name="domains" value="${esc((service?.domains || []).join(","))}" placeholder="app.knotplane.localhost"></label></div><details><summary>環境変数と制限</summary><p class="secret-note">値は保存後に表示されません。変更するときだけ入力します。</p><label>環境変数<textarea name="variables" rows="4" placeholder="KEY=value を1行ずつ"></textarea></label><div class="limit-grid"><label>CPU<input name="cpu" type="number" step="0.1" value="${esc(service?.limits?.cpu || "")}"></label><label>Memory MB<input name="memoryMB" type="number" value="${esc(service?.limits?.memoryMB || "")}"></label></div></details><button class="button primary">${isProtected(environment) ? "変更を確認する" : service ? "再デプロイ" : "デプロイ"}</button></form>`);
+    modal(`<p class="kicker">${service ? "SERVICE SETTINGS" : "DEPLOY SERVICE"}</p><h2>${service ? esc(service.name) : "サービスをデプロイ"}</h2><form id="service-form"><label>サービス名 <span>Webは小文字の英数字とハイフン</span><input name="name" value="${esc(service?.name || "web-api")}" ${service ? "readonly" : ""} placeholder="web-api" required></label><label>種類<select name="kind"><option value="web" ${service?.kind !== "bot" ? "selected" : ""}>Web / API</option><option value="bot" ${service?.kind === "bot" ? "selected" : ""}>Bot / Worker</option></select></label><label>ソース<select name="source"><option value="image" ${!isGit ? "selected" : ""}>Docker image</option><option value="git" ${isGit ? "selected" : ""}>Git repository</option></select></label><div id="image-fields"><label>Image<input name="image" value="${esc(service?.image || "knotplane-demo:local")}"></label></div><div id="git-fields" ${isGit ? "" : "hidden"}><label>GitHub repository<input name="gitUrl" value="${esc(service?.git?.url || "")}" placeholder="owner/repo または https://github.com/owner/repo"></label><p class="webhook-note">公開GitHubリポジトリとDockerfileが必要です。pushの自動デプロイは作成後にWebhookを設定します。</p><label>Branch / commit<input name="gitRef" value="${esc(service?.git?.ref || "main")}"></label><label>サブディレクトリ<input name="gitSubdirectory" value="${esc(service?.git?.subdirectory || "")}"></label></div><div id="web-fields"><label>Port<input name="port" type="number" min="1" max="65535" value="${esc(service?.port || 3000)}"></label><label>Domain <span>カンマ区切り</span><input name="domains" value="${esc((service?.domains || []).join(","))}" placeholder="app.knotplane.localhost"></label></div><details><summary>環境変数と制限</summary><p class="secret-note">値は保存後に表示されません。変更するときだけ入力します。</p><label>環境変数<textarea name="variables" rows="4" placeholder="KEY=value を1行ずつ"></textarea></label><label>Pre-deploy command <span>JSON argv</span><textarea name="preDeploy" rows="3" placeholder='["npm","run","migrate"]'>${esc(service?.preDeploy?.length ? JSON.stringify(service.preDeploy) : "")}</textarea><p class="secret-note">新しいデプロイの切替前に一度だけ実行します。秘密情報は書かず、引数をJSON配列で指定してください。新規サービスの空欄は未設定です。既存サービスでは空欄または <code>[]</code> で設定を削除します。</p></label><div class="limit-grid"><label>CPU<input name="cpu" type="number" step="0.1" value="${esc(service?.limits?.cpu || "")}"></label><label>Memory MB<input name="memoryMB" type="number" value="${esc(service?.limits?.memoryMB || "")}"></label></div></details><button class="button primary">${isProtected(environment) ? "変更を確認する" : service ? "再デプロイ" : "デプロイ"}</button></form>`);
     const form = $("#service-form"), source = form.elements.source, kind = form.elements.kind, nameInput = form.elements.name, gitInput = form.elements.gitUrl, imageInput = form.elements.image; nameInput.dataset.autoName = service ? "false" : "true"; nameInput.addEventListener("input", () => { nameInput.dataset.autoName = "false"; }); const autoName = (value) => { if (!service && nameInput.dataset.autoName === "true") nameInput.value = suggestedServiceName(value); }; const sync = () => { $("#git-fields").hidden = source.value !== "git"; $("#image-fields").hidden = source.value === "git"; $("#web-fields").hidden = kind.value === "bot"; }; source.onchange = sync; kind.onchange = sync; gitInput?.addEventListener("change", () => { const normalized = normalizedGitHubUrl(gitInput.value); if (normalized) { gitInput.value = normalized; autoName(normalized); } }); imageInput?.addEventListener("change", () => autoName(imageInput.value));
-    form.onsubmit = async (event) => { event.preventDefault(); try { const values = new FormData(form), variables = parseVariables(values.get("variables")), isWeb = values.get("kind") === "web", name = String(values.get("name")); if (isWeb && !isPrivateDnsName(name)) throw new Error("Webサービス名は小文字の英数字とハイフンで入力してください。"); const gitUrl = values.get("source") === "git" ? normalizedGitHubUrl(values.get("gitUrl")) : null; if (values.get("source") === "git" && !gitUrl) throw new Error("GitHub repositoryは owner/repo または https://github.com/owner/repo で入力してください。"); const spec = { name, kind: values.get("kind"), ...(isWeb ? { port: Number(values.get("port")), domains: String(values.get("domains") || "").split(",").map((item) => item.trim()).filter(Boolean) } : {}), ...(gitUrl ? { git: { url: gitUrl, ref: values.get("gitRef") || undefined, subdirectory: values.get("gitSubdirectory") || undefined } } : { image: values.get("image") }), bindings: service ? effectiveBindings(service) : {}, links: service ? effectiveLinks(service) : {}, limits: compact({ cpu: numberOrUndefined(values.get("cpu")), memoryMB: numberOrUndefined(values.get("memoryMB")) }), ...(Object.keys(variables).length ? { variables } : {}) };
+    form.onsubmit = async (event) => { event.preventDefault(); try { const values = new FormData(form), variables = parseVariables(values.get("variables")), preDeploy = parsePreDeploy(values.get("preDeploy"), Boolean(service)), isWeb = values.get("kind") === "web", name = String(values.get("name")); if (isWeb && !isPrivateDnsName(name)) throw new Error("Webサービス名は小文字の英数字とハイフンで入力してください。"); const gitUrl = values.get("source") === "git" ? normalizedGitHubUrl(values.get("gitUrl")) : null; if (values.get("source") === "git" && !gitUrl) throw new Error("GitHub repositoryは owner/repo または https://github.com/owner/repo で入力してください。"); const spec = { name, kind: values.get("kind"), ...(isWeb ? { port: Number(values.get("port")), domains: String(values.get("domains") || "").split(",").map((item) => item.trim()).filter(Boolean) } : {}), ...(gitUrl ? { git: { url: gitUrl, ref: values.get("gitRef") || undefined, subdirectory: values.get("gitSubdirectory") || undefined } } : { image: values.get("image") }), bindings: service ? effectiveBindings(service) : {}, links: service ? effectiveLinks(service) : {}, limits: compact({ cpu: numberOrUndefined(values.get("cpu")), memoryMB: numberOrUndefined(values.get("memoryMB")) }), ...(Object.keys(variables).length ? { variables } : {}), ...(preDeploy !== undefined ? { preDeploy } : {}) };
       await stageChange({ environmentId: environment.id, services: [toLogicalForSpec(spec)] }, async () => { if (service) await api(`/services/${service.id}/deploy`, { method: "POST", body: spec }); else await api("/services", { method: "POST", body: { ...spec, environmentId: environment.id } }); toast(service ? "再デプロイを開始しました" : "デプロイを開始しました"); await refresh(); }); closeModal(); } catch (error) { toast(error.message); } };
   }
   function toLogicalForSpec(spec) { return { ...spec, bindings: Object.fromEntries(Object.entries(spec.bindings || {}).map(([alias, id]) => [alias, byId(state.data.resources, id)?.name]).filter(([, name]) => name)) }; }
   function parseVariables(value) { const output = {}; for (const raw of String(value || "").split("\n")) { if (!raw.trim()) continue; const index = raw.indexOf("="); if (index < 1) throw new Error("環境変数は KEY=value の形式で入力してください"); output[raw.slice(0, index).trim()] = raw.slice(index + 1); } return output; }
+  function parsePreDeploy(value, editing) {
+    const raw = String(value || "").trim();
+    if (!raw) return editing ? [] : undefined;
+    let command;
+    try { command = JSON.parse(raw); } catch { throw new Error("Pre-deploy command はJSON配列で入力してください"); }
+    if (!Array.isArray(command)) throw new Error("Pre-deploy command はJSON配列で入力してください");
+    if (command.length === 0) return editing ? [] : undefined;
+    if (!command.length || command.length > 64) throw new Error("Pre-deploy command は1〜64個の引数を持つ配列にしてください");
+    if (command.some((entry) => typeof entry !== "string" || entry.length === 0 || entry.length > 1024 || /[\0\r\n]/.test(entry)) || command[0].trim().length === 0) throw new Error("Pre-deploy command は先頭に実行コマンドを指定し、各引数を改行なしの1〜1024文字にしてください");
+    if (command.reduce((total, entry) => total + entry.length, 0) > 8192) throw new Error("Pre-deploy command は合計8192文字以内にしてください");
+    return command;
+  }
   function numberOrUndefined(value) { return String(value || "").trim() ? Number(value) : undefined; }
   function compact(value) { return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)); }
   function openPreviewModal() { const environment = selectedEnvironment(); if (!environment) return toast("先に環境を選択してください"); modal(`<p class="kicker">PREVIEW ENVIRONMENT</p><h2>Previewを作成</h2><p>${esc(environment.name)} の構成を分離した一時環境に複製します。データとシークレットの値はコピーしません。</p><form id="preview-form"><label>名前<input name="name" value="preview-${Date.now().toString().slice(-5)}" required></label><label>有効時間<select name="ttlHours"><option value="24">24時間</option><option value="72">3日間</option><option value="168">7日間</option></select></label><button class="button primary">Previewを作成</button></form>`); $("#preview-form").onsubmit = async (event) => { event.preventDefault(); const values = new FormData(event.currentTarget); try { const result = await api("/previews", { method: "POST", body: { sourceEnvironmentId: environment.id, name: values.get("name"), ttlHours: Number(values.get("ttlHours")) } }); state.environmentId = result.environment.id; closeModal(); toast("Previewを作成しました"); await refresh(); } catch (error) { toast(error.message); } }; }
@@ -219,7 +327,7 @@
   $("#login-form").onsubmit = async (event) => { event.preventDefault(); try { await api("/login", { method: "POST", body: { password: new FormData(event.currentTarget).get("password") } }); await refreshSession(); } catch (error) { setOutput("#login-message", error.message); } };
   $("#logout-button").onclick = async () => { await api("/logout", { method: "POST" }).catch(() => {}); clearInterval(state.poll); state.poll = null; $("#logout-button").hidden = true; await refreshSession(); };
   $("#project-select").onchange = (event) => { state.projectId = event.target.value; state.environmentId = null; state.selected = null; state.connectFrom = null; state.draft = {}; selectDefaults(); render(); };
-  $("#new-project-button").onclick = openProjectModal; $("#new-service-button").onclick = openCreatePalette; $("#empty-deploy").onclick = openCreatePalette; $("#new-preview-button").onclick = openPreviewModal; $("#mobile-menu").onclick = openMobileMenu; $("#close-inspector").onclick = () => { state.selected = null; renderCanvas(); };
-  $("#modal-close").onclick = closeModal; $("#modal-backdrop").onclick = (event) => { if (event.target === event.currentTarget) closeModal(); }; document.addEventListener("pointerdown", (event) => { if (state.selected && event.target.closest("#graph-canvas") && !event.target.closest(".kp-node")) { state.selected = null; renderCanvas(); } }); document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (state.connectFrom) { state.connectFrom = null; state.selected = null; renderCanvas(); toast("Bindingの選択を取り消しました"); } closeModal(); } if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); openCreatePalette(); } });
+  $("#new-project-button").onclick = openProjectModal; $("#new-service-button").onclick = openCreatePalette; $("#empty-deploy").onclick = openCreatePalette; $("#new-preview-button").onclick = openPreviewModal; $("#mobile-menu").onclick = openMobileMenu; [$("#alerts-button"), $("#mobile-alerts-button")].filter(Boolean).forEach((button) => button.onclick = () => { state.alertsOpen = !state.alertsOpen; renderAlerts(); }); $("#close-inspector").onclick = () => { state.selected = null; renderCanvas(); };
+  $("#modal-close").onclick = closeModal; $("#modal-backdrop").onclick = (event) => { if (event.target === event.currentTarget) closeModal(); }; document.addEventListener("pointerdown", (event) => { if (state.alertsOpen && !event.target.closest("#alerts-popover, #alerts-button, #mobile-alerts-button")) { state.alertsOpen = false; renderAlerts(); } if (state.selected && event.target.closest("#graph-canvas") && !event.target.closest(".kp-node")) { state.selected = null; renderCanvas(); } }); document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (state.alertsOpen) { state.alertsOpen = false; renderAlerts(); } if (state.connectFrom) { state.connectFrom = null; state.selected = null; renderCanvas(); toast("Bindingの選択を取り消しました"); } closeModal(); } if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); openCreatePalette(); } });
   refreshSession();
 })();
