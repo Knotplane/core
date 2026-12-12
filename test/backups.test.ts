@@ -114,6 +114,21 @@ test("rejects overwrite-like restores, protects idempotency, and never replays i
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("retention reservation prevents a new restore and referenced generations cannot be reserved", async () => {
+  const { directory, store, backups } = fixture();
+  try {
+    const source = runningPostgres(store);
+    const backup = backups.create(source.resource.resourceId, "policy-source", "policy-id");
+    await backups.tick();
+    assert.equal(backups.reservePolicyBackupDeletion(backup.id, "policy-id"), true);
+    assert.throws(() => backups.restore(backup.id, "Retention race"), /unavailable/);
+    backups.releasePolicyBackupDeletion(backup.id, "policy-id");
+    const restore = backups.restore(backup.id, "Retention child");
+    assert.ok(restore.id);
+    assert.equal(backups.reservePolicyBackupDeletion(backup.id, "policy-id"), false);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("backup API requires an owner session and same-origin requests without exposing archive data", async () => {
   const { directory, store, backups } = fixture();
   try {

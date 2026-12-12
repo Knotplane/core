@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -158,6 +158,29 @@ test("restores only a verified encrypted backup into a fresh distinct resource",
     const restore = docker.calls.find((call) => (call.body as { Cmd?: string[] })?.Cmd?.[0] === "pg_restore");
     assert.deepEqual((restore?.body as { Cmd: string[] }).Cmd.slice(0, 5), ["pg_restore", "--no-owner", "--no-acl", "--single-transaction", "--exit-on-error"]);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("restores a verified encrypted archive copied back from configured offsite storage", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "knotplane-pg-backup-"));
+  const original = process.env.KNOTPLANE_RECOVERY_OFFSITE_DIRECTORY;
+  const docker = new FakeDocker();
+  try {
+    const backups = path.join(directory, "backups");
+    const offsite = path.join(directory, "offsite");
+    const reconciler = new ResourceReconciler(docker, { dataDirectory: path.join(directory, "keys"), backupDirectory: backups, backupLimit: 1024 * 1024 });
+    const saved = await reconciler.backupPostgres({ resource: source, containerId: "source", backupId, sourceResourceId: source.resourceId });
+    const encrypted = await readFile(path.join(backups, `${backupId}.kpgb`));
+    await mkdir(offsite, { mode: 0o700 }); await chmod(offsite, 0o700);
+    await writeFile(path.join(offsite, `${backupId}.kpgb`), encrypted, { mode: 0o600 });
+    await rm(path.join(backups, `${backupId}.kpgb`));
+    process.env.KNOTPLANE_RECOVERY_OFFSITE_DIRECTORY = offsite;
+    const restored = await reconciler.restorePostgres({ resource: target, containerId: "target", backupId, sourceResourceId: source.resourceId, checksum: saved.checksum });
+    assert.equal(restored.checksum, saved.checksum);
+    assert.deepEqual(await readFile(path.join(backups, `${backupId}.kpgb`)), encrypted);
+  } finally {
+    if (original === undefined) delete process.env.KNOTPLANE_RECOVERY_OFFSITE_DIRECTORY; else process.env.KNOTPLANE_RECOVERY_OFFSITE_DIRECTORY = original;
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("refuses tampered backups, a non-empty target, source overwrite, and foreign containers", async () => {

@@ -165,7 +165,8 @@ Canvasから実行するサービスの再起動は、対象サービスを選�
 readinessを確認します。イメージの再ビルド・再デプロイ・データ削除は行いません。
 
 対象は稼働中のWebサービスまたはBotです。PostgreSQL/Valkeyの再起動、複数サービスの
-一括復旧、定期的な自動再起動、外部への障害通知はまだこの機能の対象外です。途中で
+一括復旧、定期的な自動再起動は対象外です。Recovery policy と署名付きallowlist先への
+alertは別機能として利用できます。途中で
 control planeが再起動した手動再起動は安全のため失敗として記録され、勝手には再実行
 されません。通常のCanvas/APIの状態取得もサービスを再起動しません。
 
@@ -181,10 +182,10 @@ PostgreSQLの論理バックアップを復旧可能に保つには、同じバ�
 
 `postgres-backup.key`を失うと既存の`.kpgb`は復号できず、読み出せません。既定の一件あたりの
 論理バックアップ上限は64 MiBです（`KNOTPLANE_BACKUP_MAX_BYTES`で1 MiBから512 MiBまで変更可能）。
-現時点では自動削除・保持期間管理・冗長なoff-host保存はありません。同一ホスト上の別named volumeは
-ホスト障害や誤操作から守る災害対策ではないため、三つを整合した時点で暗号化して外部の安全な保管先へ
-複製してください。`knotplane-routes`、resourceごとのnamed volumeも、復旧目標に応じて同じ時点で
-保全します。
+Recovery policyは5分から7日間隔で生成し、policy世代だけを保持数に従って削除できます。offsite copyを
+有効にするにはoperator所有の絶対パスをAgentへmountし、コピー済みの世代だけを削除対象にします。同一ホスト上の
+別named volumeはホスト障害から守らないため、offsite copyと復元試験を実運用前に確認してください。
+`knotplane-routes`、resourceごとのnamed volumeも、復旧目標に応じて保全します。
 
 PostgreSQL resource は Canvas または CLI から論理バックアップを作成できます。バックアップは
 Knotplane が作成した暗号化済みスナップショットだけを扱い、復元は同じProjectの新しい
@@ -192,17 +193,54 @@ Environmentに新しいPostgreSQL resourceとして行います。稼働中のDB
 既存resourceを上書きする操作はありません。復元後は対象EnvironmentのアプリにBindingを
 追加して内容を確認してから、必要な切替を明示的に行ってください。
 
-この最初の実装は `pg_dump` / `pg_restore` による時点バックアップです。PITRではありません。
-PITRにはbase backupに加えて継続したWAL archiveと復元可能時刻の管理が必要です。保持期間、
-外部保存先、Volume snapshot、外部通知も今後のP1B範囲です。バックアップや復元の失敗はCanvasの
-Alert一覧と履歴に残りますが、外部の監視も併用してください。
+通常のbackupは `pg_dump` / `pg_restore` による論理backupです。PITRは新規PostgreSQL Resourceを
+`KNOTPLANE_PITR_ENABLED=1` で作成した場合だけ使え、base backupとWAL archiveから別Environmentへ
+時点復旧します。外部保存、Volume snapshot、alertのprovider deliveryはoperator設定と個別の復元試験が必要です。
+バックアップや復元の失敗はCanvasのAlert一覧と履歴に残りますが、外部の監視も併用してください。
+
+## P1B–P2 の運用機能
+
+Canvasの環境選択後にある「運用」から、Group、Micro DB、Document、Bucket、Queue、Cron、Actor、
+Workflow、メールの送信キュー、trusted Worker、Session、Snapshot、復旧、静的Site、Pluginを操作できます。
+Groupは同じPrivate Network内の作業単位であり、通信経路を分断するものではありません。Resourceを作る
+Groupを選び、期限・所有数の上限・Capability・読み取り専用のShareをそこで管理します。削除または期限切れの
+Groupに属するResourceとCapabilityは回収対象になります。
+
+CLIは `sdk` checkoutでビルド後、同じ操作を `platform` サブコマンドで呼べます。
+
+```bash
+cd ../sdk
+npm run build
+npm run knotplane -- platform databases list --project my-project --environment development
+npm run knotplane -- platform groups create --project my-project --environment development \
+  --data '{"name":"builds","maxResources":20}'
+```
+
+`knotplane mcp` は標準入出力のMCPサーバーです。既定で環境・サービス・Resourceの読み取りだけを公開します。
+変更案の作成を使うときだけ `--allow-propose` を明示します。Capabilityは短期・Group・Audience・操作名で固定され、
+発行時に一度だけ表示されます。owner cookieやDocker socketを子アプリへ渡しません。
+
+P2のWorkerとSessionは、ownerが `trusted: true` と指定した自分のコードのための機能です。実行時はネットワーク、
+host mount、Docker socket、継承環境変数を持たない一時コンテナに制限します。第三者の任意コード公開実行環境、
+複数利用者の隔離、CPU時間の正確な課金計測は提供しません。
+
+P1BのRecovery policyはPostgreSQLの暗号化論理backupを5分から7日間で定期作成できます。offsiteコピーは
+operatorが所有する絶対パスのbind mountを設定した場合だけ有効です。PITRは新規作成時に
+`KNOTPLANE_PITR_ENABLED=1` を指定したPostgreSQL Resourceだけで利用します。詳細は
+[recovery](docs/recovery.md)、[PITR](docs/pitr.md)、[platform](docs/platform.md)、
+[runtime](docs/runtime.md)を参照してください。
+
+P2Dのreplicaとscale-to-zeroは公開されたstateless Web serviceに限ります。DB、Queue consumer、Bot、
+WebSocket、shared volumeには適用できません。単一DockerホストのためHA、複数node/region、自動再配置、
+外部Providerのdelivery保証はありません。
 
 ## P0 の範囲
 
 これは単一 Docker
-ホスト向けです。RBAC/複数ユーザー、課金、水平スケール、外部シークレット管理、バックアップ復元
-UI、監査ログ、高可用性は P0
-の対象外です。インターネット公開前には、ホスト分離・監視・バックアップ復元試験・脆弱性更新方針を整えてください。
+ホスト向けです。RBAC/複数ユーザー、課金、外部シークレット管理、複数node/region、高可用性、
+第三者コード実行、外部Providerのdelivery保証は対象外です。P2Dの水平スケールはeligibleな
+stateless Web serviceだけを対象にします。インターネット公開前には、ホスト分離・監視・
+バックアップ復元試験・脆弱性更新方針を整えてください。
 
 ## テスト
 
@@ -313,4 +351,17 @@ KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
 KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
 KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
 node test/e2e/pre-deploy.mjs
+```
+
+P1D–P2のplatform E2Eは、GroupのCapability、Micro DBとSnapshotの複製、trusted Workerの
+idempotency、Queueのlease/ack、Group削除後のCapability拒否を確認します。Worker実行用のDocker
+imageをAgentが利用できる検証環境で実行してください。専用Compose projectのデータだけを使い、
+実行後も検査用のProjectは残ります。
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
+KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
+KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
+npm run test:e2e:platform
 ```

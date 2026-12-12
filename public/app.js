@@ -47,7 +47,10 @@
     const environments = (state.data.environments || []).filter((item) => item.projectId === state.projectId && !item.closedAt);
     if (!environments.some((item) => item.id === state.environmentId)) state.environmentId = environments.find((item) => item.name === "production")?.id || environments[0]?.id || null;
   }
-  function render() { renderProjectPicker(); renderEnvironmentTabs(); renderCanvas(); renderChanges(); renderAlerts(); }
+  function render() {
+    renderProjectPicker(); renderEnvironmentTabs(); renderCanvas(); renderChanges(); renderAlerts();
+    window.dispatchEvent(new CustomEvent("knotplane:scope", { detail: { projectId: state.projectId, environmentId: state.environmentId } }));
+  }
   function renderProjectPicker() {
     const select = $("#project-select"); select.replaceChildren();
     for (const item of state.data.projects || []) { const option = new Option(item.name, item.id, false, item.id === state.projectId); select.add(option); }

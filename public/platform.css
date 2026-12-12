@@ -1,0 +1,342 @@
+.platform-open {
+  border: 1px solid #374151;
+  color: #d1d5db;
+}
+.platform-requires-group {
+  padding: 22px;
+  border: 1px dashed #4d6585;
+  border-radius: 10px;
+  background: #172033;
+}
+.platform-requires-group h3 {
+  margin: 0;
+  color: #f8fafc;
+  font-size: 16px;
+}
+.platform-requires-group p {
+  max-width: 540px;
+  color: #cbd5e1;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.platform-shade {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: #0008;
+}
+.platform-drawer {
+  position: fixed;
+  z-index: 31;
+  top: 0;
+  right: 0;
+  width: min(720px, 100vw);
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  color: #e5e7eb;
+  background: #111827;
+  border-left: 1px solid #374151;
+  box-shadow: -20px 0 55px #0008;
+}
+.platform-drawer header {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: space-between;
+  padding: 22px 24px 15px;
+  border-bottom: 1px solid #334155;
+}
+.platform-drawer header h2 {
+  margin: 3px 0 0;
+  font-size: 22px;
+}
+.platform-drawer header small {
+  color: #7dd3fc;
+  letter-spacing: 0.12em;
+}
+.platform-drawer nav {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 3px;
+  overflow: auto;
+  padding: 10px 16px;
+  border-bottom: 1px solid #334155;
+}
+.platform-drawer nav button {
+  white-space: nowrap;
+  border: 0;
+  border-radius: 7px;
+  padding: 8px 11px;
+  color: #9ca3af;
+  background: transparent;
+}
+.platform-drawer nav button.active {
+  color: white;
+  background: #263650;
+}
+.platform-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px 22px 36px;
+}
+.platform-group {
+  display: grid;
+  grid-template-columns: 1fr auto auto auto;
+  gap: 12px;
+  align-items: end;
+  margin-bottom: 15px;
+  padding: 14px;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  background: #172033;
+}
+.platform-group span,
+.platform-group small {
+  display: block;
+  color: #94a3b8;
+  font-size: 12px;
+}
+.platform-group strong {
+  display: block;
+  margin: 3px 0;
+}
+.platform-group label {
+  color: #e2e8f0;
+  font-size: 12px;
+}
+.platform-drawer button:focus-visible,
+.platform-drawer select:focus-visible,
+.platform-drawer input:focus-visible,
+.platform-drawer textarea:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 2px;
+}
+.platform-group select,
+.platform-form input,
+.platform-form select,
+.platform-form textarea {
+  box-sizing: border-box;
+  width: 100%;
+  border: 1px solid #475569;
+  border-radius: 6px;
+  padding: 8px;
+  color: #f8fafc;
+  background: #0f172a;
+  font: inherit;
+}
+.platform-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.platform-card {
+  min-width: 0;
+  padding: 15px;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  background: #151f30;
+}
+.platform-card h3 {
+  margin: 0;
+  color: #fff;
+  font-size: 15px;
+}
+.platform-card p {
+  margin: 5px 0 13px;
+  color: #9ca3af;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.platform-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 13px;
+}
+.platform-form label {
+  display: grid;
+  gap: 4px;
+  color: #cbd5e1;
+  font-size: 12px;
+}
+.platform-form textarea {
+  resize: vertical;
+}
+.platform-form output {
+  min-height: 0;
+  color: #fda4af;
+  font-size: 12px;
+}
+.platform-list {
+  padding: 0;
+  margin: 7px 0;
+  list-style: none;
+}
+.platform-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 0;
+  border-top: 1px solid #283548;
+}
+.platform-list strong,
+.platform-list small {
+  display: block;
+}
+.platform-list strong {
+  font-size: 13px;
+}
+.platform-list small {
+  max-width: 260px;
+  overflow: hidden;
+  color: #94a3b8;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.platform-list > li > div:last-child {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+}
+.platform-list > li > div:last-child {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.platform-list a {
+  color: #7dd3fc;
+  font-size: 12px;
+}
+.platform-empty {
+  color: #94a3b8;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.platform-shortcuts {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 9px;
+  margin-bottom: 14px;
+}
+.platform-shortcuts button {
+  min-height: 80px;
+  padding: 11px;
+  text-align: left;
+  color: #fff;
+  background: #151f30;
+  border: 1px solid #334155;
+  border-radius: 9px;
+}
+.platform-shortcuts strong,
+.platform-shortcuts span {
+  display: block;
+}
+.platform-shortcuts span {
+  margin-top: 5px;
+  color: #94a3b8;
+  font-size: 10px;
+  line-height: 1.35;
+}
+.platform-metrics {
+  display: flex;
+  gap: 20px;
+}
+.platform-metrics dt {
+  color: #94a3b8;
+  font-size: 11px;
+}
+.platform-metrics dd {
+  margin: 4px 0;
+  font-size: 20px;
+}
+.platform-error {
+  padding: 22px;
+  border: 1px solid #7f1d1d;
+  border-radius: 10px;
+  background: #28171a;
+}
+.platform-modal-backdrop {
+  position: fixed;
+  z-index: 40;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: #000a;
+}
+.platform-modal {
+  width: min(470px, 100%);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  padding: 22px;
+  color: #e5e7eb;
+  background: #172033;
+  border: 1px solid #475569;
+  border-radius: 12px;
+}
+.platform-modal h2 {
+  margin: 0 0 10px;
+  font-size: 18px;
+}
+.platform-modal p {
+  color: #cbd5e1;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.platform-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+  margin-top: 14px;
+}
+@media (max-width: 680px) {
+  .platform-drawer {
+    width: 100vw;
+  }
+  .platform-body {
+    padding: 14px;
+  }
+  .platform-grid,
+  .platform-shortcuts {
+    grid-template-columns: 1fr;
+  }
+  .platform-group {
+    gap: 8px;
+    grid-template-columns: 1fr;
+    margin-bottom: 10px;
+    padding: 12px;
+  }
+  .platform-open {
+    display: inline-flex;
+    min-height: 32px;
+    padding-inline: 9px;
+  }
+  .platform-list li {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .platform-list > li > div:last-child {
+    justify-content: flex-start;
+  }
+  .platform-list small {
+    max-width: min(100%, 280px);
+  }
+}
+@media (max-width: 420px) {
+  .platform-drawer header {
+    padding: 16px 14px 12px;
+  }
+  .platform-drawer header h2 {
+    font-size: 20px;
+  }
+  .platform-drawer nav {
+    flex-wrap: wrap;
+    gap: 4px;
+    overflow: visible;
+    padding: 8px 12px;
+  }
+  .platform-drawer nav button {
+    padding: 7px 9px;
+  }
+}

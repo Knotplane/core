@@ -22,6 +22,9 @@ export interface BackupJob {
   targetEnvironmentId: string | null;
   targetResourceId: string | null;
   targetEnvironmentName: string | null;
+  policyId: string | null;
+  offsiteCopiedAt: number | null;
+  retentionDeletingAt: number | null;
 }
 
 const environmentNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
@@ -66,9 +69,12 @@ export class Backups {
       CREATE INDEX IF NOT EXISTS backups_ready ON backups(status, created_at);
     `);
     this.ensureColumn("backups", "source_protected", "INTEGER");
+    this.ensureColumn("backups", "policy_id", "TEXT");
+    this.ensureColumn("backups", "offsite_copied_at", "INTEGER");
+    this.ensureColumn("backups", "retention_deleting_at", "INTEGER");
   }
 
-  create(resourceId: string, requestKey?: string): BackupJob {
+  create(resourceId: string, requestKey?: string, policyId?: string): BackupJob {
     const existing = this.byRequestKey(requestKey, { kind: "backup", resourceId });
     if (existing) return existing;
     const source = this.postgresSource(resourceId);
@@ -76,9 +82,9 @@ export class Backups {
     if (!sourceEnvironment) throw new Error("PostgreSQL backup source is unavailable");
     const id = randomUUID();
     const now = Date.now();
-    this.store.db.prepare(`INSERT INTO backups(id,kind,status,project_id,environment_id,resource_id,resource_name,source_protected,backup_id,target_environment_id,target_resource_id,target_environment_name,bytes,checksum,error,request_key,created_at,completed_at)
-      VALUES (?, 'backup', 'queued', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)`)
-      .run(id, source.projectId, source.environmentId, source.id, source.name, sourceEnvironment.protected ? 1 : 0, requestKey ?? null, now);
+    this.store.db.prepare(`INSERT INTO backups(id,kind,status,project_id,environment_id,resource_id,resource_name,source_protected,backup_id,target_environment_id,target_resource_id,target_environment_name,bytes,checksum,error,request_key,created_at,completed_at,policy_id,offsite_copied_at)
+      VALUES (?, 'backup', 'queued', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, NULL)`)
+      .run(id, source.projectId, source.environmentId, source.id, source.name, sourceEnvironment.protected ? 1 : 0, requestKey ?? null, now, policyId ?? null);
     this.audit("backup.queued", id, source.id);
     return this.get(id)!;
   }
@@ -89,7 +95,7 @@ export class Backups {
     if (!environmentNamePattern.test(environmentName) || /^(production|prod)$/i.test(environmentName.trim()))
       throw new Error("Restore environment name is invalid");
     const backup = this.get(backupId);
-    if (!backup || backup.kind !== "backup" || backup.status !== "succeeded" || !backup.checksum)
+    if (!backup || backup.kind !== "backup" || backup.status !== "succeeded" || !backup.checksum || backup.retentionDeletingAt !== null)
       throw new Error("Backup is unavailable for restore");
     const sourceEnvironment = this.store.environment(backup.environmentId);
     if (sourceEnvironment && sourceEnvironment.projectId !== backup.projectId)
@@ -127,6 +133,34 @@ export class Backups {
 
   list(): BackupJob[] {
     return (this.store.db.prepare("SELECT * FROM backups ORDER BY created_at DESC").all() as Array<Record<string, unknown>>).map((row) => this.map(row));
+  }
+
+  policyBackups(policyId: string): BackupJob[] {
+    return (this.store.db.prepare("SELECT * FROM backups WHERE policy_id = ? AND kind = 'backup' ORDER BY completed_at DESC, created_at DESC").all(policyId) as Array<Record<string, unknown>>).map((row) => this.map(row));
+  }
+
+  markOffsiteCopied(id: string): void {
+    this.store.db.prepare("UPDATE backups SET offsite_copied_at = ? WHERE id = ? AND kind = 'backup' AND status = 'succeeded'").run(Date.now(), id);
+  }
+
+  /** Atomically blocks new restore intents before any archive bytes are removed. */
+  reservePolicyBackupDeletion(id: string, policyId: string): boolean {
+    const result = this.store.db.prepare(`UPDATE backups SET retention_deleting_at = ? WHERE id = ? AND policy_id = ?
+      AND kind = 'backup' AND status = 'succeeded' AND retention_deleting_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM backups child WHERE child.backup_id = backups.id)`).run(Date.now(), id, policyId);
+    return result.changes === 1;
+  }
+
+  releasePolicyBackupDeletion(id: string, policyId: string): void {
+    this.store.db.prepare("UPDATE backups SET retention_deleting_at = NULL WHERE id = ? AND policy_id = ?").run(id, policyId);
+  }
+
+  /** Only a reserved, policy-owned, unused snapshot may be forgotten after the Agent deleted bytes. */
+  forgetPolicyBackup(id: string, policyId: string): boolean {
+    const result = this.store.db.prepare(`DELETE FROM backups WHERE id = ? AND policy_id = ? AND kind = 'backup' AND status = 'succeeded'
+      AND retention_deleting_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM backups child WHERE child.backup_id = backups.id)`).run(id, policyId);
+    return result.changes === 1;
   }
 
   recover(): void {
@@ -292,6 +326,8 @@ export class Backups {
       bytes: row.bytes === null ? null : Number(row.bytes), checksum: row.checksum as string | null, error: row.error as string | null,
       backupId: row.backup_id as string | null, targetEnvironmentId: row.target_environment_id as string | null,
       targetResourceId: row.target_resource_id as string | null, targetEnvironmentName: row.target_environment_name as string | null,
+      policyId: row.policy_id as string | null, offsiteCopiedAt: row.offsite_copied_at === null || row.offsite_copied_at === undefined ? null : Number(row.offsite_copied_at),
+      retentionDeletingAt: row.retention_deleting_at === null || row.retention_deleting_at === undefined ? null : Number(row.retention_deleting_at),
     };
   }
   private ensureColumn(table: string, column: string, definition: string): void {

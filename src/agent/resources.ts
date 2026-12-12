@@ -20,6 +20,8 @@ export type ManagedResourceRequest = {
     applicationPassword: string;
     database: string;
   };
+  /** Immutable at first start. Existing PostgreSQL resources are never altered. */
+  pitrEnabled?: boolean;
 };
 
 export type ManagedResourceResult = { containerId: string | null; state: "running" | "stopped" };
@@ -66,6 +68,7 @@ export function validateResourceReconcileRequest(value: unknown): ManagedResourc
     || typeof credentials.applicationPassword !== "string" || !credentialPattern.test(credentials.applicationPassword)
     || typeof credentials.applicationUser !== "string" || !applicationUserPattern.test(credentials.applicationUser)
     || typeof credentials.database !== "string" || !databasePattern.test(credentials.database)) throw new Error("credentials are invalid");
+  if (input.pitrEnabled !== undefined && input.pitrEnabled !== true && input.pitrEnabled !== false) throw new Error("pitrEnabled is invalid");
   return input as unknown as ManagedResourceRequest;
 }
 
@@ -128,7 +131,7 @@ export class ResourceReconciler {
   async restorePostgres(input: PostgresBackupRequest): Promise<PostgresBackupResult> {
     const request = validatePostgresBackupRequest(input, "restore");
     const id = await this.requireRunningPostgres(request.resource, request.containerId);
-    const encrypted = await readBounded(backupPath(this.backupDirectory, request.backupId), this.backupLimit + 4096);
+    const encrypted = await this.readRestoreArchive(request.backupId, request.checksum!);
     const actual = checksum(encrypted);
     if (!timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(request.checksum!, "hex"))) throw new Error("PostgreSQL backup checksum does not match");
     const dump = await this.decrypt(encrypted, backupContext(request.resource, request.backupId, request.sourceResourceId));
@@ -249,8 +252,13 @@ export class ResourceReconciler {
     const image = request.type === "postgresql" ? "postgres:16-alpine" : "valkey/valkey:8-alpine";
     const volumeTarget = request.type === "postgresql" ? "/var/lib/postgresql/data" : "/data";
     await this.ensureImage(image);
+    // PGDATA is already initialized by the official entrypoint with the right
+    // ownership. New resources opt into an immutable, resource-local WAL
+    // archive without changing a running database's configuration.
+    const archiveDirectory = "/var/lib/postgresql/data/knotplane-wal";
     const body = request.type === "postgresql" ? {
       Image: image, Labels: this.labels(request), Env: ["POSTGRES_USER=knotplane_admin", `POSTGRES_PASSWORD=${request.credentials.adminPassword}`, "POSTGRES_DB=postgres"],
+      ...(request.pitrEnabled ? { Cmd: ["postgres", "-c", "wal_level=replica", "-c", "archive_mode=on", "-c", "archive_timeout=60", "-c", `archive_command=mkdir -p ${archiveDirectory} && test ! -f ${archiveDirectory}/%f && cp %p ${archiveDirectory}/%f`] } : {}),
       Healthcheck: { Test: ["CMD-SHELL", "pg_isready -U knotplane_admin -d postgres"], Interval: 5_000_000_000, Timeout: 3_000_000_000, Retries: 12 },
       HostConfig: { NetworkMode: network, Mounts: [{ Type: "volume", Source: resourceVolumeName(request.resourceId), Target: volumeTarget }] },
       NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: [`knotplane-resource-${request.resourceId}`] } } },
@@ -430,6 +438,33 @@ export class ResourceReconciler {
     const ciphertext = Buffer.concat([cipher.update(value), cipher.final()]);
     const header = Buffer.from(JSON.stringify({ magic: postgresBackupMagic, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64") }) + "\n", "utf8");
     return Buffer.concat([header, ciphertext]);
+  }
+
+  /**
+   * A configured off-host mount is a recovery source only. It is copied back
+   * atomically after checksum verification, never linked or exposed directly.
+   */
+  private async readRestoreArchive(backupId: string, expected: string): Promise<Buffer> {
+    const local = backupPath(this.backupDirectory, backupId);
+    try { return await readBounded(local, this.backupLimit + 4096); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const configured = process.env.KNOTPLANE_RECOVERY_OFFSITE_DIRECTORY;
+    if (!configured || !path.isAbsolute(configured)) throw new Error("PostgreSQL backup is unavailable");
+    const remote = await readBounded(backupPath(path.resolve(configured), backupId), this.backupLimit + 4096);
+    if (checksum(remote) !== expected) throw new Error("PostgreSQL backup checksum does not match");
+    await fs.mkdir(this.backupDirectory, { recursive: true, mode: 0o700 });
+    await fs.chmod(this.backupDirectory, 0o700);
+    const temporary = `${local}.${randomBytes(8).toString("hex")}.tmp`;
+    try {
+      const handle = await fs.open(temporary, "wx", 0o600);
+      try { await handle.writeFile(remote); await handle.sync(); } finally { await handle.close(); }
+      await fs.link(temporary, local);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    } finally { await fs.rm(temporary, { force: true }).catch(() => undefined); }
+    return remote;
   }
 
   private async decrypt(value: Buffer, context: Buffer): Promise<Buffer> {

@@ -1,0 +1,13 @@
+# Opt-in operator configuration. Apply with:
+# docker compose -f compose.yaml -f compose.offsite.yaml up -d
+# The source directory must be an absolute path owned by the operator. It is
+# mounted only in the Agent because Control never reads archive bytes.
+services:
+  agent:
+    environment:
+      KNOTPLANE_RECOVERY_OFFSITE_DIRECTORY: /offsite
+    volumes:
+      - type: bind
+        source: ${KNOTPLANE_RECOVERY_OFFSITE_HOST_DIRECTORY:?Set KNOTPLANE_RECOVERY_OFFSITE_HOST_DIRECTORY to an absolute operator directory}
+        target: /offsite
+        read_only: false

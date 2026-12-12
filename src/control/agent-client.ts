@@ -36,6 +36,7 @@ interface ResourceReconcileInput {
   type: ResourceType;
   name: string;
   credentials: ResourceCredentials;
+  pitrEnabled?: boolean;
   desired: DesiredState;
 }
 export interface PostgresBackupInput {
@@ -167,6 +168,10 @@ export class AgentClient {
       input,
       this.timeoutMs,
     );
+  }
+  platform(domain: string, action: string, input: Record<string, unknown>): Promise<unknown> {
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(domain) || !/^[a-z][A-Za-z0-9-]{0,62}$/.test(action)) return Promise.reject(new Error("Platform agent route is invalid"));
+    return unixRequest<unknown>(this.socketPath, "POST", "/platform/" + domain + "/" + action, input, this.timeoutMs);
   }
   logs(input: {
     instanceId: string;

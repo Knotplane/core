@@ -18,6 +18,7 @@ import { serviceSpec } from "./service-spec.ts";
 import { Changes } from "./changes.ts";
 import { GitHub } from "./github.ts";
 import { Backups } from "./backups.ts";
+import { ApprovalRequired, Platform } from "./platform.ts";
 
 interface AppDependencies {
   store: Store;
@@ -30,6 +31,7 @@ interface AppDependencies {
   changes?: Changes;
   github?: GitHub;
   backups?: Backups;
+  platform?: Platform;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
@@ -37,6 +39,10 @@ const rateLimits = new Map<string, { count: number; resetAt: number }>();
 
 function error(message: string, status = 400): Response {
   return Response.json({ error: message }, { status });
+}
+function platformError(failure: unknown): string {
+  const message = failure instanceof Error ? failure.message : "Platform operation failed";
+  return /(?:sqlite|sql|\/data\/|node:|stack|errno)/i.test(message) ? "Platform operation failed" : message.slice(0, 300);
 }
 function stringField(
   value: unknown,
@@ -135,6 +141,7 @@ export function createApp(dependencies: AppDependencies): Hono {
   const changes = dependencies.changes ?? new Changes(store);
   const github = dependencies.github ?? new GitHub(store, changes);
   const backups = dependencies.backups ?? new Backups(store, resources, agent);
+  const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
   const app = new Hono();
 
   app.get(
@@ -157,6 +164,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     "/canvas.css",
     () => asset(publicDir, "canvas.css", "text/css; charset=utf-8"),
   );
+  app.get("/platform.js", () => asset(publicDir, "platform.js", "text/javascript; charset=utf-8"));
+  app.get("/platform.css", () => asset(publicDir, "platform.css", "text/css; charset=utf-8"));
 
   app.get("/api/v1/session", (context) =>
     context.json({
@@ -221,12 +230,34 @@ export function createApp(dependencies: AppDependencies): Hono {
     return context.json({
       agentOnline: await agent.healthy(),
       localHttpsPort: Number.parseInt(process.env.KNOTPLANE_HTTPS_PORT ?? "8443", 10),
+      sitesUrl: process.env.KNOTPLANE_SITES_URL ?? "http://sites.localhost:4311",
       ...store.state(),
       resources: resources.listResources(),
       changes: changes.list(),
       gitConnections: github.list(),
       backups: backups.list(),
     });
+  });
+  app.post("/api/v1/platform/:domain/:action", async (context) => {
+    const domain = context.req.param("domain"), action = context.req.param("action");
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(domain) || !/^[a-z][A-Za-z0-9-]{0,62}$/.test(action)) return error("Platform route is invalid", 404);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    const authorization = context.req.header("authorization");
+    const bearer = authorization?.match(/^Bearer (kp_cap_[A-Za-z0-9_-]{20,})$/)?.[1];
+    try {
+      if (authorization !== undefined) {
+        if (!bearer) return error("A valid platform capability is required", 401);
+        return context.json(await platform.executeCapability(bearer, domain, action, body));
+      }
+      const denied = requireAuth(context.req.raw, store);
+      if (denied) return denied;
+      if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+      return context.json(await platform.executeOwner(domain, action, body));
+    } catch (failure) {
+      if (failure instanceof ApprovalRequired) return context.json({ approvalRequired: true, approval: failure.plan }, 202);
+      return error(platformError(failure), 409);
+    }
   });
   app.post("/api/v1/projects", async (context) => {
     const denied = requireAuth(context.req.raw, store);

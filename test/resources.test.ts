@@ -271,6 +271,15 @@ test("agent provisions a labelled persistent PostgreSQL resource without ports",
   assert.equal(payload.HostConfig.PortBindings, undefined);
 });
 
+test("a new opt-in PostgreSQL resource enables resource-local WAL archiving", async () => {
+  const docker = new FakeDocker();
+  await new ResourceReconciler(docker).reconcile({ ...agentRequest, pitrEnabled: true });
+  const create = docker.calls.find((call) => call.path.startsWith("/containers/create"));
+  const payload = create?.body as { Cmd?: string[] };
+  assert.deepEqual(payload.Cmd?.slice(0, 6), ["postgres", "-c", "wal_level=replica", "-c", "archive_mode=on", "-c"]);
+  assert.match(payload.Cmd?.at(-1) ?? "", /archive_command=.*knotplane-wal/);
+});
+
 test("validation refuses secrets with shell metacharacters before Docker", () => {
   assert.throws(
     () =>

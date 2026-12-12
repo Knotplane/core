@@ -48,6 +48,8 @@ export interface ResourceRuntime {
   type: ResourceType;
   desired: "running" | "stopped";
   revisionId: string;
+  /** Set only when the operator enabled WAL archiving before resource creation. */
+  pitrEnabled: boolean;
   credentials: ResourceCredentials;
 }
 
@@ -204,6 +206,7 @@ export class ResourceStore {
       CREATE INDEX IF NOT EXISTS resources_environment ON resources(environment_id);
     `);
     this.ensureColumn("resources", "restore_pending", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("resources", "pitr_enabled", "INTEGER NOT NULL DEFAULT 0");
   }
 
   createResource(
@@ -230,9 +233,9 @@ export class ResourceStore {
     try {
       this.db
         .prepare(
-          "INSERT INTO resources(id, environment_id, name, type, desired, state, container_id, revision_id, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', 'pending', NULL, ?, NULL, ?, ?)",
+          "INSERT INTO resources(id, environment_id, name, type, desired, state, container_id, revision_id, last_error, pitr_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', 'pending', NULL, ?, NULL, ?, ?, ?)",
         )
-        .run(resourceId, environmentId, name, type, revisionId, now, now);
+        .run(resourceId, environmentId, name, type, revisionId, type === "postgresql" && process.env.KNOTPLANE_PITR_ENABLED === "1" ? 1 : 0, now, now);
       this.db
         .prepare(
           "INSERT INTO resource_credentials(resource_id, encrypted_value) VALUES (?, ?)",
@@ -419,7 +422,7 @@ export class ResourceStore {
   resourceRuntime(resourceId: string): ResourceRuntime | null {
     const row = this.db
       .prepare(
-        `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, e.project_id, c.encrypted_value
+        `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, r.pitr_enabled, e.project_id, c.encrypted_value
       FROM resources r JOIN environments e ON e.id = r.environment_id
       JOIN resource_credentials c ON c.resource_id = r.id WHERE r.id = ?`,
       )
@@ -433,6 +436,7 @@ export class ResourceStore {
       type: row.type as ResourceType,
       desired: row.desired as "running" | "stopped",
       revisionId: String(row.revision_id),
+      pitrEnabled: Number(row.pitr_enabled) === 1,
       credentials: this.vault.decrypt<ResourceCredentials>(
         String(row.encrypted_value),
       ),
@@ -441,7 +445,7 @@ export class ResourceStore {
 
   resourceInstance(resourceId: string): ResourceInstance | null {
     const row = this.db.prepare(
-      `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, r.container_id, r.state, r.restore_pending, e.project_id, c.encrypted_value
+      `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, r.container_id, r.state, r.restore_pending, r.pitr_enabled, e.project_id, c.encrypted_value
        FROM resources r JOIN environments e ON e.id = r.environment_id
        JOIN resource_credentials c ON c.resource_id = r.id WHERE r.id = ?`,
     ).get(resourceId) as Record<string, unknown> | undefined;
@@ -451,6 +455,7 @@ export class ResourceStore {
       name: String(row.name), type: row.type as ResourceType, desired: row.desired as "running" | "stopped",
       revisionId: String(row.revision_id), containerId: row.container_id as string | null,
       state: row.state as ResourceState, restorePending: Number(row.restore_pending) === 1,
+      pitrEnabled: Number(row.pitr_enabled) === 1,
       credentials: this.vault.decrypt<ResourceCredentials>(String(row.encrypted_value)),
     };
   }

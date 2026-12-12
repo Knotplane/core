@@ -12,6 +12,13 @@ services:
       DATA_DIR: /data
       AGENT_SOCKET: /run/knotplane/agent.sock
       KNOTPLANE_HTTPS_PORT: ${KNOTPLANE_HTTPS_PORT:-8443}
+      KNOTPLANE_PITR_ENABLED: ${KNOTPLANE_PITR_ENABLED:-0}
+      KNOTPLANE_ALERT_ENDPOINT_ALLOWLIST: ${KNOTPLANE_ALERT_ENDPOINT_ALLOWLIST:-}
+      KNOTPLANE_ALERT_SIGNING_KEY: ${KNOTPLANE_ALERT_SIGNING_KEY:-}
+      KNOTPLANE_MAIL_PROVIDER_URL: ${KNOTPLANE_MAIL_PROVIDER_URL:-}
+      KNOTPLANE_MAIL_PROVIDER_TOKEN: ${KNOTPLANE_MAIL_PROVIDER_TOKEN:-}
+      KNOTPLANE_SITES_PORT: "4311"
+      KNOTPLANE_SITES_URL: ${KNOTPLANE_SITES_URL:-http://sites.localhost:${KNOTPLANE_SITES_PORT:-4311}}
     volumes:
       - knotplane-data:/data
       - knotplane-agent:/run/knotplane
@@ -19,6 +26,7 @@ services:
       - management
     ports:
       - "${KNOTPLANE_ADMIN_BIND:-127.0.0.1}:${KNOTPLANE_ADMIN_PORT:-4310}:4310"
+      - "127.0.0.1:${KNOTPLANE_SITES_PORT:-4311}:4311"
     restart: unless-stopped
 
   agent:
@@ -33,6 +41,8 @@ services:
       KNOTPLANE_ROUTE_DIRECTORY: /routes
       KNOTPLANE_BACKUP_DIRECTORY: /backups
       KNOTPLANE_BACKUP_MAX_BYTES: ${KNOTPLANE_BACKUP_MAX_BYTES:-67108864}
+      KNOTPLANE_CONTROL_IMAGE: ${KNOTPLANE_CONTROL_IMAGE:-knotplane/control:local}
+      KNOTPLANE_RUNTIME_IMAGE: ${KNOTPLANE_RUNTIME_IMAGE:-node:24.15.0-bookworm-slim}
       KNOTPLANE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-knotplane}
     volumes:
       - knotplane-agent:/run/knotplane
