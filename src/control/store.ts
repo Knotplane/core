@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import type {
   DesiredState,
+  OperationKind,
   OperationState,
   ServiceSpec,
   ServiceState,
@@ -32,6 +33,7 @@ export interface OperationRow {
   serviceId: string;
   revisionId: string;
   desired: DesiredState;
+  kind: OperationKind;
   state: OperationState;
   error: string | null;
   attempts: number;
@@ -70,6 +72,7 @@ export class Store {
     this.ensureColumn("services", "private_alias_revision_id", "TEXT");
     this.ensureColumn("operations", "revision_id", "TEXT");
     this.ensureColumn("operations", "desired", "TEXT");
+    this.ensureColumn("operations", "kind", "TEXT NOT NULL DEFAULT 'reconcile'");
     this.ensureColumn("environments", "protected", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("environments", "source_environment_id", "TEXT");
     this.ensureColumn("environments", "expires_at", "INTEGER");
@@ -232,6 +235,7 @@ export class Store {
     name: string,
     spec: ServiceSpec,
     idempotencyKey: string | null,
+    plannedLinkTargets: ReadonlySet<string> = new Set(),
   ): { serviceId: string; operationId: string } {
     const replay = this.operationForAnyKey(idempotencyKey);
     if (replay) return replay;
@@ -239,7 +243,7 @@ export class Store {
       .prepare("SELECT 1 FROM environments WHERE id = ?")
       .get(environmentId);
     if (!environment) throw new Error("Environment not found");
-    this.validateLinks(environmentId, name, spec);
+    this.validateLinks(environmentId, name, spec, plannedLinkTargets);
     this.ensureDomainsAvailable(spec.domains, null);
     const serviceId = randomUUID();
     const revisionId = randomUUID();
@@ -321,6 +325,41 @@ export class Store {
     }
     return { serviceId, operationId };
   }
+  restart(
+    serviceId: string,
+    idempotencyKey: string | null,
+  ): { serviceId: string; operationId: string } {
+    const existing = this.operationForKey(serviceId, idempotencyKey);
+    if (existing) return { serviceId, operationId: existing };
+    const service = this.serviceWithSpec(serviceId);
+    if (!service) throw new Error("Service not found");
+    if (service.desired !== "running" || service.state !== "running" || !service.containerId)
+      throw new Error("Only a running service with an active container can be restarted");
+    const busy = this.db.prepare(
+      "SELECT 1 FROM operations WHERE service_id = ? AND state IN ('queued', 'running') LIMIT 1",
+    ).get(serviceId);
+    if (busy) throw new Error("Service already has an active operation");
+    const operationId = randomUUID();
+    const now = Date.now();
+    this.db.exec("SAVEPOINT knotplane_store_mutation");
+    try {
+      this.insertOperation(
+        operationId,
+        serviceId,
+        service.revisionId,
+        "running",
+        now,
+        idempotencyKey,
+        "restart",
+      );
+      this.audit("owner", "service.restart_requested", serviceId, operationId);
+      this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
+    } catch (error) {
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_store_mutation; RELEASE SAVEPOINT knotplane_store_mutation");
+      throw error;
+    }
+    return { serviceId, operationId };
+  }
   deploy(
     serviceId: string,
     spec: ServiceSpec,
@@ -328,13 +367,14 @@ export class Store {
     preserveVariables = false,
     preserveBindings = false,
     preserveLinks = false,
+    plannedLinkTargets: ReadonlySet<string> = new Set(),
   ): { serviceId: string; operationId: string } {
     const existing = this.operationForKey(serviceId, idempotencyKey);
     if (existing) return { serviceId, operationId: existing };
     const current = this.serviceWithSpec(serviceId);
     if (!current) throw new Error("Service not found");
     const deploymentSpec = preserveLinks ? { ...spec, links: current.spec.links } : spec;
-    this.validateLinks(current.environmentId, current.name, deploymentSpec);
+    this.validateLinks(current.environmentId, current.name, deploymentSpec, plannedLinkTargets);
     this.validateLinkedDependants(current, deploymentSpec);
     this.ensureDomainsAvailable(deploymentSpec.domains, serviceId);
     const revisionId = randomUUID();
@@ -452,7 +492,7 @@ export class Store {
   getOperation(id: string): OperationRow | null {
     const row = this.db
       .prepare(
-        "SELECT id, service_id, revision_id, desired, state, error, attempts, next_attempt_at, created_at, updated_at FROM operations WHERE id = ?",
+        "SELECT id, service_id, revision_id, desired, kind, state, error, attempts, next_attempt_at, created_at, updated_at FROM operations WHERE id = ?",
       )
       .get(id) as Record<string, unknown> | undefined;
     return row ? this.mapOperation(row) : null;
@@ -460,7 +500,7 @@ export class Store {
   nextOperation(): OperationRow | null {
     const row = this.db
       .prepare(
-        "SELECT id, service_id, revision_id, desired, state, error, attempts, next_attempt_at, created_at, updated_at FROM operations WHERE state = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at, created_at, id LIMIT 1",
+        "SELECT id, service_id, revision_id, desired, kind, state, error, attempts, next_attempt_at, created_at, updated_at FROM operations WHERE state = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at, created_at, id LIMIT 1",
       )
       .get(Date.now()) as Record<string, unknown> | undefined;
     return row ? this.mapOperation(row) : null;
@@ -522,7 +562,7 @@ export class Store {
   failOperation(operation: OperationRow, error: string): void {
     const now = Date.now();
     const attempts = operation.attempts + 1;
-    const retry = attempts < 3;
+    const retry = operation.kind !== "restart" && attempts < 3;
     const nextAttempt =
       now + Math.min(30_000, 1_000 * 2 ** Math.max(0, attempts - 1));
     this.db.exec("SAVEPOINT knotplane_store_mutation");
@@ -650,6 +690,15 @@ export class Store {
       : null;
   }
   ensureRecoveryOperations(): void {
+    const interruptedRestarts = this.db.prepare(
+      "SELECT id, service_id FROM operations WHERE kind = 'restart' AND state IN ('queued', 'running')",
+    ).all() as Array<{ id: string; service_id: string }>;
+    for (const operation of interruptedRestarts) {
+      this.db.prepare(
+        "UPDATE operations SET state = 'failed', error = ?, updated_at = ? WHERE id = ? AND state IN ('queued', 'running')",
+      ).run("Manual restart was interrupted and was not retried", Date.now(), operation.id);
+      this.audit("system", "service.restart_interrupted", operation.service_id, operation.id);
+    }
     const active = this.db
       .prepare(
         "SELECT DISTINCT service_id FROM operations WHERE state IN ('queued', 'running')",
@@ -770,6 +819,7 @@ export class Store {
     environmentId: string,
     serviceName: string,
     spec: ServiceSpec,
+    plannedTargets: ReadonlySet<string> = new Set(),
   ): void {
     const links = spec.links ?? {};
     if (Object.keys(links).length > 100) throw new Error("Too many service links");
@@ -784,12 +834,13 @@ export class Store {
         `SELECT s.name, r.spec_json FROM services s JOIN revisions r ON r.id = s.revision_id
          WHERE s.environment_id = ? AND s.name = ?`,
       ).get(environmentId, targetName) as { name: string; spec_json: string } | undefined;
-      if (!target) throw new Error("A service link target is unavailable in this environment");
+      if (!target) {
+        if (plannedTargets.has(targetName)) continue;
+        throw new Error("A service link target is unavailable in this environment");
+      }
       const targetSpec = parseSpec(target.spec_json);
       if (targetSpec.kind !== "web" || targetSpec.port === undefined)
         throw new Error("A service link target must be a web service");
-      if (Object.values(targetSpec.links ?? {}).includes(serviceName))
-        throw new Error("Direct circular service links are not allowed");
       if (!internalServiceNamePattern.test(target.name))
         throw new Error("A service link target name cannot be exposed privately");
     }
@@ -804,10 +855,8 @@ export class Store {
       ).get(service.environmentId, targetName) as
         | { name: string; state: ServiceState; desired: DesiredState; revision_id: string; private_alias_revision_id: string | null; spec_json: string }
         | undefined;
-      if (!target || target.state !== "running" || target.desired !== "running")
+      if (!target)
         throw new Error(`Service link ${alias} is unavailable`);
-      if (target.private_alias_revision_id !== target.revision_id)
-        throw new Error(`Service link ${alias} requires a target redeploy`);
       const targetSpec = parseSpec(target.spec_json);
       if (targetSpec.kind !== "web" || targetSpec.port === undefined || !internalServiceNamePattern.test(target.name))
         throw new Error(`Service link ${alias} is unavailable`);
@@ -857,6 +906,7 @@ export class Store {
       serviceId: String(row.service_id),
       revisionId: String(row.revision_id),
       desired: row.desired as DesiredState,
+      kind: row.kind === "restart" ? "restart" : "reconcile",
       state: row.state as OperationState,
       error: row.error as string | null,
       attempts: Number(row.attempts),
@@ -879,12 +929,13 @@ export class Store {
     desired: DesiredState,
     now: number,
     idempotencyKey: string | null,
+    kind: OperationKind = "reconcile",
   ): void {
     this.db
       .prepare(
-        "INSERT INTO operations(id, service_id, revision_id, desired, state, error, attempts, next_attempt_at, idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?, ?)",
+        "INSERT INTO operations(id, service_id, revision_id, desired, kind, state, error, attempts, next_attempt_at, idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?, ?)",
       )
-      .run(id, serviceId, revisionId, desired, now, idempotencyKey, now, now);
+      .run(id, serviceId, revisionId, desired, kind, now, idempotencyKey, now, now);
   }
   private ensureColumn(
     table: string,

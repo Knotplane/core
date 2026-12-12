@@ -17,6 +17,9 @@ interface ReconcileInput {
   limits: ServiceSpec["limits"];
   desired: DesiredState;
 }
+interface RestartInput extends ReconcileInput {
+  containerId: string;
+}
 
 interface ReconcileResult {
   containerId: string | null;
@@ -116,6 +119,15 @@ export class AgentClient {
       this.socketPath,
       "POST",
       "/reconcile",
+      input,
+      this.timeoutMs,
+    );
+  }
+  restart(input: RestartInput): Promise<ReconcileResult> {
+    return unixRequest<ReconcileResult>(
+      this.socketPath,
+      "POST",
+      "/restart",
       input,
       this.timeoutMs,
     );

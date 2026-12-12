@@ -146,6 +146,14 @@ export function createApp(dependencies: AppDependencies): Hono {
     "/styles.css",
     () => asset(publicDir, "styles.css", "text/css; charset=utf-8"),
   );
+  app.get(
+    "/canvas.js",
+    () => asset(publicDir, "canvas.js", "text/javascript; charset=utf-8"),
+  );
+  app.get(
+    "/canvas.css",
+    () => asset(publicDir, "canvas.css", "text/css; charset=utf-8"),
+  );
 
   app.get("/api/v1/session", (context) =>
     context.json({

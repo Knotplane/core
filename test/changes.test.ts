@@ -25,7 +25,29 @@ test("protected changes are sealed and bind approval to one stored declaration",
     assert.equal(readFileSync(join(store.dataDir, "control.sqlite")).includes(Buffer.from("sealed-test-value")), false);
   }));
 
-test("service links are ordered with upstream web services first", () =>
+test("a protected restart waits for approval and retains the running revision", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Restart project");
+    const environment = store.createEnvironment(project.id, "production");
+    const created = store.createService(environment.id, "api", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot",
+      domains: [], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const initial = store.getOperation(created.operationId)!;
+    assert.equal(store.startOperation(initial.id), true);
+    store.completeOperation(initial, { containerId: "container-1", state: "running" });
+    const revisionId = store.state().services.find((item) => item.id === created.serviceId)!.revisionId;
+    const change = changes.plan({ environmentId: environment.id, actions: [{ serviceId: created.serviceId, action: "restart" }] });
+    assert.equal(change.status, "awaiting_approval");
+    assert.equal(store.getOperation(created.operationId)?.state, "succeeded");
+    changes.act(change.id, "approve", change.specHash);
+    const applied = changes.act(change.id, "apply", change.specHash);
+    assert.equal(applied.items[0].action, "restart");
+    assert.equal(applied.items[0].status, "queued");
+    assert.equal(store.state().services.find((item) => item.id === created.serviceId)?.revisionId, revisionId);
+  }));
+
+test("service links are optional runtime values and do not delay peer deployment", () =>
   withChanges((store, changes) => {
     const project = store.createProject("Link project");
     const environment = store.createEnvironment(project.id, "development");
@@ -39,24 +61,23 @@ test("service links are ordered with upstream web services first", () =>
     const applied = changes.act(change.id, "apply", change.specHash);
     assert.equal(applied.status, "applying");
     const queued = applied.items.filter((item) => item.status === "queued");
-    assert.deepEqual(queued.map((item) => item.name), ["backend"]);
-    const operation = store.getOperation(queued[0].operationId!);
-    assert.ok(operation);
-    assert.equal(store.startOperation(operation.id), true);
-    store.completeOperation(operation, { containerId: "backend", state: "running" });
-    changes.tick();
-    const advanced = changes.get(change.id)!;
-    assert.deepEqual(advanced.items.filter((item) => item.status === "queued").map((item) => item.name), ["frontend"]);
+    assert.deepEqual(queued.map((item) => item.name), ["frontend", "backend"]);
+    for (const item of queued) {
+      const operation = store.getOperation(item.operationId!);
+      assert.ok(operation);
+    }
   }));
 
-test("cycles and cross-environment links do not enter an apply queue", () =>
+test("mutual links created in one change enter the same environment queue", () =>
   withChanges((store, changes) => {
     const project = store.createProject("Cycle project");
     const environment = store.createEnvironment(project.id, "development");
-    assert.throws(() => changes.plan({ environmentId: environment.id, services: [
+    const change = changes.plan({ environmentId: environment.id, services: [
       { name: "one", kind: "web", image: "nginx:alpine", port: 80, links: { TWO_URL: "two" } },
       { name: "two", kind: "web", image: "nginx:alpine", port: 80, links: { ONE_URL: "one" } },
-    ] }), /cycle/);
+    ] });
+    const applied = changes.act(change.id, "apply", change.specHash);
+    assert.deepEqual(applied.items.filter((item) => item.status === "queued").map((item) => item.name), ["one", "two"]);
     assert.doesNotThrow(() => changes.plan({ environmentId: environment.id, services: [{ name: "safe", kind: "bot", image: "busybox:1.36" }] }));
   }));
 
@@ -163,7 +184,7 @@ test("sync can add a database and bind an existing target service after provisio
     assert.ok(change.items.some((item) => item.kind === "service" && item.action === "update" && item.fields?.includes("bindings")));
   }));
 
-test("a stale dependent stage and blocked upstream link become recoverable failures", () =>
+test("a stale resource-dependent stage fails while a stopped link target does not block deployment", () =>
   withChanges((store, changes) => {
     const project = store.createProject("Stage freshness");
     const environment = store.createEnvironment(project.id, "development");
@@ -180,7 +201,7 @@ test("a stale dependent stage and blocked upstream link become recoverable failu
     const backend = store.createService(environment.id, "backend", { source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3000, domains: [], variables: {}, bindings: {}, limits: {} }, null);
     store.setDesired(backend.serviceId, "stopped", null);
     const blocked = changes.plan({ environmentId: environment.id, services: [{ name: "frontend", kind: "web", image: "busybox:1.36", port: 3000, links: { API_URL: "backend" } }] });
-    changes.act(blocked.id, "apply", blocked.specHash);
-    changes.tick();
-    assert.equal(changes.get(blocked.id)?.status, "partially_failed");
+    const appliedLink = changes.act(blocked.id, "apply", blocked.specHash);
+    assert.equal(appliedLink.status, "applying");
+    assert.equal(appliedLink.items.find((item) => item.name === "frontend")?.status, "queued");
   }));

@@ -109,6 +109,41 @@ test("stopping bypasses unavailable bindings", async () => {
   }
 });
 
+test("manual restart uses the existing container and keeps the same revision", async () => {
+  const fixture = testStore();
+  try {
+    const project = fixture.store.createProject("Project");
+    const environment = fixture.store.createEnvironment(project.id, "development");
+    const created = fixture.store.createService(environment.id, "worker", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot",
+      domains: [], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const initial = fixture.store.getOperation(created.operationId)!;
+    assert.equal(fixture.store.startOperation(initial.id), true);
+    fixture.store.completeOperation(initial, { containerId: "container-1", state: "running" });
+    const revisionId = fixture.store.state().services.find((item) => item.id === created.serviceId)!.revisionId;
+    const restart = fixture.store.restart(created.serviceId, "restart-key");
+    const restartInputs: Array<{ containerId: string; revisionId: string }> = [];
+    const reconciler = new Reconciler(fixture.store, {
+      reconcile: async () => { throw new Error("restart must not deploy"); },
+      restart: async (input: { containerId: string; revisionId: string }) => {
+        restartInputs.push(input);
+        return { containerId: "container-1", state: "running" as const };
+      },
+    } as unknown as AgentClient);
+    await reconciler.reconcileOne();
+    assert.equal(restartInputs.length, 1);
+    assert.equal(restartInputs[0].containerId, "container-1");
+    assert.equal(restartInputs[0].revisionId, revisionId);
+    assert.equal(fixture.store.getOperation(restart.operationId)?.state, "succeeded");
+    const after = fixture.store.state().services.find((item) => item.id === created.serviceId)!;
+    assert.equal(after.revisionId, revisionId);
+    assert.equal(after.containerId, "container-1");
+  } finally {
+    fixture.close();
+  }
+});
+
 test("log redaction includes the applied revision and short secret values", () => {
   const fixture = testStore();
   try {

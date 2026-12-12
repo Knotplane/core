@@ -18,7 +18,7 @@ export type ChangeStatus =
 export interface ChangeItem {
   kind: "resource" | "service";
   name: string;
-  action: "create" | "update" | "noop" | "retain" | "start" | "stop" | "rollback";
+  action: "create" | "update" | "noop" | "retain" | "start" | "stop" | "restart" | "rollback";
   status: "pending" | "queued" | "running" | "applied" | "failed" | "retained";
   fields?: string[];
   error?: string;
@@ -50,7 +50,7 @@ type ServiceInput = Omit<ServiceSpec, "source" | "bindings" | "variables" | "dom
   /** Alias to a logical web service in the same environment. */
   links?: Record<string, string>;
 };
-type ActionInput = { serviceId: string; action: "start" | "stop" | "rollback" };
+type ActionInput = { serviceId: string; action: "start" | "stop" | "restart" | "rollback" };
 type ChangePayload = {
   environmentId: string;
   sourceEnvironmentId?: string;
@@ -184,7 +184,7 @@ export class Changes {
     throw new Error("Unsupported change action");
   }
 
-  /** Records terminal operation states and advances the next dependency group. */
+  /** Records terminal operation states and advances resource-dependent work. */
   tick(): void {
     for (const change of this.list().filter((item) => item.status === "applying")) {
       if (Date.now() > change.expiresAt || this.environment(change.environmentId).closedAt) {
@@ -308,14 +308,6 @@ export class Changes {
     for (const item of this.orderedPending(items, payload, change.environmentId)) {
       if (item.status !== "pending") continue;
       if (item.kind === "service" && !resourcesReady) continue;
-      if (item.kind === "service" && !this.linksReady(item.name, payload, change.environmentId)) {
-        if (this.linkTargetIsBlocked(item.name, payload, change.environmentId)) {
-          item.status = "failed";
-          item.error = "A linked upstream service is stopped or failed";
-          dirty = true;
-        }
-        continue;
-      }
       try {
         item.attempt = (item.attempt ?? 0) + 1;
         const operationId = this.enqueue(item, payload, change.environmentId, change.id);
@@ -343,18 +335,21 @@ export class Changes {
       throw new Error(`Resource ${item.action} is not supported`);
     }
     if (item.action === "retain" || item.action === "noop") return "";
-    if (item.action === "start" || item.action === "stop" || item.action === "rollback") {
+    if (item.action === "start" || item.action === "stop" || item.action === "restart" || item.action === "rollback") {
       const action = payload.actions.find((entry) => entry.serviceId === this.serviceId(environmentId, item.name));
       const id = action?.serviceId ?? this.serviceId(environmentId, item.name);
       if (!id) throw new Error("Service was not found");
-      return item.action === "rollback" ? this.store.rollback(id, `change:${changeId}:${item.name}:rollback:${item.attempt}`).operationId : this.store.setDesired(id, item.action === "start" ? "running" : "stopped", `change:${changeId}:${item.name}:${item.action}:${item.attempt}`).operationId;
+      if (item.action === "rollback") return this.store.rollback(id, `change:${changeId}:${item.name}:rollback:${item.attempt}`).operationId;
+      if (item.action === "restart") return this.store.restart(id, `change:${changeId}:${item.name}:restart:${item.attempt}`).operationId;
+      return this.store.setDesired(id, item.action === "start" ? "running" : "stopped", `change:${changeId}:${item.name}:${item.action}:${item.attempt}`).operationId;
     }
     const service = payload.services.find((entry) => entry.name === item.name)!;
     const spec = this.resolveSpec(service, environmentId, true);
     const id = this.serviceId(environmentId, item.name);
+    const plannedLinkTargets = new Set(payload.services.map((entry) => entry.name));
     return id
-      ? this.store.deploy(id, spec, `change:${changeId}:${item.name}:deploy:${item.attempt}`).operationId
-      : this.store.createService(environmentId, item.name, spec, `change:${changeId}:${item.name}:create:${item.attempt}`).operationId;
+      ? this.store.deploy(id, spec, `change:${changeId}:${item.name}:deploy:${item.attempt}`, false, false, false, plannedLinkTargets).operationId
+      : this.store.createService(environmentId, item.name, spec, `change:${changeId}:${item.name}:create:${item.attempt}`, plannedLinkTargets).operationId;
   }
 
   private diff(payload: ChangePayload, environmentId: string): ChangeItem[] {
@@ -392,6 +387,8 @@ export class Changes {
     for (const action of payload.actions) {
       const service = this.services(environmentId).find((entry) => entry.id === action.serviceId);
       if (!service) throw new Error("Action service does not belong to its environment");
+      if (action.action === "restart" && (service.desired !== "running" || service.state !== "running" || !service.containerId))
+        throw new Error("Only a running service with an active container can be restarted");
       items.push({ kind: "service", name: service.name, action: action.action, status: "pending" });
     }
     return items;
@@ -446,7 +443,7 @@ export class Changes {
       return { name: item.name, kind: validated.kind, ...(image ? { image } : { git: git! }), ...(validated.port === undefined ? {} : { port: validated.port }), ...(Object.hasOwn(item, "domains") ? { domains: validated.domains } : {}), ...(Object.hasOwn(item, "bindings") ? { bindings } : {}), ...(variables === undefined ? {} : { variables }), ...(Object.hasOwn(item, "links") ? { links: map(item.links) } : {}), limits: validated.limits };
     });
     const actions = asActions.map((item) => {
-      if (!isRecord(item) || typeof item.serviceId !== "string" || !["start", "stop", "rollback"].includes(String(item.action))) throw new Error("A service action is invalid");
+      if (!isRecord(item) || typeof item.serviceId !== "string" || !["start", "stop", "restart", "rollback"].includes(String(item.action))) throw new Error("A service action is invalid");
       return { serviceId: item.serviceId, action: item.action as ActionInput["action"] };
     });
     if (new Set(resources.map((item) => item.name)).size !== resources.length || new Set(services.map((item) => item.name)).size !== services.length) throw new Error("Resource and service names must be unique");
@@ -519,18 +516,10 @@ export class Changes {
     const pending = items.filter((item) => item.status === "pending");
     const resourceItems = pending.filter((item) => item.kind === "resource");
     const serviceItems = pending.filter((item) => item.kind === "service");
-    const byName = new Map(serviceItems.map((item) => [item.name, item]));
     const serviceInputs = new Map(payload.services.map((item) => [item.name, item]));
     const existing = new Map(this.services(environmentId).map((item) => [item.name, item]));
-    const result: ChangeItem[] = [];
-    const visiting = new Set<string>();
-    const visited = new Set<string>();
-    const visit = (name: string): void => {
-      if (visited.has(name)) return;
-      if (visiting.has(name)) throw new Error("Service links contain a cycle");
-      visiting.add(name);
-      const source = serviceInputs.get(name);
-      for (const target of Object.values(source?.links ?? {})) {
+    for (const [name, source] of serviceInputs) {
+      for (const target of Object.values(source.links ?? {})) {
         const planned = serviceInputs.get(target);
         const known = planned ?? existing.get(target);
         if (!known) throw new Error(`Service link ${target} was not found in this environment`);
@@ -538,31 +527,8 @@ export class Changes {
         const port = planned?.port ?? known!.port;
         if (kind !== "web" || !port) throw new Error(`Service link ${target} must target a web service with a port`);
         if (target === name) throw new Error("A service cannot link to itself");
-        if (byName.has(target)) visit(target);
       }
-      visiting.delete(name);
-      visited.add(name);
-      const item = byName.get(name);
-      if (item) result.push(item);
-    };
-    for (const item of serviceItems) visit(item.name);
-    return [...resourceItems, ...result];
-  }
-
-  private linksReady(name: string, payload: ChangePayload, environmentId: string): boolean {
-    const source = payload.services.find((item) => item.name === name);
-    if (!source?.links || Object.keys(source.links).length === 0) return true;
-    const services = new Map(this.services(environmentId).map((item) => [item.name, item]));
-    return Object.values(source.links).every((target) => services.get(target)?.state === "running");
-  }
-
-  private linkTargetIsBlocked(name: string, payload: ChangePayload, environmentId: string): boolean {
-    const source = payload.services.find((item) => item.name === name);
-    if (!source?.links) return false;
-    const services = new Map(this.services(environmentId).map((item) => [item.name, item]));
-    return Object.values(source.links).some((target) => {
-      const service = services.get(target);
-      return service?.state === "failed" || service?.state === "stopped" || service?.desired === "stopped";
-    });
+    }
+    return [...resourceItems, ...serviceItems];
   }
 }

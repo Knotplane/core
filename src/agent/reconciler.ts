@@ -50,6 +50,9 @@ export type ReconcileResult = {
   privateAlias?: boolean;
 };
 
+/** A one-shot restart is constrained to one already-owned current container. */
+export type RestartRequest = ReconcileRequest & { containerId: string };
+
 type DockerContainer = {
   Id: string;
   Names?: string[];
@@ -135,6 +138,16 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     env,
     limits,
   } as unknown as ReconcileRequest;
+}
+
+export function validateRestartRequest(value: unknown): RestartRequest {
+  const input = asObject(value);
+  if (!input || typeof input.containerId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input.containerId))
+    throw new Error("containerId must identify an existing container");
+  const request = validateReconcileRequest(input);
+  if (request.desired !== "running")
+    throw new Error("A manual restart requires a running desired state");
+  return { ...request, containerId: input.containerId };
 }
 
 function validateSource(value: unknown, legacyImage: unknown): ServiceSource {
@@ -321,6 +334,26 @@ export class Reconciler {
     return work;
   }
 
+  restart(request: RestartRequest): Promise<ReconcileResult> {
+    const requestKey = `restart:${JSON.stringify(request)}`;
+    const duplicate = this.pending.get(requestKey);
+    if (duplicate) return duplicate;
+    const key = `${request.instanceId}:${request.serviceId}`;
+    const previous = this.serviceLocks.get(key) ?? Promise.resolve();
+    const work = previous.catch(() => undefined).then(() => this.restartOne(request));
+    const tail = work.then(() => undefined, () => undefined);
+    this.serviceLocks.set(key, tail);
+    this.pending.set(requestKey, work);
+    void tail.finally(() => {
+      if (this.serviceLocks.get(key) === tail) this.serviceLocks.delete(key);
+    });
+    void work.then(
+      () => this.pending.delete(requestKey),
+      () => this.pending.delete(requestKey),
+    );
+    return work;
+  }
+
   async health(): Promise<void> {
     await dockerRequest(this.docker, "GET", "/_ping");
   }
@@ -477,6 +510,44 @@ export class Reconciler {
         request.kind === "web" && !hadCurrentRevision && !startedCandidate &&
         container
       ) await this.stop(container.Id).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async restartOne(request: RestartRequest): Promise<ReconcileResult> {
+    const containers = await this.findServiceContainers(request);
+    const candidate = containers.find((item) => item.Id === request.containerId);
+    if (!candidate || candidate.Labels?.[`${labelPrefix}revision-id`] !== request.revisionId)
+      throw new Error("The running container is no longer the current managed revision");
+    const inspection = await this.inspectAndVerify(candidate.Id, request);
+    if (!inspection.State?.Running)
+      throw new Error("The service container is not running and cannot be restarted");
+    await this.stop(inspection.Id);
+    try {
+      await this.start(inspection.Id);
+      await this.waitForReadiness(inspection.Id, request);
+      if (request.kind === "web" && (request.domains?.length ?? 0) > 0) {
+        await this.routes.publish({
+          serviceId: request.serviceId,
+          hostnames: request.domains ?? [],
+          port: request.port as number,
+          target: revisionTarget(request.revisionId),
+          ...(process.env.KNOTPLANE_ACME_RESOLVER
+            ? { certificateResolver: process.env.KNOTPLANE_ACME_RESOLVER }
+            : {}),
+        });
+      } else if (request.kind === "web") {
+        await this.routes.unpublish(request.serviceId);
+      }
+      return {
+        containerId: inspection.Id,
+        state: "running",
+        ...(request.kind === "web" && request.serviceName
+          ? { privateAlias: this.hasPrivateAlias(inspection, request) }
+          : {}),
+      };
+    } catch (error) {
+      await this.stop(inspection.Id).catch(() => undefined);
       throw error;
     }
   }

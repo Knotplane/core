@@ -21,7 +21,12 @@ export class Reconciler {
         return;
       }
       let environment: Record<string, string> = {};
-      if (service.desired === "running") {
+      if (operation.kind === "restart") {
+        if (service.desired !== "running" || service.state !== "running" || !service.containerId) {
+          this.store.failOperation(operation, "Only a running service with an active container can be restarted");
+          return;
+        }
+      } else if (service.desired === "running") {
         try {
           environment = this.store.runtimeFor(service);
         } catch (error) {
@@ -42,7 +47,7 @@ export class Reconciler {
       }
       if (!this.store.startOperation(operation.id)) return;
       try {
-        const result = await this.agent.reconcile({
+        const input = {
           instanceId: this.store.instanceId(),
           projectId: service.projectId,
           environmentId: service.environmentId,
@@ -58,7 +63,10 @@ export class Reconciler {
           env: environment,
           limits: service.spec.limits,
           desired: service.desired,
-        });
+        };
+        const result = operation.kind === "restart"
+          ? await this.agent.restart({ ...input, containerId: service.containerId! })
+          : await this.agent.reconcile(input);
         this.store.completeOperation(operation, result);
       } catch (error) {
         this.store.failOperation(

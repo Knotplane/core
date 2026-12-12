@@ -42,12 +42,22 @@ Web サービスでは `port`、`domains`、環境変数、resource binding、CP
 にだけ接続でき、接続情報はサービス実行時に注入されます。画面/API の state
 には値そのものを返さず、変数名だけを表示します。
 
-## アプリケーション構成と Bindings
+## アプリケーション構成、Private Network、Bindings
 
 Knotplane はVMやIPを設定する代わりに、Project内のアプリケーション構成を
 管理します。CanvasではFrontend、Backend、PostgreSQL、Valkeyをノードとして
-置き、同じEnvironment内でBindingを選びます。サービス間のBindingは実行時に
-内部URLへ解決されるので、アプリケーション側は `BACKEND` を読むだけです。
+置きます。各Environmentには専用のPrivate Networkがあり、その中のWebサービスは
+名前で相互にHTTP通信できます。接続線を作る必要はありません。
+
+たとえば `backend` がport `3000` なら、同じEnvironmentにあるすべてのサービスから
+`http://backend.knotplane.internal:3000` で到達できます。Environmentが異なれば
+同じ名前のサービスも分離されます。通信のリクエストとレスポンスは同じ接続を往復する
+ため、Canvasの線は通信の一方向を表しません。
+
+Bindingはデータベースの認証情報を安全に渡すため、またはサービス名を環境変数として
+アプリに渡してコード側のURL組み立てを省くための任意の宣言です。サービスへの
+`links` は後者で、`BACKEND` のような環境変数へ内部URLを注入します。接続先を
+利用できる権限やネットワーク経路を新たに作るものではありません。
 
 ```json
 {
@@ -74,11 +84,11 @@ Knotplane はVMやIPを設定する代わりに、Project内のアプリケー�
 
 上の設定をCLIで適用すると、Frontendには `BACKEND` として
 `http://backend.knotplane.internal:3000` が渡されます。IPや接続情報をコピー
-する必要はありません。HTTPリクエストの実装はアプリケーション側で行います。
-PostgreSQLとValkeyは同じBinding欄で指定しますが、接続URLと資格情報は画面・API・
-CLIには返りません。サービス名は小文字のDNS安全な名前にし、接続先は同一
-EnvironmentのWebサービスに限られます。既にP0で起動済みのWebサービスを接続先に
-使う場合は、一度再デプロイして内部DNS別名を付けてください。
+する必要はありません。相互にURLを渡したい場合は、双方の `links` を同じ変更に
+宣言できます。HTTPリクエスト、再試行、認可の実装はアプリケーション側で行います。
+PostgreSQLとValkeyはBindingで指定し、接続URLと資格情報は画面・API・CLIには
+返りません。サービス名は小文字のDNS安全な名前にし、URL参照先は同一Environmentの
+Webサービスに限られます。
 
 `production` と `prod` は保護されます。CanvasまたはCLIの変更内容を確認して
 承認すると適用されます。Previewは本番の構成を独立したResourceとDomainへ複製し、
@@ -126,6 +136,16 @@ docker compose logs --tail=200 control agent ingress
 docker compose restart control agent
 docker compose ps
 ```
+
+Canvasから実行するサービスの再起動は、対象サービスを選んで変更として追加します。
+`production` と `prod` では、ほかの変更と同様に承認してから適用されます。再起動は
+現在稼働中の所有済みコンテナだけを stop/start し、同じrevisionとcontainer IDを維持して
+readinessを確認します。イメージの再ビルド・再デプロイ・データ削除は行いません。
+
+対象は稼働中のWebサービスまたはBotです。PostgreSQL/Valkeyの再起動、複数サービスの
+一括復旧、定期的な自動再起動、外部への障害通知はまだこの機能の対象外です。途中で
+control planeが再起動した手動再起動は安全のため失敗として記録され、勝手には再実行
+されません。通常のCanvas/APIの状態取得もサービスを再起動しません。
 
 バックアップは Compose の `knotplane-data` volume
 を丸ごと取得してください。中には control の SQLite (`/data/control.sqlite`)
@@ -177,8 +197,8 @@ PostgreSQL/Valkey の実 I/O と再起動後の永続化、自己署名 HTTPS、
 の停止/開始、デプロイ/ロールバック、環境越境 binding の拒否、control/agent
 再起動後の重複なしを検証します。
 
-P1Aのアプリケーション構成テストは、保護環境の承認、`Frontend → Backend → DB/KV`
-のBinding、Previewの独立データ、Preview closeを確認します。先にカウンター
+P1Aのアプリケーション構成テストは、保護環境の承認、Frontend・Backend・DB/KVの
+Binding、Previewの独立データ、Preview closeを確認します。先にカウンター
 イメージを `sdk` checkout から作ります。ControlとAgentを更新するときは、同じ
 イメージを同時に二重ビルドしないように `build` と `up --no-build` を分けます。
 
@@ -201,3 +221,28 @@ node test/e2e/p1a.mjs
 既定のHTTPSポートは `8443` です。検証用Composeで別ポートを使う場合は
 `KNOTPLANE_E2E_HTTPS_PORT` と `KNOTPLANE_E2E_URL` にそのポートを渡します。
 このテストもデータを削除しません。
+
+Private Networkの検証は、同じEnvironmentの二つのWebサービスが宣言なしで
+名前解決し、両方向に実HTTP通信できること、相互URL参照を一つの変更として適用
+できること、別Environmentへ到達できないことを確認します。同じ検証用Composeと
+owner資格情報を使います。
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
+KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
+KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
+node test/e2e/network.mjs
+```
+
+P1Bの手動再起動テストは、保護環境で承認前にコンテナが変わらないこと、承認して
+適用すると同じcontainer/revisionが再起動されること、readiness回復後もコンテナが
+一つだけであること、通常の状態取得が再起動を発生させないことを確認します。
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
+KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
+KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
+node test/e2e/restart.mjs
+```

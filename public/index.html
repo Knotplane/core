@@ -6,11 +6,12 @@
     <meta name="theme-color" content="#111827" />
     <title>Knotplane</title>
     <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/canvas.css" />
   </head>
   <body>
     <header class="topbar">
       <a class="brand" href="/" aria-label="Knotplane home"><i>K</i> knotplane</a>
-      <div class="topbar-actions"><span id="connection-status" class="connection">接続確認中</span><button id="logout-button" class="quiet" hidden>ログアウト</button></div>
+      <div class="topbar-actions" aria-hidden="true"></div>
     </header>
     <main>
       <section id="setup-view" class="auth-view" hidden>
@@ -22,31 +23,21 @@
         <form id="login-form" class="auth-card"><h2>ログイン</h2><label>パスワード<input id="login-password" name="password" type="password" autocomplete="current-password" required></label><button class="button primary">コントロールを開く</button><output id="login-message"></output></form>
       </section>
       <section id="dashboard-view" class="dashboard" hidden>
-        <aside class="rail">
-          <a class="rail-brand" href="/">K</a><button class="rail-button active" aria-label="プロジェクト一覧">⌘</button><span class="rail-spacer"></span><span class="agent-dot" id="agent-dot"></span>
-        </aside>
         <div class="workspace">
           <header class="workspace-head">
-            <div><p class="kicker">PROJECT</p><div class="project-picker"><select id="project-select" aria-label="プロジェクト"></select><button id="new-project-button" class="icon-button" title="プロジェクトを追加">＋</button></div></div>
-            <div class="head-actions"><button id="new-preview-button" class="button soft">Previewを作成</button><button id="new-service-button" class="button primary">＋ デプロイ</button></div>
+            <div class="workspace-identity"><a class="rail-brand" href="/" aria-label="Knotplane home">K</a><div class="project-picker"><select id="project-select" aria-label="プロジェクト"></select><button id="new-project-button" class="icon-button" title="プロジェクトを追加">＋</button></div><span class="header-divider" aria-hidden="true"></span><nav id="environment-tabs" class="environment-tabs" aria-label="環境"></nav></div>
+            <div class="head-actions"><button id="new-preview-button" class="quiet">Preview</button><button id="new-service-button" class="button primary">＋ 作成 <kbd>⌘K</kbd></button></div><div class="workspace-account"><span id="connection-status" class="connection">接続確認中</span><button id="logout-button" class="quiet" hidden>ログアウト</button></div><button id="mobile-menu" class="mobile-menu" aria-label="メニュー">•••</button>
           </header>
-          <nav id="environment-tabs" class="environment-tabs" aria-label="環境"></nav>
           <section class="environment-strip"><div><strong id="environment-title">環境を選択</strong><span id="environment-note"></span></div><div id="environment-actions"></div></section>
-          <section class="canvas-wrap">
-            <div id="canvas-empty" class="canvas-empty" hidden><h2>まだ何もありません</h2><p>サービスを追加して、必要なデータリソースへ線をつなげます。</p><button id="empty-deploy" class="button primary">最初のサービスを追加</button></div>
-            <div id="graph-canvas" class="graph-canvas" aria-label="サービスとリソースの接続図"><svg id="graph-lines" aria-hidden="true"></svg><div id="graph-nodes"></div></div>
-            <p class="canvas-hint">ノードを選択して詳細を開き、サービスを選んでからリソースをクリックすると接続を設定できます。</p>
-          </section>
-          <section class="bottom-grid">
-            <article class="panel change-panel"><div class="panel-title"><div><p class="kicker">STAGED CHANGES</p><h2>変更を確認</h2></div><span id="change-count" class="count">0</span></div><div id="changes-list" class="changes-list"></div></article>
-            <article class="panel git-panel"><div class="panel-title"><div><p class="kicker">GIT AUTOMATION</p><h2>GitHub連携</h2></div><button id="open-git" class="quiet">設定</button></div><div id="git-summary" class="git-summary">Gitリポジトリのサービスを選ぶと、pushで自動デプロイできます。</div></article>
-          </section>
+          <section class="canvas-wrap"><div id="canvas-empty" class="canvas-empty" hidden><p class="kicker">EMPTY PROJECT</p><h2>最初のサービスを置こう</h2><p>同じ環境のサービスは、すべて名前で到達できます。線はBindingsを渡した記録です。</p><button id="empty-deploy" class="button primary">＋ 作成</button></div><div id="graph-canvas" class="graph-canvas" aria-label="サービスとリソースの接続図"><svg id="graph-lines" aria-hidden="true"></svg><div id="graph-nodes"></div></div></section>
+          <section id="changes-drawer" class="changes-drawer" hidden><div class="changes-title"><span id="change-count" class="count">0</span><strong>未適用の変更</strong></div><div id="changes-list" class="changes-list"></div></section>
         </div>
-        <aside id="inspector" class="inspector" aria-live="polite"><div id="inspector-content" class="inspector-empty"><span>⌘</span><h2>ノードを選択</h2><p>サービスとデータのつながりをここで設定できます。</p></div></aside>
+        <aside id="inspector" class="inspector" aria-live="polite" hidden><button id="close-inspector" class="inspector-close" aria-label="詳細を閉じる">×</button><div id="inspector-content" class="inspector-empty"></div></aside>
       </section>
     </main>
     <div id="modal-backdrop" class="modal-backdrop" hidden><section id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><button id="modal-close" class="modal-close" aria-label="閉じる">×</button><div id="modal-content"></div></section></div>
     <div id="toast" class="toast" role="status" hidden></div>
+    <script src="/canvas.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

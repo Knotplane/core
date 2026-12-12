@@ -121,7 +121,7 @@ test("accepts digit-initial lowercase service link targets", () => {
   }));
 });
 
-test("injects environment-local HTTP links only for a running same-environment web service", () =>
+test("injects environment-local HTTP links without making peers a startup dependency", () =>
   withStore((store) => {
     const project = store.createProject("Project links");
     const environment = store.createEnvironment(project.id, "development");
@@ -148,10 +148,10 @@ test("injects environment-local HTTP links only for a running same-environment w
       domains: [], variables: {}, bindings: {}, links: { API_URL: "backend" }, limits: {},
     }, null);
     assert.ok(frontend.serviceId);
-    assert.throws(() => store.deploy(backend.serviceId, {
+    assert.doesNotThrow(() => store.deploy(backend.serviceId, {
       source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 3000,
       domains: [], variables: {}, bindings: {}, links: { FRONTEND_URL: "frontend" }, limits: {},
-    }, null), /Direct circular/);
+    }, null));
     store.db.prepare("UPDATE services SET private_alias_revision_id = NULL WHERE id = ?").run(backend.serviceId);
     store.ensureRecoveryOperations();
     const recoveryId = (store.db.prepare(
@@ -160,9 +160,9 @@ test("injects environment-local HTTP links only for a running same-environment w
     const recovery = store.getOperation(recoveryId)!;
     assert.equal(store.startOperation(recovery.id), true);
     store.completeOperation(recovery, { containerId: "backend-legacy", state: "running", privateAlias: false });
-    assert.throws(
-      () => store.runtimeFor(store.serviceForOperation(store.getOperation(worker.operationId)!)!),
-      /requires a target redeploy/,
+    assert.equal(
+      store.runtimeFor(store.serviceForOperation(store.getOperation(worker.operationId)!)!).API_URL,
+      "http://backend.knotplane.internal:3000",
     );
     store.db.prepare("UPDATE services SET private_alias_revision_id = revision_id WHERE id = ?").run(backend.serviceId);
     const other = store.createEnvironment(project.id, "other");
@@ -174,6 +174,47 @@ test("injects environment-local HTTP links only for a running same-environment w
       source: { kind: "image", image: "busybox:1.36" }, kind: "bot",
       domains: [], variables: { API_URL: "override" }, bindings: {}, links: { API_URL: "backend" }, limits: {},
     }, null), /conflicts/);
+  }));
+
+test("planned peers can inject mutual private URLs before either service starts", () =>
+  withStore((store) => {
+    const project = store.createProject("Mutual private links");
+    const environment = store.createEnvironment(project.id, "development");
+    const peers = new Set(["gateway", "worker"]);
+    const gateway = store.createService(environment.id, "gateway", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 3000,
+      domains: [], variables: {}, bindings: {}, links: { WORKER_URL: "worker" }, limits: {},
+    }, null, peers);
+    store.createService(environment.id, "worker", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 4000,
+      domains: [], variables: {}, bindings: {}, links: { GATEWAY_URL: "gateway" }, limits: {},
+    }, null, peers);
+    const operation = store.getOperation(gateway.operationId);
+    assert.ok(operation);
+    const service = store.serviceForOperation(operation);
+    assert.ok(service);
+    assert.equal(store.runtimeFor(service).WORKER_URL, "http://worker.knotplane.internal:4000");
+  }));
+
+test("an interrupted manual restart is failed and never replayed during recovery", () =>
+  withStore((store) => {
+    const project = store.createProject("Restart recovery");
+    const environment = store.createEnvironment(project.id, "development");
+    const created = store.createService(environment.id, "worker", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot",
+      domains: [], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const initial = store.getOperation(created.operationId)!;
+    assert.equal(store.startOperation(initial.id), true);
+    store.completeOperation(initial, { containerId: "container-1", state: "running" });
+    const restart = store.restart(created.serviceId, "restart-key");
+    store.ensureRecoveryOperations();
+    const interrupted = store.getOperation(restart.operationId)!;
+    assert.equal(interrupted.kind, "restart");
+    assert.equal(interrupted.state, "failed");
+    assert.match(interrupted.error ?? "", /not retried/);
+    const queuedRestarts = store.db.prepare("SELECT id FROM operations WHERE kind = 'restart' AND state = 'queued'").all();
+    assert.deepEqual(queuedRestarts, []);
   }));
 
 test("rollback restores the most recent successful earlier revision and skips failed revisions", () =>

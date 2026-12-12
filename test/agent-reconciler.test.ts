@@ -249,6 +249,23 @@ test("a restart reconcile reuses the verified managed container", async () => {
   );
 });
 
+test("a manual restart stops and starts only the current owned container", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  await reconciler.reconcile(request);
+  const beforeCreates = docker.calls.filter((call) => call.path.startsWith("/containers/create")).length;
+  const result = await reconciler.restart({ ...request, containerId: "container-1" });
+  assert.deepEqual(result, { containerId: "container-1", state: "running" });
+  assert.equal(docker.containers.get("container-1")?.running, true);
+  assert.equal(docker.calls.filter((call) => call.path.startsWith("/containers/container-1/stop")).length, 1);
+  assert.equal(docker.calls.filter((call) => call.path === "/containers/container-1/start").length, 2);
+  assert.equal(docker.calls.filter((call) => call.path.startsWith("/containers/create")).length, beforeCreates);
+  await assert.rejects(
+    reconciler.restart({ ...request, containerId: "missing" }),
+    /no longer the current managed revision/,
+  );
+});
+
 test("concurrent retries share one service reconciliation", async () => {
   const docker = new FakeDocker();
   const reconciler = new Reconciler(docker);

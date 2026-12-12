@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { UnixDockerTransport } from "./docker.ts";
-import { Reconciler, validateReconcileRequest } from "./reconciler.ts";
+import { Reconciler, validateReconcileRequest, validateRestartRequest } from "./reconciler.ts";
 import { ResourceReconciler, validateResourceReconcileRequest } from "./resources.ts";
 
 const maximumBodyBytes = 64 * 1024;
@@ -42,6 +42,11 @@ export function createAgentServer(reconciler: Reconciler, resources?: ResourceRe
       if (method === "POST" && pathname === "/reconcile") {
         const input = validateReconcileRequest(await readJson(request));
         respond(response, 200, await reconciler.reconcile(input));
+        return;
+      }
+      if (method === "POST" && pathname === "/restart") {
+        const input = validateRestartRequest(await readJson(request));
+        respond(response, 200, await reconciler.restart(input));
         return;
       }
       if (method === "POST" && pathname === "/resources/reconcile") {

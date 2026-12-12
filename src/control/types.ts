@@ -11,6 +11,7 @@ export type OperationState =
   | "succeeded"
   | "failed"
   | "cancelled";
+export type OperationKind = "reconcile" | "restart";
 export type ServiceKind = "web" | "bot";
 export type ServiceSource =
   | { kind: "image"; image: string }
@@ -22,7 +23,7 @@ export interface ServiceSpec {
   domains: string[];
   variables: Record<string, string>;
   bindings: Record<string, string>;
-  /** Environment-local HTTP links. Existing targets need one redeploy to receive their private DNS alias. */
+  /** Optional environment-local HTTP URLs injected into this service's runtime. */
   links?: Record<string, string>;
   limits: { cpu?: number; memoryMB?: number; pids?: number };
 }
