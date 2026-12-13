@@ -30,6 +30,8 @@ export interface GitConnection {
   branch: string;
   autoDeploy: boolean;
   previews: boolean;
+  /** Present only for a connection created through the configured GitHub App. */
+  installationId?: number;
   webhookPath: string;
   lastEvent: string | null;
   lastStatus: string | null;
@@ -51,9 +53,11 @@ interface GitConnectionInput {
   serviceId: string;
   repositoryId: number;
   branch: string;
-  secret: string;
+  secret?: string;
   autoDeploy: boolean;
   previews: boolean;
+  installationId?: number;
+  repository?: string;
 }
 
 export class GitHub {
@@ -76,6 +80,7 @@ export class GitHub {
         secret_encrypted TEXT NOT NULL,
         auto_deploy INTEGER NOT NULL,
         previews INTEGER NOT NULL,
+        installation_id INTEGER,
         last_event TEXT,
         last_status TEXT,
         last_sha TEXT,
@@ -104,6 +109,7 @@ export class GitHub {
     `);
     this.ensureColumn("github_connections", "last_push_at", "INTEGER");
     this.ensureColumn("github_previews", "head_updated_at", "INTEGER");
+    this.ensureColumn("github_connections", "installation_id", "INTEGER");
   }
 
   list(): GitConnection[] {
@@ -113,25 +119,50 @@ export class GitHub {
 
   connect(value: unknown): GitConnection {
     const input = connectionInput(value);
+    if (input.installationId !== undefined) {
+      throw new Error("GitHub App connections must use the GitHub App endpoint");
+    }
+    return this.saveConnection(input);
+  }
+
+  /** Creates a connection which can only receive deliveries through the shared App hook. */
+  connectApp(value: unknown): GitConnection {
+    const input = connectionInput(value, true);
+    if (input.installationId === undefined || input.repository === undefined) {
+      throw new Error("GitHub App connection fields are invalid");
+    }
+    return this.saveConnection(input);
+  }
+
+  private saveConnection(input: GitConnectionInput): GitConnection {
     const service = this.service(input.serviceId);
     if (!service || !service.git) throw new Error("A Git-backed service is required");
-    const repository = githubRepository(service.git.url);
-    if (!repository) throw new Error("Only an HTTPS github.com repository can be connected");
+    const serviceRepository = githubRepository(service.git.url);
+    if (!serviceRepository) throw new Error("Only an HTTPS github.com repository can be connected");
+    if (input.repository !== undefined && !sameGithubRepository(input.repository, serviceRepository))
+      throw new Error("The selected repository does not match the service source");
+    // GitHub App discovery provides GitHub's canonical casing. Retain it for
+    // display while every trust decision below remains ASCII case-insensitive.
+    const repository = input.installationId === undefined ? serviceRepository : input.repository!;
     const id = randomUUID();
     const now = Date.now();
     try {
       this.store.db.prepare(`
-        INSERT INTO github_connections(id, service_id, repository_id, repository, branch, secret_encrypted, auto_deploy, previews, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO github_connections(id, service_id, repository_id, repository, branch, secret_encrypted, auto_deploy, previews, installation_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         input.serviceId,
         input.repositoryId,
         repository,
         input.branch,
-        this.vault().encrypt(input.secret),
+        // App connections never receive the shared App webhook secret. Their
+        // unused per-connection value prevents the legacy endpoint from being
+        // a second transport for an App-owned connection.
+        this.vault().encrypt(input.secret ?? randomUUID()),
         input.autoDeploy ? 1 : 0,
         input.previews ? 1 : 0,
+        input.installationId ?? null,
         now,
         now,
       );
@@ -151,48 +182,91 @@ export class GitHub {
   async webhook(id: string, request: Request): Promise<Response> {
     const connection = this.storedConnection(id);
     if (!connection) return json({ error: "GitHub connection not found" }, 404);
+    if (connection.installationId !== undefined)
+      return json({ error: "GitHub App connections use the shared webhook" }, 404);
+    return this.processWebhook(connection, request, this.vault().decrypt<string>(connection.secret));
+  }
+
+  /** Receives the one GitHub App webhook and dispatches only to App-owned connections. */
+  async appWebhook(request: Request, secret: string): Promise<Response> {
+    const envelope = await this.webhookEnvelope(request, secret);
+    if (envelope instanceof Response) return envelope;
+    const installationId = numberValue(object(envelope.payload.installation)?.id);
+    const repository = object(envelope.payload.repository);
+    const repositoryId = numberValue(repository?.id);
+    const repositoryName = string(repository?.full_name);
+    if (installationId === null || repositoryId === null || !repositoryName)
+      return json({ accepted: true, status: "ignored" }, 202);
+    const rows = this.store.db.prepare(
+      "SELECT * FROM github_connections WHERE installation_id = ? AND repository_id = ? AND repository = ? COLLATE NOCASE",
+    ).all(installationId, repositoryId, repositoryName) as Record<string, unknown>[];
+    const connections = rows.map((row) => this.row(row));
+    if (!connections.length) return json({ accepted: true, status: "ignored" }, 202);
+    const outcomes: Array<{ status: string; duplicate?: true }> = [];
+    let failed = false;
+    for (const connection of connections) {
+      const result = this.processVerified(connection, envelope);
+      // A change-set failure for one service must not swallow the same
+      // delivery for another service attached to this repository.
+      if (result instanceof Response) {
+        failed = true;
+        outcomes.push({ status: "failed" });
+      } else if (result.duplicate) {
+        outcomes.push({ status: "duplicate", duplicate: true });
+      } else {
+        outcomes.push({ status: result.status ?? "accepted" });
+      }
+    }
+    return json({ accepted: !failed, outcomes }, failed ? 422 : 202);
+  }
+
+  disconnectAppConnections(): void {
+    this.store.db.prepare("DELETE FROM github_connections WHERE installation_id IS NOT NULL").run();
+  }
+
+  private async processWebhook(connection: StoredConnection, request: Request, secret: string): Promise<Response> {
+    const envelope = await this.webhookEnvelope(request, secret);
+    if (envelope instanceof Response) {
+      const event = request.headers.get("x-github-event");
+      this.status(connection.id, event, "rejected", null, null, "Webhook request was invalid");
+      return envelope;
+    }
+    const result = this.processVerified(connection, envelope);
+    return result instanceof Response ? result : json({ accepted: true, ...result }, 202);
+  }
+
+  private async webhookEnvelope(request: Request, secret: string): Promise<WebhookEnvelope | Response> {
     const delivery = request.headers.get("x-github-delivery");
     const event = request.headers.get("x-github-event");
     const signature = request.headers.get("x-hub-signature-256");
-    if (!delivery || !event || !signature || !validDelivery(delivery)) {
-      this.status(connection.id, event, "rejected", null, null, "Missing GitHub delivery headers");
-      return json({ error: "Invalid GitHub webhook headers" }, 400);
-    }
+    if (!delivery || !event || !signature || !validDelivery(delivery)) return json({ error: "Invalid GitHub webhook headers" }, 400);
     const advertisedLength = Number(request.headers.get("content-length"));
-    if (Number.isFinite(advertisedLength) && advertisedLength > maxWebhookBytes)
-      return json({ error: "Webhook body is too large" }, 413);
+    if (Number.isFinite(advertisedLength) && advertisedLength > maxWebhookBytes) return json({ error: "Webhook body is too large" }, 413);
     const body = await boundedBody(request);
     if (!body) return json({ error: "Webhook body is too large" }, 413);
-    if (!verifySignature(this.vault().decrypt<string>(connection.secret), body, signature)) {
-      this.status(connection.id, event, "rejected", null, null, "Webhook signature was invalid");
-      return json({ error: "Webhook signature was invalid" }, 401);
-    }
-    // A verified delivery ID can be made durable before parsing or queueing work.
+    if (!verifySignature(secret, body, signature)) return json({ error: "Webhook signature was invalid" }, 401);
+    try {
+      const payload = JSON.parse(body.toString("utf8"));
+      if (!record(payload)) throw new Error("not an object");
+      return { delivery, event, payload };
+    } catch { return json({ error: "Webhook JSON was invalid" }, 400); }
+  }
+
+  private processVerified(connection: StoredConnection, envelope: WebhookEnvelope): WebhookOutcome | Response {
     try {
       this.store.db.prepare("INSERT INTO github_deliveries(connection_id, delivery_id, received_at) VALUES (?, ?, ?)")
-        .run(connection.id, delivery, Date.now());
+        .run(connection.id, envelope.delivery, Date.now());
     } catch (error) {
-      if (String(error).includes("UNIQUE")) return json({ accepted: true, duplicate: true }, 202);
+      if (String(error).includes("UNIQUE")) return { duplicate: true };
       throw error;
     }
-    let payload: Record<string, unknown>;
     try {
-      const parsed = JSON.parse(body.toString("utf8"));
-      if (!record(parsed)) throw new Error("not an object");
-      payload = parsed;
+      const outcome = this.handle(connection, envelope.event, envelope.payload);
+      this.status(connection.id, envelope.event, outcome.status, outcome.sha ?? null, outcome.changeId ?? null, outcome.error ?? null);
+      return outcome;
     } catch {
-      this.releaseDelivery(connection.id, delivery);
-      this.status(connection.id, event, "rejected", null, null, "Webhook JSON was invalid");
-      return json({ error: "Webhook JSON was invalid" }, 400);
-    }
-    try {
-      const outcome = this.handle(connection, event, payload);
-      this.status(connection.id, event, outcome.status, outcome.sha ?? null, outcome.changeId ?? null, outcome.error ?? null);
-      return json({ accepted: true, ...outcome }, 202);
-    } catch (error) {
-      this.releaseDelivery(connection.id, delivery);
-      const message = error instanceof Error ? error.message : "Webhook could not be processed";
-      this.status(connection.id, event, "failed", null, null, message);
+      this.releaseDelivery(connection.id, envelope.delivery);
+      this.status(connection.id, envelope.event, "failed", null, null, "Webhook could not be processed");
       return json({ error: "Webhook could not be processed" }, 422);
     }
   }
@@ -307,7 +381,7 @@ export class GitHub {
   }
   private connectedService(connection: StoredConnection): ServiceSummary | null {
     const service = this.service(connection.serviceId);
-    return service && service.git && githubRepository(service.git.url) === connection.repository ? service : null;
+    return service && service.git && sameGithubRepository(githubRepository(service.git.url), connection.repository) ? service : null;
   }
   private activePreview(previous: { environment_id: string; closed_at: number | null }): boolean {
     if (previous.closed_at !== null) return false;
@@ -329,7 +403,10 @@ export class GitHub {
     return {
       id: String(row.id), serviceId: String(row.service_id), repositoryId: Number(row.repository_id), repository: String(row.repository),
       branch: String(row.branch), secret: String(row.secret_encrypted), autoDeploy: Boolean(row.auto_deploy), previews: Boolean(row.previews),
-      webhookPath: `/api/v1/webhooks/github/${String(row.id)}`,
+      ...(row.installation_id === null || row.installation_id === undefined ? {} : { installationId: Number(row.installation_id) }),
+      webhookPath: row.installation_id === null || row.installation_id === undefined
+        ? `/api/v1/webhooks/github/${String(row.id)}`
+        : "/api/v1/webhooks/github-app",
       lastEvent: nullable(row.last_event), lastStatus: nullable(row.last_status), lastSha: nullable(row.last_sha),
       lastChangeId: nullable(row.last_change_id), lastError: nullable(row.last_error),
     };
@@ -359,16 +436,23 @@ export class GitHub {
   }
 }
 
-function connectionInput(value: unknown): GitConnectionInput {
+function connectionInput(value: unknown, appConnection = false): GitConnectionInput {
   if (!record(value)) throw new Error("A GitHub connection object is required");
   const serviceId = string(value.serviceId);
   const repositoryId = numberValue(value.repositoryId);
   const branch = string(value.branch);
-  const secret = string(value.secret);
-  if (!serviceId || !/^[0-9a-f-]{36}$/.test(serviceId) || !repositoryId || !Number.isSafeInteger(repositoryId) || !branch || !branchPattern.test(branch) || !secret || secret.length < 24 || secret.length > 1024 || typeof value.autoDeploy !== "boolean" || typeof value.previews !== "boolean")
+  const secret = value.secret === undefined ? undefined : string(value.secret);
+  const installationId = value.installationId === undefined ? undefined : numberValue(value.installationId);
+  const repository = value.repository === undefined ? undefined : string(value.repository);
+  if (secret === null || installationId === null || repository === null)
     throw new Error("GitHub connection fields are invalid");
-  return { serviceId, repositoryId, branch, secret, autoDeploy: value.autoDeploy, previews: value.previews };
+  if (!serviceId || !/^[0-9a-f-]{36}$/.test(serviceId) || !repositoryId || !Number.isSafeInteger(repositoryId) || !branch || !branchPattern.test(branch) || (secret !== undefined && (secret.length < 24 || secret.length > 1024)) || (!appConnection && !secret) || typeof value.autoDeploy !== "boolean" || typeof value.previews !== "boolean" || (installationId !== undefined && (!Number.isSafeInteger(installationId) || installationId < 1)) || (repository !== undefined && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) || (appConnection && (installationId === undefined || repository === undefined)))
+    throw new Error("GitHub connection fields are invalid");
+  return { serviceId, repositoryId, branch, ...(secret === undefined ? {} : { secret }), autoDeploy: value.autoDeploy, previews: value.previews, ...(installationId === undefined ? {} : { installationId }), ...(repository === undefined ? {} : { repository }) };
 }
+
+interface WebhookEnvelope { delivery: string; event: string; payload: Record<string, unknown>; }
+interface WebhookOutcome { status?: string; sha?: string; changeId?: string; environmentId?: string; error?: string; duplicate?: boolean; }
 function githubRepository(url: string): string | null {
   try {
     const parsed = new URL(url);
@@ -377,9 +461,12 @@ function githubRepository(url: string): string | null {
     return match ? `${match[1]}/${match[2]}` : null;
   } catch { return null; }
 }
+function sameGithubRepository(left: string | null | undefined, right: string | null | undefined): boolean {
+  return typeof left === "string" && typeof right === "string" && left.length === right.length && left.toLowerCase() === right.toLowerCase();
+}
 function trustedRepository(payload: Record<string, unknown>, connection: StoredConnection): boolean {
   const repository = object(payload.repository);
-  return Boolean(repository && numberValue(repository.id) === connection.repositoryId && string(repository.full_name) === connection.repository);
+  return Boolean(repository && numberValue(repository.id) === connection.repositoryId && sameGithubRepository(string(repository.full_name), connection.repository));
 }
 function verifySignature(secret: string, body: Buffer, supplied: string): boolean {
   if (!supplied.startsWith("sha256=")) return false;

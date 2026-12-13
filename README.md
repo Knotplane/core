@@ -118,10 +118,23 @@ service設定の環境変数として渡してください。DB migrationなどp
 公開ルートを停止しますが、永続データは削除しません。
 
 GitHub連携では指定ブランチのpushを自動デプロイし、同一リポジトリのPRにPreviewを
-作れます。Webhookの登録と署名、ローカル環境を公開Webhookから到達可能にする方法は
+作れます。初回セットアップ後に、GitHub Appを新規作成して接続するか、既存Appの
+App ID・秘密鍵PEM・Webhook secretを入力できます。あとで設定を選べば、GitHubを
+使わずにDocker imageや手動Webhookの運用を続けられます。Appのインストール先から
+リポジトリとブランチを選び、pushとPR Previewをサービスごとに有効化します。既存Appを
+使う場合は、現在のブラウザURLが公開URLとして自動表示されるので、同じURLに
+`/api/v1/webhooks/github-app` を設定し、`push` と `pull_request` を有効にします。
+Webhook secretは24文字以上にしてください。App ID、RSA秘密鍵PEM、secret、公開URLを
+入力します。GitHub Appを切断するとKnotplane側のApp用サービス連携だけが消え、GitHub側の
+Appやインストールは残ります。
+Webhookの登録と署名、ローカル環境を公開Webhookから到達可能にする方法は
 [GitHub連携ガイド](docs/github.md)を参照してください。ローカルの `127.0.0.1` は
 GitHubから到達できないため、公開URLまたはトンネルを用意するまで実際のWebhookは
-配信されません。
+配信されません。TLS終端をリバースプロキシで行う場合は、公開URLに合わせて
+`KNOTPLANE_WEBAUTHN_ORIGIN` と `KNOTPLANE_WEBAUTHN_RP_ID` を設定してください。
+[パスキー設定](docs/passkeys.md)を参照してください。GitHub Appの秘密情報はKnotplaneに
+暗号化保存され、サービスコンテナには渡りません。private repositoryのビルドには、別途
+アーカイブミラーの準備が必要です。
 
 デモサービスは `knotplane-demo:local`、port `3000`、`/health` で動作します。Web
 として `port: 3000` を指定し、`demo.localhost` のような `.localhost` domain

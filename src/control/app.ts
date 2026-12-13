@@ -19,6 +19,7 @@ import type { DesiredState } from "./types.ts";
 import { serviceSpec } from "./service-spec.ts";
 import { Changes } from "./changes.ts";
 import { GitHub } from "./github.ts";
+import { GitHubApp } from "./github-app.ts";
 import { Backups } from "./backups.ts";
 import { ApprovalRequired, Platform } from "./platform.ts";
 import { collectRpcUsage, rpcUsage } from "./rpc-runtime.ts";
@@ -34,6 +35,7 @@ interface AppDependencies {
   resourceReconciler: ResourceReconciler;
   changes?: Changes;
   github?: GitHub;
+  githubApp?: GitHubApp;
   backups?: Backups;
   platform?: Platform;
   passkeys?: PasskeyManager | null;
@@ -86,12 +88,38 @@ async function passkeyJsonBody(request: Request): Promise<Record<string, unknown
 function requestOrigin(request: Request): string {
   return new URL(request.url).origin;
 }
-function sameOrigin(request: Request): boolean {
+function sameOrigin(request: Request, passkeys: PasskeyManager | null = null): boolean {
   const origin = request.headers.get("origin");
-  return !origin || origin === requestOrigin(request);
+  return !origin || origin === requestOrigin(request) || configuredBrowserOrigins(passkeys).has(origin);
 }
 function samePasskeyOrigin(request: Request, passkeys: PasskeyManager | null): boolean {
   return Boolean(passkeys && request.headers.get("origin") === passkeys.config.origin);
+}
+function configuredBrowserOrigins(passkeys: PasskeyManager | null): Set<string> {
+  const origins = new Set<string>();
+  for (const value of [passkeys?.config.origin, process.env.KNOTPLANE_PUBLIC_ORIGIN]) {
+    if (!value) continue;
+    try {
+      const parsed = new URL(value);
+      const local = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+      if (parsed.origin === value && (parsed.protocol === "https:" || (local && parsed.protocol === "http:"))) origins.add(parsed.origin);
+    } catch { /* an invalid optional deployment setting must not become trusted */ }
+  }
+  return origins;
+}
+function githubAppOriginAllowed(request: Request, passkeys: PasskeyManager | null): boolean {
+  const origin = request.headers.get("origin");
+  return Boolean(origin && (origin === requestOrigin(request) || configuredBrowserOrigins(passkeys).has(origin)));
+}
+function githubAppPublicUrlAllowed(value: unknown, request: Request, passkeys: PasskeyManager | null): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    const parsed = new URL(value);
+    const local = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash || (parsed.protocol !== "https:" && !(local && parsed.protocol === "http:"))) return false;
+    const browserOrigin = request.headers.get("origin");
+    return Boolean(browserOrigin && parsed.origin === browserOrigin && githubAppOriginAllowed(request, passkeys));
+  } catch { return false; }
 }
 /**
  * Never infer HTTPS from a forwarded header. A configured WebAuthn origin has
@@ -99,7 +127,7 @@ function samePasskeyOrigin(request: Request, passkeys: PasskeyManager | null): b
  * TLS is terminated by a reverse proxy; direct HTTPS remains secure as well.
  */
 function secureCookie(request: Request, passkeys: PasskeyManager | null): boolean {
-  return new URL(request.url).protocol === "https:" || passkeys?.config.origin.startsWith("https://") === true;
+  return new URL(request.url).protocol === "https:" || [...configuredBrowserOrigins(passkeys)].some((origin) => origin.startsWith("https://"));
 }
 function limited(request: Request): boolean {
   const ip = "local";
@@ -167,6 +195,7 @@ export function createApp(dependencies: AppDependencies): Hono {
   } = dependencies;
   const changes = dependencies.changes ?? new Changes(store);
   const github = dependencies.github ?? new GitHub(store, changes);
+  const githubApp = dependencies.githubApp ?? new GitHubApp(store);
   const backups = dependencies.backups ?? new Backups(store, resources, agent);
   const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
   const passkeys = dependencies.passkeys ?? null;
@@ -196,6 +225,16 @@ export function createApp(dependencies: AppDependencies): Hono {
   );
   app.get("/platform.js", () => asset(publicDir, "platform.js", "text/javascript; charset=utf-8"));
   app.get("/platform.css", () => asset(publicDir, "platform.css", "text/css; charset=utf-8"));
+  const githubAppLanding = async () => {
+    const response = await asset(publicDir, "index.html", "text/html; charset=utf-8");
+    response.headers.set("cache-control", "no-store");
+    response.headers.set("referrer-policy", "no-referrer");
+    return response;
+  };
+  app.get("/github-app/callback", githubAppLanding);
+  app.get("/github-app/installed", githubAppLanding);
+  app.get("/github-app.js", () => asset(publicDir, "github-app.js", "text/javascript; charset=utf-8"));
+  app.get("/github-app.css", () => asset(publicDir, "github-app.css", "text/css; charset=utf-8"));
 
   app.get("/api/v1/session", (context) =>
     context.json({
@@ -204,7 +243,7 @@ export function createApp(dependencies: AppDependencies): Hono {
       passkeysAvailable: Boolean(passkeys),
     }));
   app.post("/api/v1/setup", async (context) => {
-    if (!sameOrigin(context.req.raw)) {
+    if (!sameOrigin(context.req.raw, passkeys)) {
       return error("Cross-origin request rejected", 403);
     }
     if (limited(context.req.raw)) return error("Too many setup attempts", 429);
@@ -230,7 +269,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     return context.json({ initialized: true }, 201);
   });
   app.post("/api/v1/login", async (context) => {
-    if (!sameOrigin(context.req.raw)) {
+    if (!sameOrigin(context.req.raw, passkeys)) {
       return error("Cross-origin request rejected", 403);
     }
     if (limited(context.req.raw)) return error("Too many login attempts", 429);
@@ -248,7 +287,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     return context.json({ authenticated: true });
   });
   app.post("/api/v1/logout", async (context) => {
-    if (!sameOrigin(context.req.raw)) {
+    if (!sameOrigin(context.req.raw, passkeys)) {
       return error("Cross-origin request rejected", 403);
     }
     store.removeSession(sessionId(context.req.raw));
@@ -530,6 +569,102 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/webhooks/github/:id", (context) => github.webhook(context.req.param("id"), context.req.raw));
+  app.get("/api/v1/github-app", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    return context.json(githubApp.status());
+  });
+  app.post("/api/v1/github-app/manifest", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    if (!githubAppPublicUrlAllowed(body.publicUrl, context.req.raw, passkeys)) return error("publicUrl must match the configured browser origin");
+    try {
+      return context.json(githubApp.start(body, sessionId(context.req.raw)!));
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not start GitHub App setup", 409);
+    }
+  });
+  app.post("/api/v1/github-app/callback", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    try {
+      return context.json(await githubApp.complete(body, sessionId(context.req.raw)!));
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not complete GitHub App setup", 409);
+    }
+  });
+  app.post("/api/v1/github-app/configure", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    if (!githubAppPublicUrlAllowed(body.publicUrl, context.req.raw, passkeys)) return error("publicUrl must match the configured browser origin");
+    try {
+      await githubApp.configure(body);
+      return context.json(githubApp.status());
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not configure GitHub App", 409);
+    }
+  });
+  app.post("/api/v1/github-app/disconnect", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    try {
+      githubApp.disconnect();
+      github.disconnectAppConnections();
+      return context.json(githubApp.status());
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not disconnect GitHub App", 409);
+    }
+  });
+  app.get("/api/v1/github-app/repositories", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    try {
+      return context.json({ repositories: await githubApp.repositories() });
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not list GitHub App repositories", 409);
+    }
+  });
+  app.post("/api/v1/github-app/connections", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    const installationId = typeof body.installationId === "number" && Number.isSafeInteger(body.installationId) ? body.installationId : null;
+    const repositoryId = typeof body.repositoryId === "number" && Number.isSafeInteger(body.repositoryId) ? body.repositoryId : null;
+    if (!installationId || !repositoryId) return error("A valid GitHub App installation and repository are required");
+    try {
+      const repositories = await githubApp.repositories();
+      const repository = repositories.find((item) => item.installationId === installationId && item.repositoryId === repositoryId);
+      if (!repository) return error("The selected repository is not installed for this GitHub App", 404);
+      return context.json(github.connectApp({
+        serviceId: body.serviceId,
+        repositoryId,
+        installationId,
+        repository: repository.repository,
+        branch: body.branch,
+        autoDeploy: body.autoDeploy,
+        previews: body.previews,
+      }), 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not connect GitHub App repository", 409);
+    }
+  });
+  app.post("/api/v1/webhooks/github-app", async (context) => {
+    const secret = githubApp.webhookSecret();
+    if (!secret) return error("GitHub App is not configured", 404);
+    return github.appWebhook(context.req.raw, secret);
+  });
   app.post("/api/v1/services", async (context) => {
     const denied = requireAuth(context.req.raw, store);
     if (denied) return denied;

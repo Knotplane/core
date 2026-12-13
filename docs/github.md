@@ -6,12 +6,99 @@ event. Pull requests from the same repository receive their own preview
 environment, which is updated on each commit and closed when the pull request
 closes.
 
-## Connect a service
+## Initial GitHub App setup
 
-Create an authenticated connection with the service ID, GitHub repository ID,
-the deployment branch, and a fresh webhook secret. The service must already
-use an `https://github.com/OWNER/REPOSITORY.git` source. This endpoint accepts
-the standard GitHub HTTPS URL.
+The first administrator setup can optionally connect GitHub for the whole
+Knotplane instance. The setup screen offers two paths.
+
+- **Create and connect a GitHub App** opens GitHub's App Manifest flow. Choose
+  a personal account or organization, review the requested repository access,
+  and install the App on the repositories that Knotplane may deploy. The
+  manifest uses one App webhook for `push` and `pull_request` events and the
+  Knotplane callback and setup URLs. GitHub returns the App ID, private key,
+  and webhook secret to the callback. The temporary manifest `code` and state
+  must be completed within GitHub's one-hour flow window.
+- **Connect an existing GitHub App** accepts the App ID, private-key PEM,
+  webhook secret, and the HTTPS public URL of this Knotplane instance. The
+  setup form displays the current browser origin as the public URL and checks
+  that value against the request origin. Knotplane verifies the App ID against
+  GitHub before saving the values.
+
+For an existing App, configure its webhook in GitHub before connecting a
+repository. Use `<public-origin>/api/v1/webhooks/github-app`, enable the
+`push` and `pull_request` events, and use a random webhook secret of at least
+24 characters. The App needs read access to repository contents, pull
+requests, and metadata. The App ID, RSA private-key PEM, webhook secret, and
+public URL are the only values entered into Knotplane. The public URL must be
+the origin shown by the setup form, including its HTTPS scheme and port when a
+non-default port is used.
+
+The public URL must be the same browser-facing origin used to open the
+Knotplane dashboard. It must be an externally reachable HTTPS origin for
+GitHub callbacks in production. `localhost` and `127.0.0.1` are development
+exceptions and cannot receive callbacks from GitHub without a tunnel or other
+public ingress. Forwarded host and protocol headers are not trusted for this
+check.
+
+This step is optional. **Set up later** leaves Docker-image, local source, and
+existing manual Git webhook workflows available. The App can be opened again
+from the account or GitHub settings area after initial setup. Reconnecting or
+disconnecting the App removes the App-created service connections from
+Knotplane, but it does not uninstall, delete, or change the App on GitHub.
+
+After installation, the GitHub repository list is read through a short-lived
+installation token. Select a repository and branch from the service's Git tab,
+then enable production push deploys and PR previews as needed. The App webhook
+is a single endpoint at `/api/v1/webhooks/github-app`; Knotplane matches the
+installation, repository ID, repository name, branch, and immutable commit
+SHA before creating a deployment. Existing per-repository webhooks remain
+supported for services that use the manual connection form.
+
+The App requests only the permissions and events needed for this flow, such as
+read access to repository contents and pull requests plus `push` and
+`pull_request` delivery events. Keep the private key and webhook secret in
+Knotplane's encrypted store. They are never returned in status responses,
+included in generated SDK output, or passed to service containers. A private
+repository still needs the deployment-local archive mirror described below.
+
+The App Manifest flow follows [GitHub's official registration flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
+
+When TLS terminates at a reverse proxy, set the browser-facing origin and RP
+ID explicitly before using passkeys. For example, set
+`KNOTPLANE_WEBAUTHN_ORIGIN=https://control.example.com` and
+`KNOTPLANE_WEBAUTHN_RP_ID=control.example.com`; never derive either value from
+forwarded headers. See [Passkeys](passkeys.md) for the complete configuration.
+
+## Legacy manual connection
+
+The per-repository webhook form remains available for installations that do
+not use a GitHub App. Create an authenticated connection with the service ID,
+GitHub repository ID, deployment branch, and a fresh random webhook secret of
+at least 24 characters. The service must already use an
+`https://github.com/OWNER/REPOSITORY.git` source.
+
+```http
+POST /api/v1/git/connections
+Content-Type: application/json
+
+{
+  "serviceId": "service UUID",
+  "repositoryId": 123456,
+  "branch": "main",
+  "secret": "a-new-random-webhook-secret",
+  "autoDeploy": true,
+  "previews": true
+}
+```
+
+The response provides `webhookPath`. Create a GitHub repository webhook for
+that path and subscribe to `push` and `pull_request`. The secret is encrypted
+at rest and is never returned by Knotplane. Existing manual connections are
+independent of the GitHub App and remain usable after the App is disconnected.
+
+`autoDeploy` controls production branch updates. `previews` controls PR
+previews independently. Turning either off preserves the connection while
+events for that feature are ignored or left staged.
 
 ## Private repository archive mirror
 
@@ -54,31 +141,10 @@ and a missing archive are rejected. A configured private repository with a
 branch name or abbreviated SHA is rejected rather than falling back to a remote
 Docker Git build.
 
-This is an operator-side credential boundary. The archive mirror does not yet
-install a GitHub App, create webhooks, or fetch commits by itself. Those remain
-separate GitHub integration work.
-
-```http
-POST /api/v1/git/connections
-Content-Type: application/json
-
-{
-  "serviceId": "service UUID",
-  "repositoryId": 123456,
-  "branch": "main",
-  "secret": "a-new-random-webhook-secret",
-  "autoDeploy": true,
-  "previews": true
-}
-```
-
-The response provides `webhookPath`. Create a GitHub repository webhook for
-that path and subscribe to `push` and `pull_request`. The secret is encrypted
-at rest and is never returned by Knotplane.
-
-`autoDeploy` controls production branch updates. `previews` controls PR
-previews independently. Turning either off preserves the connection while
-events for that feature are ignored or left staged.
+This is an operator-side credential boundary. The archive mirror does not
+replace the GitHub App or webhook integration. It only supplies an immutable
+private-repository archive to the Agent after the App has authorized the
+repository event.
 
 ## Delivery rules
 
@@ -86,6 +152,12 @@ The webhook endpoint verifies the raw request body with GitHub's
 `X-Hub-Signature-256` HMAC before it parses JSON or starts deployment work.
 It also persists `X-GitHub-Delivery`, so a retry of the same delivery cannot
 start a second deployment.
+
+For the shared GitHub App webhook, a processing failure returns `422` without
+exposing internal details. GitHub does not automatically retry that result, so
+an operator can redeliver it from GitHub after resolving the issue. Services
+that already completed that delivery remain deduplicated; only the failed
+service work is retried.
 
 A push is eligible only when all of these match the connection.
 

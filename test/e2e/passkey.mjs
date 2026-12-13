@@ -76,6 +76,11 @@ async function runUiFlow(page, token, password) {
   await page.locator('#setup-form [name="password"]').fill(password);
   await page.locator("#setup-form button").click();
   await visible("#dashboard-view");
+  // The first-run GitHub App connection is optional. Keep this existing
+  // passkey flow independent of that onboarding choice.
+  const skipGithub = page.getByTestId("github-app-later");
+  await skipGithub.waitFor({ state: "visible", timeout: 10_000 });
+  await skipGithub.click();
 
   await page.locator("#passkey-open").click();
   await visible("#passkey-panel");

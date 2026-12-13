@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { GitHubApp } from "../src/control/github-app.ts";
+import { Store } from "../src/control/store.ts";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+function fixture(fetcher: typeof fetch = async () => new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }))) {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-github-app-"));
+  const store = new Store(directory);
+  const owner = store.completeSetup("test hash");
+  const sessionId = store.createSession(owner, 60_000);
+  return { store, sessionId, app: new GitHubApp(store, fetcher), dispose() { store.close(); rmSync(directory, { recursive: true, force: true }); } };
+}
+
+const input = () => ({ appId: 77, privateKey: pem, webhookSecret: "a webhook secret long enough", publicUrl: "https://control.example.test" });
+
+test("manifest setup returns owner-bound GitHub registration details without credentials", async () => {
+  const value = fixture();
+  try {
+    const flow = value.app.start({ name: "Knotplane Control", organization: "Knotplane", publicUrl: "https://control.example.test" }, value.sessionId);
+    assert.match(flow.action, /^https:\/\/github\.com\/organizations\/Knotplane\/settings\/apps\/new\?state=/);
+    assert.deepEqual(flow.manifest, {
+      name: "Knotplane Control", url: "https://control.example.test", public: false, description: "Knotplane deployments",
+      hook_attributes: { url: "https://control.example.test/api/v1/webhooks/github-app", active: true },
+      redirect_url: "https://control.example.test/github-app/callback", setup_url: "https://control.example.test/github-app/installed", setup_on_update: true,
+      default_events: ["push", "pull_request"], default_permissions: { contents: "read", pull_requests: "read", metadata: "read" },
+    });
+    const state = new URL(flow.action).searchParams.get("state")!;
+    assert.equal(state.length >= 40, true);
+    const other = value.store.createSession(value.store.owner()!.id, 60_000);
+    await assert.rejects(() => value.app.complete({ state, code: "one" }, other), /expired|rejected/i);
+  } finally { value.dispose(); }
+});
+
+test("starting another manifest registration invalidates every earlier state", async () => {
+  const value = fixture();
+  try {
+    const first = value.app.start({ name: "Knotplane Control", publicUrl: "https://control.example.test" }, value.sessionId);
+    const second = value.app.start({ name: "Knotplane Control", publicUrl: "https://control.example.test" }, value.sessionId);
+    const firstState = new URL(first.action).searchParams.get("state")!;
+    const secondState = new URL(second.action).searchParams.get("state")!;
+    assert.notEqual(firstState, secondState);
+    await assert.rejects(() => value.app.complete({ state: firstState, code: "first" }, value.sessionId), /expired|rejected/i);
+  } finally { value.dispose(); }
+});
+
+test("completion encrypts manifest credentials, verifies the App ID, and consumes state", async () => {
+  const calls: string[] = [];
+  const value = fixture(async (url) => {
+    calls.push(String(url));
+    if (String(url).includes("/conversions")) return new Response(JSON.stringify({ id: 77, pem, webhook_secret: "a webhook secret long enough" }));
+    return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+  });
+  try {
+    const flow = value.app.start({ name: "Knotplane Control", publicUrl: "https://control.example.test" }, value.sessionId);
+    const state = new URL(flow.action).searchParams.get("state")!;
+    const status = await value.app.complete({ state, code: "temporary-code" }, value.sessionId);
+    assert.equal(status.installUrl, "https://github.com/apps/knotplane-control/installations/new");
+    assert.equal(status.webhookUrl, "https://control.example.test/api/v1/webhooks/github-app");
+    assert.deepEqual(calls, ["https://api.github.com/app-manifests/temporary-code/conversions", "https://api.github.com/app"]);
+    await assert.rejects(() => value.app.complete({ state, code: "repeat" }, value.sessionId));
+    const encrypted = (value.store.db.prepare("SELECT credentials_encrypted FROM github_app_settings").get() as { credentials_encrypted: string }).credentials_encrypted;
+    assert.equal(encrypted.includes("webhook secret"), false);
+    assert.equal(JSON.stringify(status).includes("secret"), false);
+  } finally { value.dispose(); }
+});
+
+test("manual configuration verifies App identity and origin constraints", async () => {
+  const value = fixture(async () => new Response(JSON.stringify({ id: 77, slug: "knotplane-control" })));
+  try {
+    await value.app.configure(input());
+    assert.equal(value.app.webhookSecret(), "a webhook secret long enough");
+    await assert.rejects(() => value.app.configure(input()), /already/i);
+    const invalid = fixture();
+    try {
+      await assert.rejects(() => invalid.app.configure({ ...input(), publicUrl: "http://control.example.test" }), /HTTPS/);
+      await assert.rejects(() => invalid.app.configure({ ...input(), privateKey: "not-a-key" }), /RSA/);
+    } finally { invalid.dispose(); }
+  } finally { value.dispose(); }
+});
+
+test("repository discovery uses only app JWTs and ephemeral installation tokens", async () => {
+  const authorizations: string[] = [];
+  const value = fixture(async (url, init) => {
+    const target = new URL(String(url)); authorizations.push(new Headers(init?.headers).get("authorization") ?? "");
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname === "/app/installations") return new Response(JSON.stringify([{ id: 12 }]));
+    if (target.pathname === "/app/installations/12/access_tokens") return new Response(JSON.stringify({ token: "installation-token" }));
+    if (target.pathname === "/installation/repositories") return new Response(JSON.stringify({ repositories: [{ id: 5, full_name: "Knotplane/core", default_branch: "main", private: true }] }));
+    return new Response("{}", { status: 404 });
+  });
+  try {
+    await value.app.configure(input());
+    assert.deepEqual(await value.app.repositories(), [{ installationId: 12, repositoryId: 5, repository: "Knotplane/core", defaultBranch: "main", private: true }]);
+    assert.match(authorizations[0], /^Bearer ey/);
+    assert.equal(authorizations.includes("Bearer installation-token"), true);
+  } finally { value.dispose(); }
+});
+
+test("repository discovery pages installations and skips suspended installs", async () => {
+  const calls: string[] = [];
+  const value = fixture(async (url) => {
+    const target = new URL(String(url)); calls.push(`${target.pathname}${target.search}`);
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname === "/app/installations") {
+      if (target.searchParams.get("page") === "1") return new Response(JSON.stringify([
+        { id: 12 },
+        ...Array.from({ length: 29 }, (_, index) => ({ id: index + 100, suspended_at: "2026-01-01T00:00:00Z" })),
+      ]));
+      return new Response(JSON.stringify([]));
+    }
+    if (target.pathname === "/app/installations/12/access_tokens") return new Response(JSON.stringify({ token: "installation-token" }));
+    if (target.pathname === "/installation/repositories") return new Response(JSON.stringify({ repositories: [{ id: 5, full_name: "Knotplane/core", default_branch: "main", private: true }] }));
+    return new Response("{}", { status: 404 });
+  });
+  try {
+    await value.app.configure(input());
+    assert.equal((await value.app.repositories()).length, 1);
+    assert.equal(calls.includes("/app/installations?per_page=30&page=2"), true);
+    assert.equal(calls.some((call) => call.includes("/app/installations/100/access_tokens")), false);
+  } finally { value.dispose(); }
+});
+
+test("repository discovery rejects an installation list beyond the explicit limit", async () => {
+  const value = fixture(async (url) => {
+    const target = new URL(String(url));
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname === "/app/installations") return new Response(JSON.stringify(Array.from({ length: 30 }, (_, index) => ({ id: index + 1, suspended_at: "2026-01-01T00:00:00Z" }))));
+    return new Response("{}", { status: 404 });
+  });
+  try {
+    await value.app.configure(input());
+    await assert.rejects(() => value.app.repositories(), /too many installations/i);
+  } finally { value.dispose(); }
+});
+
+test("GitHub responses are stopped as soon as their streamed size limit is exceeded", async () => {
+  const value = fixture(async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array(512 * 1024 + 1)); },
+  })));
+  try {
+    await assert.rejects(() => value.app.configure(input()), /response is too large/i);
+  } finally { value.dispose(); }
+});
+
+test("disconnect clears credentials and local HTTP is restricted to localhost", async () => {
+  const value = fixture(async () => new Response(JSON.stringify({ id: 77, slug: "knotplane-control" })));
+  try {
+    await value.app.configure({ ...input(), publicUrl: "http://localhost:4310" });
+    value.app.disconnect();
+    assert.deepEqual(value.app.status(), { configured: false });
+    assert.equal(value.app.webhookSecret(), null);
+    const invalid = fixture();
+    try {
+      await assert.rejects(() => invalid.app.configure({ ...input(), publicUrl: "http://127.0.0.2:4310" }), /HTTPS/);
+      await assert.rejects(() => invalid.app.configure({ ...input(), publicUrl: "https://control.example.test/path" }), /origin/);
+    } finally { invalid.dispose(); }
+  } finally { value.dispose(); }
+});

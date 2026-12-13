@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="/canvas.css" />
     <link rel="stylesheet" href="/platform.css" />
     <link rel="stylesheet" href="/passkey.css" />
+    <link rel="stylesheet" href="/github-app.css" />
   </head>
   <body>
     <header class="topbar">
@@ -29,7 +30,7 @@
         <div class="workspace">
           <header class="workspace-head">
             <div class="workspace-identity"><a class="rail-brand" href="/" aria-label="Knotplane home">K</a><div class="project-picker"><select id="project-select" aria-label="プロジェクト"></select><button id="new-project-button" class="icon-button" title="プロジェクトを追加">＋</button></div><span class="header-divider" aria-hidden="true"></span><nav id="environment-tabs" class="environment-tabs" aria-label="環境"></nav></div>
-            <div class="head-actions"><button id="new-preview-button" class="quiet">Preview</button><button id="new-service-button" class="button primary">＋ 作成 <kbd>⌘K</kbd></button></div><div class="workspace-account"><button id="activity-reopen" class="quiet" hidden>Activity</button><button id="alerts-button" class="alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="alerts-count" hidden>0</span></button><span id="connection-status" class="connection">接続確認中</span><button id="passkey-open" class="quiet account-icon" aria-label="パスキーの管理" title="パスキーの管理"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="9" r="4"/><path d="M11 12l5 5M13 14l2-2M14.5 15.5l1.7-1.7"/></svg></button><button id="logout-button" class="quiet" hidden>ログアウト</button></div><button id="mobile-alerts-button" class="mobile-alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="mobile-alerts-count" hidden>0</span></button><button id="mobile-menu" class="mobile-menu" aria-label="メニュー">•••</button>
+            <div class="head-actions"><button id="new-preview-button" class="quiet">Preview</button><button id="new-service-button" class="button primary">＋ 作成 <kbd>⌘K</kbd></button></div><div class="workspace-account"><button id="activity-reopen" class="quiet" hidden>Activity</button><button id="alerts-button" class="alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="alerts-count" hidden>0</span></button><span id="connection-status" class="connection">接続確認中</span><button id="github-app-open" class="quiet account-icon github-app-account-button" aria-label="GitHub Appを設定" title="GitHub Appを設定" data-testid="github-app-open"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.4a7.6 7.6 0 0 0-2.4 14.8c.4.1.5-.2.5-.4v-1.5c-2 .4-2.5-.8-2.5-.8-.3-.9-.8-1.1-.8-1.1-.6-.4 0-.4 0-.4.7 0 1 .7 1 .7.6 1.1 1.7.8 2.1.6.1-.5.3-.8.5-1-1.6-.2-3.3-.8-3.3-3.5 0-.8.3-1.4.7-1.9-.1-.2-.3-.9.1-1.9 0 0 .6-.2 2 .7a7 7 0 0 1 3.6 0c1.4-.9 2-.7 2-.7.4 1 .2 1.7.1 1.9.5.5.7 1.1.7 1.9 0 2.7-1.7 3.3-3.3 3.5.3.2.5.7.5 1.3V17c0 .2.1.5.5.4A7.6 7.6 0 0 0 10 2.4Z"/></svg></button><button id="passkey-open" class="quiet account-icon" aria-label="パスキーの管理" title="パスキーの管理"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="9" r="4"/><path d="M11 12l5 5M13 14l2-2M14.5 15.5l1.7-1.7"/></svg></button><button id="logout-button" class="quiet" hidden>ログアウト</button></div><button id="mobile-alerts-button" class="mobile-alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="mobile-alerts-count" hidden>0</span></button><button id="mobile-menu" class="mobile-menu" aria-label="メニュー">•••</button>
           </header>
           <section class="environment-strip"><div><strong id="environment-title">環境を選択</strong><span id="environment-note"></span></div><div id="environment-actions"></div></section>
           <section class="canvas-wrap"><div id="canvas-empty" class="canvas-empty" hidden><p class="kicker">EMPTY PROJECT</p><h2>最初のサービスを置こう</h2><p>同じ環境のサービスは、すべて名前で到達できます。線はBindingsを渡した記録です。</p><button id="empty-deploy" class="button primary">＋ 作成</button></div><div id="graph-canvas" class="graph-canvas" aria-label="サービスとリソースの接続図"><svg id="graph-lines" aria-hidden="true"></svg><div id="graph-nodes"></div></div></section>
@@ -47,5 +48,6 @@
     <script src="/app.js" defer></script>
     <script src="/platform.js" defer></script>
     <script src="/passkey.js" defer></script>
+    <script src="/github-app.js" defer></script>
   </body>
 </html>
