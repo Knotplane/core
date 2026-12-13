@@ -5,7 +5,7 @@ import test from "node:test";
 
 const publicDir = join(import.meta.dirname, "..", "public");
 
-test("GitHub App UI exposes safe onboarding, callback completion, and service connection controls", () => {
+test("GitHub App UI exposes safe onboarding, callback completion, service connection, and repository import controls", () => {
   const html = readFileSync(join(publicDir, "index.html"), "utf8");
   const app = readFileSync(join(publicDir, "app.js"), "utf8");
   const script = readFileSync(join(publicDir, "github-app.js"), "utf8");
@@ -16,10 +16,12 @@ test("GitHub App UI exposes safe onboarding, callback completion, and service co
   assert.match(app, /KnotplaneGitHubApp\?\.openOnboarding/);
   assert.match(app, /KnotplaneGitHubApp\?\.openSettings/);
   assert.match(app, /KnotplaneGitHubApp\?\.openConnection/);
+  assert.match(app, /KnotplaneGitHubApp\?\.openImport/);
   assert.match(script, /\/manifest/);
   assert.match(script, /\/configure/);
   assert.match(script, /\/callback/);
   assert.match(script, /\/connections/);
+  assert.match(script, /\/import/);
   assert.match(script, /history\.replaceState/);
   assert.match(script, /validManifestAction/);
   assert.match(script, /hostname === "github\.com"/);
@@ -29,6 +31,19 @@ test("GitHub App UI exposes safe onboarding, callback completion, and service co
   assert.match(script, /data-testid="github-app-manual-submit"/);
   assert.match(script, /data-testid="github-app-connection-form"/);
   assert.match(script, /data-testid="github-app-connection-submit"/);
+  assert.match(script, /data-testid="github-app-import-search"/);
+  assert.match(script, /data-testid="github-app-import-repository"/);
+  assert.match(script, /data-testid="github-app-import-form"/);
+  assert.match(script, /data-testid="github-app-import-submit"/);
+  assert.match(script, /environmentId: scope\.environmentId/);
+  assert.match(script, /Number\.isSafeInteger\(repository\.installationId\)/);
+  assert.match(script, /\^\[A-Za-z0-9\]\[A-Za-z0-9\._\/-\]\{0,127\}\$/);
+  assert.match(script, /form\.dataset\.importIdempotencyKey \|\|= crypto\.randomUUID/);
+  assert.match(script, /data-testid="github-app-import-permissions"/);
+  assert.match(script, /data-testid="github-app-import-retry"/);
+  assert.match(script, /data-testid="github-app-import-output"/);
+  assert.match(script, /data-testid="github-app-import-back"/);
+  assert.match(script, /data-testid="github-app-import-manual"/);
   assert.match(script, /const matching = source \? repos\.filter/);
   assert.match(script, /data-testid="github-app-permissions"/);
   assert.doesNotMatch(script, /<button class="github-app-primary"/);
@@ -36,4 +51,6 @@ test("GitHub App UI exposes safe onboarding, callback completion, and service co
   assert.doesNotMatch(script, /localStorage|sessionStorage/);
   assert.match(css, /\.github-app-dialog/);
   assert.match(css, /\.github-app-repo/);
+  assert.match(css, /\.github-app-import-repository/);
+  assert.match(css, /\.github-app-import-switches \.github-app-check input/);
 });

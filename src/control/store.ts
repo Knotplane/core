@@ -76,6 +76,10 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS operation_dependencies_target ON operation_dependencies(depends_on_operation_id);
       CREATE TABLE IF NOT EXISTS audit_events (id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT, detail TEXT, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS github_app_sources (
+        service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
+        repository TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS operations_ready ON operations(state, next_attempt_at);
     `);
     this.ensureColumn("services", "applied_revision_id", "TEXT");
@@ -92,6 +96,25 @@ export class Store {
   }
 
   get vault(): SecretVault { return this.resources.vault; }
+
+  /**
+   * A GitHub App source stays marked after its connection is removed. This
+   * prevents a private-App deployment from silently falling back to Docker's
+   * unauthenticated remote-Git build path.
+   */
+  markGitHubAppSource(serviceId: string, repository: string): void {
+    if (!/^[0-9a-f-]{36}$/i.test(serviceId) || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository))
+      throw new Error("GitHub App source is invalid");
+    const service = this.db.prepare("SELECT 1 FROM services WHERE id = ?").get(serviceId);
+    if (!service) throw new Error("Service not found");
+    this.db.prepare(`INSERT INTO github_app_sources(service_id, repository) VALUES (?, ?)
+      ON CONFLICT(service_id) DO UPDATE SET repository = excluded.repository`).run(serviceId, repository);
+  }
+
+  requiresGitHubAppSource(serviceId: string): boolean {
+    if (!/^[0-9a-f-]{36}$/i.test(serviceId)) return false;
+    return Boolean(this.db.prepare("SELECT 1 FROM github_app_sources WHERE service_id = ?").get(serviceId));
+  }
 
   close(): void {
     this.db.close();
@@ -248,6 +271,7 @@ export class Store {
     plannedLinkTargets: ReadonlySet<string> = new Set(),
     plannedRpcDeclarations: RpcServiceDeclaration[] = [],
     initiallyBlocked = false,
+    beforeCommit?: (serviceId: string) => void,
   ): { serviceId: string; operationId: string } {
     const normalizedSpec = normalizePreDeploy(spec);
     const replay = this.operationForAnyKey(idempotencyKey);
@@ -299,6 +323,9 @@ export class Store {
         "reconcile",
         initiallyBlocked ? "blocked" : "queued",
       );
+      // GitHub App imports attach their signed connection here.  A failure
+      // rolls back the service, revision and first operation together.
+      beforeCommit?.(serviceId);
       this.audit("owner", "service.created", serviceId, normalizedSpec.source.kind);
       this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
     } catch (error) {

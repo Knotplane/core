@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import type { DockerResponse, DockerTransport } from "../src/agent/docker.ts";
 import {
   assertStreamSucceeded,
@@ -12,6 +14,7 @@ import {
   TraefikRoutePublisher,
   validateBuild,
 } from "../src/agent/delivery.ts";
+import { githubBuildContext, githubArchiveContextFromGzip } from "../src/agent/github-archive.ts";
 
 class FakeDocker implements DockerTransport {
   readonly calls: Array<{ method: string; path: string }> = [];
@@ -181,6 +184,163 @@ test("builds an allowlisted private GitHub commit from an operator-prepared arch
     /full immutable commit SHA/,
   );
 });
+
+test("builds a digest-bound GitHub App archive without forwarding GitHub details", async () => {
+  const root = await mkdtemp(join(tmpdir(), "knotplane-github-build-"));
+  const id = "b3f3e7b5-412e-4be3-bc3b-15ccb96288a4";
+  const archive = gzipSync(tar([
+    { name: "Knotplane-core-deadbeef/", type: "5" },
+    { name: "Knotplane-core-deadbeef/apps/web/Dockerfile", body: "FROM scratch\n" },
+    { name: "Knotplane-core-deadbeef/README.md", body: "outside selected build\n" },
+  ]));
+  const directory = join(root, "github-builds");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, `${id}.tar.gz`), archive, { mode: 0o600 });
+  const docker = new FakeDocker();
+  try {
+    const result = await new ImageDelivery(docker).buildFromGitHubArchive({
+      repository: "https://github.com/Knotplane/core.git",
+      ref: "a".repeat(40), subdirectory: "apps/web", image: "knotplane/core:test",
+    }, directory, { id, sha256: createHash("sha256").update(archive).digest("hex") });
+    assert.equal(result.imageId, "sha256:test");
+    assert.equal(docker.buffers.length, 1);
+    assert.equal(docker.buffers[0]?.contentType, "application/x-tar");
+    assert.equal(docker.buffers[0]?.path.includes("remote="), false);
+    const sent = docker.buffers[0]?.body.toString("utf8") ?? "";
+    assert.match(sent, /Dockerfile/);
+    assert.doesNotMatch(sent, /README\.md|Knotplane-core-deadbeef/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("uses Railpack once for a Dockerfile-free GitHub App subdirectory without falling back to Docker", async () => {
+  const root = await mkdtemp(join(tmpdir(), "knotplane-github-railpack-"));
+  const id = "c4f3e7b5-412e-4be3-bc3b-15ccb96288a4";
+  const archive = gzipSync(tar([
+    { name: "Knotplane-core-deadbeef/", type: "5" },
+    { name: "Knotplane-core-deadbeef/Dockerfile", body: "FROM scratch\n" },
+    { name: "Knotplane-core-deadbeef/apps/web/package.json", body: "{\"scripts\":{\"start\":\"node server.mjs\"}}" },
+    { name: "Knotplane-core-deadbeef/apps/web/server.mjs", body: "console.log('ok')" },
+    { name: "Knotplane-core-deadbeef/apps/web/.env", body: "must-not-reach-build" },
+  ]));
+  const directory = join(root, "github-builds");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, `${id}.tar.gz`), archive, { mode: 0o600 });
+  const docker = new FakeDocker();
+  const railpackCalls: Array<{ files: readonly { path: string; body: Buffer }[]; image: string }> = [];
+  try {
+    const result = await new ImageDelivery(docker, undefined, {
+      railpackBuild: async (files, image) => { railpackCalls.push({ files, image }); },
+    }).buildFromGitHubArchive({
+      repository: "https://github.com/Knotplane/core.git",
+      ref: "b".repeat(40), subdirectory: "apps/web", image: "knotplane/core:railpack",
+    }, directory, { id, sha256: createHash("sha256").update(archive).digest("hex") });
+    assert.equal(result.imageId, "sha256:test");
+    assert.equal(railpackCalls.length, 1);
+    assert.deepEqual(railpackCalls[0]?.files.map((file) => file.path), ["package.json", "server.mjs", ".env"]);
+    assert.equal(railpackCalls[0]?.image, "knotplane/core:railpack");
+    assert.equal(docker.buffers.length, 0);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("prefers a root Dockerfile over Railpack and recognizes lowercase dockerfile", async () => {
+  const root = await mkdtemp(join(tmpdir(), "knotplane-github-dockerfile-"));
+  const id = "d5f3e7b5-412e-4be3-bc3b-15ccb96288a4";
+  const archive = gzipSync(tar([
+    { name: "Knotplane-core-deadbeef/", type: "5" },
+    { name: "Knotplane-core-deadbeef/Dockerfile", body: "FROM scratch\n" },
+    { name: "Knotplane-core-deadbeef/dockerfile", body: "FROM scratch\n" },
+  ]));
+  const directory = join(root, "github-builds");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, `${id}.tar.gz`), archive, { mode: 0o600 });
+  const docker = new FakeDocker();
+  try {
+    await new ImageDelivery(docker, undefined, {
+      railpackBuild: async () => { throw new Error("Railpack must not be called"); },
+    }).buildFromGitHubArchive({
+      repository: "https://github.com/Knotplane/core.git", ref: "c".repeat(40), image: "knotplane/core:dockerfile",
+    }, directory, { id, sha256: createHash("sha256").update(archive).digest("hex") });
+    assert.equal(docker.buffers.length, 1);
+    assert.equal(docker.buffers[0]?.path.includes("dockerfile=dockerfile"), false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("uses a lowercase root dockerfile when Dockerfile is absent", async () => {
+  const root = await mkdtemp(join(tmpdir(), "knotplane-github-lowercase-dockerfile-"));
+  const id = "f7f3e7b5-412e-4be3-bc3b-15ccb96288a4";
+  const archive = gzipSync(tar([
+    { name: "Knotplane-core-deadbeef/", type: "5" },
+    { name: "Knotplane-core-deadbeef/dockerfile", body: "FROM scratch\n" },
+  ]));
+  const directory = join(root, "github-builds");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, `${id}.tar.gz`), archive, { mode: 0o600 });
+  const docker = new FakeDocker();
+  try {
+    await new ImageDelivery(docker, undefined, {
+      railpackBuild: async () => { throw new Error("Railpack must not be called"); },
+    }).buildFromGitHubArchive({
+      repository: "https://github.com/Knotplane/core.git", ref: "e".repeat(40), image: "knotplane/core:lowercase",
+    }, directory, { id, sha256: createHash("sha256").update(archive).digest("hex") });
+    assert.match(decodeURIComponent(docker.buffers[0]?.path ?? ""), /dockerfile=dockerfile/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("does not fall back when a Railpack build fails", async () => {
+  const root = await mkdtemp(join(tmpdir(), "knotplane-github-railpack-failure-"));
+  const id = "e6f3e7b5-412e-4be3-bc3b-15ccb96288a4";
+  const archive = gzipSync(tar([
+    { name: "Knotplane-core-deadbeef/", type: "5" },
+    { name: "Knotplane-core-deadbeef/package.json", body: "{}" },
+  ]));
+  const directory = join(root, "github-builds");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, `${id}.tar.gz`), archive, { mode: 0o600 });
+  const docker = new FakeDocker();
+  try {
+    await assert.rejects(() => new ImageDelivery(docker, undefined, {
+      railpackBuild: async () => { throw new Error("Railpack build failed"); },
+    }).buildFromGitHubArchive({
+      repository: "https://github.com/Knotplane/core.git", ref: "d".repeat(40), image: "knotplane/core:failed",
+    }, directory, { id, sha256: createHash("sha256").update(archive).digest("hex") }), /Railpack build failed/);
+    assert.equal(docker.buffers.length, 0);
+    assert.equal(docker.calls.some((call) => call.path.startsWith("/images/")), false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("GitHub archive parsing supports PAX metadata and refuses swapped or unsafe shared files", async () => {
+  const pax = paxRecord("comment=created by git archive\n");
+  const gzipped = gzipSync(tar([
+    { name: "pax_global_header", body: pax, type: "g" },
+    { name: "repo-commit/", type: "5" },
+    { name: "repo-commit/Dockerfile", body: "FROM scratch\n" },
+  ]));
+  assert.match(githubArchiveContextFromGzip(gzipped).toString("utf8"), /Dockerfile/);
+  const root = await mkdtemp(join(tmpdir(), "knotplane-github-build-"));
+  const directory = join(root, "github-builds");
+  const id = "c9ad69e5-5609-4d29-a462-31436b2b9e2f";
+  try {
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, `${id}.tar.gz`), gzipped, { mode: 0o600 });
+    const digest = createHash("sha256").update(gzipped).digest("hex");
+    await assert.rejects(() => githubBuildContext(directory, { id, sha256: "0".repeat(64) }), /digest/);
+    await rm(join(directory, `${id}.tar.gz`));
+    await symlink("/etc/passwd", join(directory, `${id}.tar.gz`));
+    await assert.rejects(() => githubBuildContext(directory, { id, sha256: digest }), /invalid|escapes/i);
+    await rm(join(directory, `${id}.tar.gz`));
+    const unsafe = gzipSync(tar([{ name: "repo/file", type: "2" }]));
+    await writeFile(join(directory, `${id}.tar.gz`), unsafe, { mode: 0o600 });
+    await assert.rejects(() => githubBuildContext(directory, { id, sha256: createHash("sha256").update(unsafe).digest("hex") }), /unsafe entry/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+function paxRecord(value: string): string {
+  for (let length = value.length + 3; length < value.length + 20; length += 1) {
+    const result = `${length} ${value}`;
+    if (Buffer.byteLength(result) === length) return result;
+  }
+  throw new Error("Could not make PAX fixture");
+}
 
 test("private Git archives reject unapproved repositories and symlink contexts", async () => {
   const root = await mkdtemp(join(tmpdir(), "knotplane-private-git-"));

@@ -3,6 +3,12 @@ import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { dockerRequest, type DockerTransport } from "./docker.ts";
 import {
+  type GitHubArchiveReference,
+  githubArchiveFiles,
+  githubBuildContextFromFiles,
+} from "./github-archive.ts";
+import { buildWithRailpack, type RailpackFile } from "./railpack.ts";
+import {
   validateP0GitRef,
   validateP0GitUrl,
   validateP0ImageReference,
@@ -29,6 +35,11 @@ export type PrivateGitMirrorOptions = {
   directory: string;
   repositories: readonly string[];
   maximumBytes?: number;
+};
+
+export type ImageDeliveryOptions = {
+  /** Explicit test-only override; production uses the pinned Railpack runner. */
+  railpackBuild?: (files: readonly RailpackFile[], image: string) => Promise<void>;
 };
 
 const privateGitRepositoryPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
@@ -88,10 +99,12 @@ export function validateBuild(build: TrustedGitBuild): TrustedGitBuild {
 export class ImageDelivery {
   private readonly docker: DockerTransport;
   private readonly privateGit: PrivateGitMirrorOptions | null;
+  private readonly railpackBuild: (files: readonly RailpackFile[], image: string) => Promise<void>;
 
-  constructor(docker: DockerTransport, privateGit?: PrivateGitMirrorOptions) {
+  constructor(docker: DockerTransport, privateGit?: PrivateGitMirrorOptions, options: ImageDeliveryOptions = {}) {
     this.docker = docker;
     this.privateGit = privateGit ? validatePrivateGitMirrorOptions(privateGit) : null;
+    this.railpackBuild = options.railpackBuild ?? buildWithRailpack;
   }
 
   async pull(image: string): Promise<BuiltImage> {
@@ -142,6 +155,40 @@ export class ImageDelivery {
     return this.inspect(build.image);
   }
 
+  /**
+   * Builds a commit-pinned GitHub App archive staged by Control. The Agent
+   * sees only a digest-bound, rootless build context and cannot use the App
+   * token or GitHub's expiring download URL.
+   */
+  async buildFromGitHubArchive(
+    input: TrustedGitBuild,
+    archiveDirectory: string,
+    archive: GitHubArchiveReference,
+  ): Promise<BuiltImage> {
+    const build = validateGitHubArchiveBuild(input);
+    const files = await githubArchiveFiles(archiveDirectory, archive, build.subdirectory);
+    const dockerfile = selectDockerfile(files);
+    if (dockerfile) {
+      const context = githubBuildContextFromFiles(files);
+      validateTarContext(context);
+      if (!this.docker.requestBuffer)
+        throw new Error("Docker transport does not support GitHub archive builds");
+      const output = await this.docker.requestBuffer(
+        "POST",
+        `/build?${query({ t: build.image, pull: "true", rm: "true", ...(dockerfile === "dockerfile" ? { dockerfile } : {}) })}`,
+        context,
+        "application/x-tar",
+        8 * 1024 * 1024,
+      );
+      if (output.status < 200 || output.status >= 300)
+        throw new Error(`Docker build returned ${output.status}`);
+      assertStreamSucceeded(output.body.toString("utf8"));
+    } else {
+      await this.railpackBuild(files, build.image);
+    }
+    return this.inspect(build.image);
+  }
+
   usesApprovedPrivateGit(repository: string): boolean {
     if (!this.privateGit) return false;
     try {
@@ -169,6 +216,12 @@ export class ImageDelivery {
       : null;
     return { image, imageId: result.Id, digest };
   }
+}
+
+function selectDockerfile(files: readonly RailpackFile[]): "Dockerfile" | "dockerfile" | null {
+  if (files.some((file) => file.path === "Dockerfile")) return "Dockerfile";
+  if (files.some((file) => file.path === "dockerfile")) return "dockerfile";
+  return null;
 }
 
 /** Docker build and pull endpoints can put errors inside a 200 JSON-lines stream or one JSON object. */
@@ -289,6 +342,16 @@ function validatePrivateGitBuild(
     throw new Error("Private Git subdirectory must be canonical");
   if (build.subdirectory === "__root__")
     throw new Error("Private Git subdirectory is reserved");
+  return { ...build, ref: build.ref.toLowerCase() };
+}
+
+function validateGitHubArchiveBuild(input: TrustedGitBuild): TrustedGitBuild {
+  const build = validateBuild(input);
+  githubRepository(build.repository);
+  if (!fullCommitSha.test(build.ref))
+    throw new Error("GitHub App builds require a full immutable commit SHA");
+  if (build.subdirectory?.includes("//"))
+    throw new Error("GitHub App build subdirectory must be canonical");
   return { ...build, ref: build.ref.toLowerCase() };
 }
 

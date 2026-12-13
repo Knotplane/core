@@ -103,6 +103,47 @@ test("repository discovery uses only app JWTs and ephemeral installation tokens"
   } finally { value.dispose(); }
 });
 
+test("commit resolution and archive download restrict the installation token to one repository", async () => {
+  const requests: Array<{ url: URL; headers: Headers; body: string }> = [];
+  const value = fixture(async (url, init) => {
+    const target = new URL(String(url));
+    requests.push({ url: target, headers: new Headers(init?.headers), body: String(init?.body ?? "") });
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname === "/app/installations/12/access_tokens") return new Response(JSON.stringify({ token: "installation-token" }));
+    if (target.pathname === "/repos/Knotplane/core/git/ref/heads/main") return new Response(JSON.stringify({ object: { type: "commit", sha: "a".repeat(40) } }));
+    if (target.pathname === `/repos/Knotplane/core/tarball/${"a".repeat(40)}`) return new Response(null, { status: 302, headers: { location: "https://codeload.github.com/Knotplane/core/tar.gz/" + "a".repeat(40) } });
+    if (target.hostname === "codeload.github.com") return new Response(Buffer.from("archive"));
+    return new Response("{}", { status: 404 });
+  });
+  try {
+    await value.app.configure(input());
+    const repository = { installationId: 12, repositoryId: 5, repository: "Knotplane/core" };
+    const sha = await value.app.resolveCommit(repository, "main");
+    assert.equal(sha, "a".repeat(40));
+    assert.deepEqual(await value.app.downloadArchive(repository, sha), Buffer.from("archive"));
+    const grants = requests.filter((request) => request.url.pathname.endsWith("/access_tokens"));
+    assert.equal(grants.length, 2);
+    assert.deepEqual(JSON.parse(grants[0].body), { repository_ids: [5], permissions: { contents: "read" } });
+    const download = requests.find((request) => request.url.hostname === "codeload.github.com")!;
+    assert.equal(download.headers.has("authorization"), false);
+    assert.equal(requests.some((request) => request.url.pathname.includes("/commits/")), false);
+  } finally { value.dispose(); }
+});
+
+test("archive retrieval rejects a redirect outside codeload without exposing the token", async () => {
+  const value = fixture(async (url) => {
+    const target = new URL(String(url));
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "installation-token" }));
+    if (target.pathname.includes("/tarball/")) return new Response(null, { status: 302, headers: { location: "https://attacker.example/archive" } });
+    throw new Error("redirect target must not be requested");
+  });
+  try {
+    await value.app.configure(input());
+    await assert.rejects(() => value.app.downloadArchive({ installationId: 12, repositoryId: 5, repository: "Knotplane/core" }, "a".repeat(40)), /redirect was rejected/);
+  } finally { value.dispose(); }
+});
+
 test("repository discovery pages installations and skips suspended installs", async () => {
   const calls: string[] = [];
   const value = fixture(async (url) => {
@@ -161,5 +202,18 @@ test("disconnect clears credentials and local HTTP is restricted to localhost", 
       await assert.rejects(() => invalid.app.configure({ ...input(), publicUrl: "http://127.0.0.2:4310" }), /HTTPS/);
       await assert.rejects(() => invalid.app.configure({ ...input(), publicUrl: "https://control.example.test/path" }), /origin/);
     } finally { invalid.dispose(); }
+  } finally { value.dispose(); }
+});
+
+test("disconnect rolls back App credential removal when its connection cleanup fails", async () => {
+  const value = fixture(async () => new Response(JSON.stringify({ id: 77, slug: "knotplane-control" })));
+  try {
+    await value.app.configure(input());
+    await assert.throws(() => value.app.disconnect(() => { throw new Error("connection cleanup failed"); }), /connection cleanup failed/);
+    assert.equal(value.app.status().configured, true);
+    let callback = 0;
+    value.app.disconnect(() => { callback += 1; });
+    assert.equal(callback, 1);
+    assert.equal(value.app.status().configured, false);
   } finally { value.dispose(); }
 });

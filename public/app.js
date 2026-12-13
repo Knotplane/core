@@ -1,5 +1,5 @@
 (() => {
-  const state = { data: null, session: null, projectId: null, environmentId: null, selected: null, connectFrom: null, draft: {}, poll: null, canvas: null, inspectorTab: "overview", alertsOpen: false, backupSubmitting: new Set(), rpcUsage: {}, activityOpen: true, activityInitialized: false, activityKind: "all", activityService: "all", activitySelected: null };
+  const state = { data: null, session: null, projectId: null, environmentId: null, selected: null, connectFrom: null, draft: {}, poll: null, canvas: null, inspectorTab: "overview", alertsOpen: false, alertsTrigger: null, backupSubmitting: new Set(), rpcUsage: {}, activityOpen: true, activityInitialized: false, activityKind: "all", activityService: "all", activitySelected: null, noticeDismissedKey: null, noticeWasClear: true, syncError: null, gitWatchDrafts: {} };
   const $ = (value) => document.querySelector(value);
   const byId = (items, id) => (items || []).find((item) => item.id === id);
   const esc = (value) => String(value ?? "").replace(/[&<>\"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -38,6 +38,7 @@
   window.addEventListener("knotplane:auth", (event) => { if (event.detail?.source !== "app") void refreshSession(); });
   window.addEventListener("knotplane:refresh", () => void refresh());
   window.addEventListener("knotplane:toast", (event) => toast(event.detail?.message || "更新しました"));
+  window.addEventListener("knotplane:manual-git", () => { openServiceModal(); const source = $("#service-form")?.elements.source; if (source) { source.value = "git"; source.dispatchEvent(new Event("change")); } });
 
   async function refreshSession() {
     try {
@@ -51,8 +52,8 @@
     } catch (error) { view("login-view"); connection(false, "接続できません"); setOutput("#login-message", error.message); }
   }
   async function refresh() {
-    try { state.data = await api("/state"); selectDefaults(); render(); connection(state.data.agentOnline, state.data.agentOnline ? "Agent online" : "Agent offline"); }
-    catch (error) { connection(false, "同期に失敗"); }
+    try { state.data = await api("/state"); state.syncError = null; selectDefaults(); render(); connection(state.data.agentOnline, state.data.agentOnline ? "Agent online" : "Agent offline"); }
+    catch (error) { state.syncError = "Controlとの同期に失敗しました"; renderAlerts(); renderNotice(); connection(false, "同期に失敗"); }
   }
   function selectDefaults() {
     const projects = state.data.projects || [];
@@ -61,7 +62,7 @@
     if (!environments.some((item) => item.id === state.environmentId)) state.environmentId = environments.find((item) => item.name === "production")?.id || environments[0]?.id || null;
   }
   function render() {
-    renderProjectPicker(); renderEnvironmentTabs(); renderCanvas(); renderChanges(); renderAlerts(); renderActivity();
+    renderProjectPicker(); renderEnvironmentTabs(); renderCanvas(); renderChanges(); renderAlerts(); renderNotice(); renderActivity();
     window.dispatchEvent(new CustomEvent("knotplane:scope", { detail: { projectId: state.projectId, environmentId: state.environmentId } }));
   }
   function renderProjectPicker() {
@@ -122,6 +123,7 @@
     const rpcPanel = rpcCapable(service) ? `<div class="inspector-tab rpc-tab" data-tab="rpc" ${state.inspectorTab === "rpc" ? "" : "hidden"}><p class="rpc-intro">同じ環境内だけで呼び出せる関数の契約です。Private URL と通常の Binding はそのまま使えます。</p><section class="rpc-section"><div class="rpc-section-heading"><div><p class="rpc-section-label">PROVIDER</p><h3>公開メソッド</h3></div><button id="edit-rpc-provider" class="button soft">${rpcPublished.length ? "公開設定を編集" : "公開する"}</button></div>${rpcProviderView}</section><section class="rpc-section"><div class="rpc-section-heading"><div><p class="rpc-section-label">CLIENT</p><h3>呼び出し先</h3></div><button id="add-rpc-binding" class="button soft">呼び出し先を追加</button></div>${rpcBindingsView}</section><section class="rpc-section"><div class="rpc-section-heading"><div><p class="rpc-section-label">ACTIVITY</p><h3>呼び出し履歴</h3></div><button id="refresh-rpc-usage" class="tiny">履歴を更新</button></div>${rpcUsageView}</section></div>` : "";
     const activeTab = state.inspectorTab;
     area.innerHTML = `<p class="kicker">${service.git ? "GIT SERVICE" : "SERVICE"}</p><h2>${esc(service.name)}</h2><p class="type-pill"><span class="node-state ${esc(service.state)}"></span>${esc(service.kind)} · ${esc(service.state)}</p><div class="inspector-tabs"><button class="${activeTab === "overview" ? "active" : ""}" data-inspector-tab="overview">概要</button><button class="${activeTab === "network" ? "active" : ""}" data-inspector-tab="network">Network</button>${rpcCapable(service) ? `<button class="${activeTab === "rpc" ? "active" : ""}" data-inspector-tab="rpc">RPC</button>` : ""}<button class="${activeTab === "git" ? "active" : ""}" data-inspector-tab="git">Git</button></div><div class="inspector-tab" data-tab="overview" ${activeTab === "overview" ? "" : "hidden"}><dl><dt>ソース</dt><dd>${esc(service.git?.url || service.image || "未設定")}</dd><dt>環境変数</dt><dd>${(service.variableNames || []).length ? service.variableNames.map(esc).join(" · ") : "なし"}</dd>${domains ? `<dt>公開URL</dt><dd>${domains}</dd>` : ""}</dl><div class="inspector-actions"><button id="connect-mode" class="button soft">${state.connectFrom?.id === service.id ? "Bindingをやめる" : "Bindingを追加"}</button><button id="edit-service" class="quiet">設定</button><button id="logs-service" class="quiet">ログ</button></div><div class="service-operations"><button id="service-toggle" class="tiny">${service.desired === "running" ? "停止" : "起動"}</button>${canRestart ? `<button id="service-restart" class="tiny">再起動</button>` : ""}${restartButton}<button id="service-rollback" class="tiny">ロールバック</button></div><h3>Bindings</h3><div class="binding-summary">${[...bound.map(([alias, resource]) => `<button data-unbind="${esc(alias)}">${esc(alias)} <span>· ${esc(resource.name)}</span> ×</button>`), ...links.map(([alias, target]) => `<button data-unlink="${esc(alias)}">${esc(alias)} <span>· ${esc(target.name)}</span> ×</button>`)].join("") || "Bindingはまだありません"}</div></div><div class="inspector-tab" data-tab="network" ${activeTab === "network" ? "" : "hidden"}><p class="network-copy">同じ環境のすべてのサービスは、常にこのプライベートネットワークにいます。Bindingや線は通信許可ではなく、アプリに接続先を渡すための便利機能です。</p>${privateAddress ? `<label>Private URL<div class="copy-field"><code>${privateAddress}</code><button type="button" id="copy-private-url" class="tiny">コピー</button></div></label>` : ""}</div>${rpcPanel}<div class="inspector-tab" data-tab="git" ${activeTab === "git" ? "" : "hidden"}>${service.git ? `<p class="network-copy">${esc(service.git.url)}</p><button id="inspect-git" class="button soft">GitHub連携を設定</button>` : `<p class="network-copy">GitHubリポジトリを選ぶと、pushを自動デプロイできます。</p><button id="git-from-inspector" class="button soft">Gitを接続</button>`}</div>`;
+    renderGitWatchControls(area.querySelector('[data-tab="git"]'), service);
     $("#connect-mode").onclick = () => { state.connectFrom = state.connectFrom?.id === service.id ? null : service; state.selected = null; renderCanvas(); };
     $("#edit-service").onclick = () => openServiceModal(service); $("#logs-service").onclick = () => showLogs(service);
     $("#service-toggle").onclick = () => serviceOperation(service, service.desired === "running" ? "stop" : "start");
@@ -145,6 +147,14 @@
   function timestamp(value) {
     const date = new Date(Number(value));
     return Number.isFinite(date.valueOf()) ? new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium", timeStyle: "medium" }).format(date) : "時刻を確認中";
+  }
+  function relativeTime(value) {
+    const recordedAt = Number(value), elapsed = Date.now() - recordedAt;
+    if (!Number.isFinite(recordedAt) || recordedAt <= 0 || elapsed < 0) return "時刻を確認中";
+    if (elapsed < 45_000) return "たった今";
+    if (elapsed < 60 * 60_000) return `${Math.floor(elapsed / 60_000)}分前`;
+    if (elapsed < 24 * 60 * 60_000) return `${Math.floor(elapsed / (60 * 60_000))}時間前`;
+    return `${Math.floor(elapsed / (24 * 60 * 60_000))}日前`;
   }
   function byteSize(value) {
     const bytes = Number(value);
@@ -222,27 +232,75 @@
     const backupAlerts = jobs.filter((item) => item.status === "failed" && !backupFailureResolved(item, jobs)).map((item) => ({ key: `backup:${item.id}`, kind: "backup", title: `${item.kind === "restore" ? "復元" : "バックアップ"}に失敗しました`, detail: alertDetail(item.error), targetId: item.targetEnvironmentId === state.environmentId && item.targetResourceId ? item.targetResourceId : item.resourceId }));
     return dedupeAlerts([...serviceAlerts, ...resourceAlerts, ...changeAlerts, ...backupAlerts]);
   }
+  function currentSystemAlerts() {
+    const environmentKey = state.environmentId || "none";
+    if (state.syncError) return [{ key: `sync:${environmentKey}`, kind: "system", title: "Controlとの接続を確認しています", detail: state.syncError }];
+    if (state.data && state.data.agentOnline === false) return [{ key: `agent:${environmentKey}`, kind: "system", title: "Agentがオフラインです", detail: "新しいデプロイと操作が保留されることがあります" }];
+    return [];
+  }
+  function closeAlerts(restoreFocus = false) {
+    state.alertsOpen = false;
+    renderAlerts();
+    if (restoreFocus && state.alertsTrigger?.isConnected) state.alertsTrigger.focus();
+  }
   function renderAlerts() {
-    const alerts = currentAlerts(), buttons = [$("#alerts-button"), $("#mobile-alerts-button")].filter(Boolean), badges = [$("#alerts-count"), $("#mobile-alerts-count")].filter(Boolean), popover = $("#alerts-popover");
-    badges.forEach((badge) => { badge.hidden = alerts.length === 0; badge.textContent = String(alerts.length); }); buttons.forEach((button) => { button.classList.toggle("has-alerts", alerts.length > 0); button.setAttribute("aria-expanded", String(state.alertsOpen)); }); popover.hidden = !state.alertsOpen;
+    const alerts = [...currentSystemAlerts(), ...currentAlerts()], buttons = [$("#alerts-button"), $("#mobile-alerts-button")].filter(Boolean), badges = [$("#alerts-count"), $("#mobile-alerts-count")].filter(Boolean), popover = $("#alerts-popover");
+    badges.forEach((badge) => { badge.hidden = alerts.length === 0; badge.textContent = String(alerts.length); }); buttons.forEach((button) => { const label = alerts.length ? `通知、要確認 ${alerts.length} 件` : "通知、要確認はありません"; button.classList.toggle("has-alerts", alerts.length > 0); button.setAttribute("aria-expanded", String(state.alertsOpen)); button.setAttribute("aria-label", label); button.setAttribute("title", label); }); popover.hidden = !state.alertsOpen;
     if (!state.alertsOpen) return;
-    popover.innerHTML = `<header><strong>通知</strong><span>${alerts.length ? `${alerts.length}件の要確認` : "問題はありません"}</span></header>${alerts.length ? alerts.map((alert) => `<button class="alert-row" data-alert-target="${esc(alert.targetId || "")}"><strong>${esc(alert.title)}</strong><small>${esc(alert.detail)}</small></button>`).join("") : "<p class=\"empty-small\">失敗した操作はありません。復旧すると自動的にこの一覧から消えます。</p>"}`;
+    const alertRow = (alert) => {
+      const target = alert.targetId && [...environmentServices(), ...environmentResources()].some((item) => item.id === alert.targetId);
+      const body = `<strong>${esc(alert.title)}</strong><small>${esc(alert.detail)}</small>`;
+      return target ? `<button class="alert-row" data-alert-target="${esc(alert.targetId)}">${body}</button>` : `<div class="alert-row alert-static" role="note">${body}</div>`;
+    };
+    popover.innerHTML = `<header><strong>通知</strong><span>${alerts.length ? `${alerts.length}件の要確認` : "問題はありません"}</span></header>${alerts.length ? alerts.map(alertRow).join("") : "<p class=\"empty-small\">失敗した操作はありません。復旧すると自動的にこの一覧から消えます。</p>"}`;
     popover.querySelectorAll("[data-alert-target]").forEach((element) => element.addEventListener("click", () => { const target = [...environmentServices(), ...environmentResources()].find((item) => item.id === element.dataset.alertTarget); if (target) { state.selected = target; state.alertsOpen = false; render(); } }));
+  }
+  function currentNotice() {
+    const system = currentSystemAlerts()[0];
+    if (system) return { key: `system:${state.environmentId || "none"}:${system.key}:${system.detail}`, title: system.title, detail: "詳細を見る" };
+    const alert = currentAlerts()[0];
+    return alert ? { key: `alert:${state.environmentId || "none"}:${alert.key}:${alert.detail}`, title: alert.title, detail: "詳細を見る" } : null;
+  }
+  function renderNotice() {
+    const notice = currentNotice(), area = $("#dashboard-notice");
+    if (!area) return;
+    if (!notice) { state.noticeWasClear = true; state.noticeDismissedKey = null; area.hidden = true; $("#dashboard-view")?.classList.remove("has-notice"); return; }
+    if (state.noticeWasClear) { state.noticeDismissedKey = null; state.noticeWasClear = false; }
+    const visible = state.noticeDismissedKey !== notice.key;
+    area.hidden = !visible;
+    $("#dashboard-view")?.classList.toggle("has-notice", visible);
+    if (!visible) return;
+    $("#dashboard-notice-title").textContent = notice.title;
+    $("#dashboard-notice-detail").textContent = notice.detail;
+  }
+  function openAlertsFromNotice() {
+    state.alertsTrigger = $("#dashboard-notice-open");
+    state.alertsOpen = true;
+    renderAlerts();
+    $("#alerts-popover")?.focus?.();
   }
   function activityRecords() {
     const stateName = (value) => ({ running: "稼働中", stopped: "停止中", failed: "失敗", pending: "デプロイ中", ready: "準備完了", succeeded: "完了", queued: "待機中", cancelled: "中止" })[String(value || "").toLowerCase()] || "状態を確認中";
+    const resultTone = (value, current = false) => {
+      const stateName = String(value || "").toLowerCase();
+      if (["failed", "error", "partially_failed"].includes(stateName)) return "failure";
+      if (stateName === "running") return current ? "success" : "progress";
+      if (["queued", "pending", "validated", "approved", "awaiting_approval"].includes(stateName)) return "progress";
+      if (["succeeded", "applied", "ready", "active"].includes(stateName)) return "success";
+      return "neutral";
+    };
     const serviceFor = (id) => [...environmentServices(), ...environmentResources()].find((item) => item.id === id);
     const events = (state.data?.activityEvents || []).filter((event) => event.environmentId === state.environmentId).map((event) => {
       const service = serviceFor(event.serviceId);
       const failed = event.state === "failed";
       const operation = ({ reconcile: "構成の同期", restart: "再起動", rollback: "ロールバック" })[event.kind] || "操作";
       const result = ({ succeeded: "完了", running: "進行中", queued: "待機中", cancelled: "中止", failed: "失敗" })[event.state] || stateName(event.state || event.desired);
-      return { id: `event:${event.id}`, kind: failed ? "failure" : "deployment", serviceId: event.serviceId, tone: service?.type || service?.kind, name: service?.name || "サービス", title: `${operation}が${result}`, detail: failed ? "詳細はサービスのログを確認してください。" : `目標状態: ${stateName(event.desired)}`, at: Number(event.updatedAt || event.createdAt || 0) };
+      return { id: `event:${event.id}`, kind: failed ? "failure" : "deployment", result: resultTone(event.state), serviceId: event.serviceId, tone: service?.type || service?.kind, name: service?.name || "サービス", title: `${operation}が${result}`, detail: failed ? "詳細はサービスのログを確認してください。" : `目標状態: ${stateName(event.desired)}`, at: Number(event.updatedAt || event.createdAt || 0) };
     });
     const eventServices = new Set(events.map((event) => event.serviceId));
-    const current = environmentServices().filter((service) => !eventServices.has(service.id)).map((service) => ({ id: `current:${service.id}`, kind: service.state === "failed" || service.lastError ? "failure" : "deployment", serviceId: service.id, name: service.name, title: stateName(service.state || service.desired), detail: service.lastError || service.domains?.[0] || `${service.kind === "bot" ? "Worker" : "Web service"} の現在の状態`, at: 0 }));
-    const changes = (state.data?.changes || []).filter((change) => change.environmentId === state.environmentId).map((change) => ({ id: `change:${change.id}`, kind: change.status === "partially_failed" ? "failure" : "change", name: "変更", title: change.status === "partially_failed" ? "変更の適用に失敗しました" : ({ applied: "変更を適用しました", approved: "変更を承認しました", awaiting_approval: "変更の承認待ち", validated: "変更を検証しました", discarded: "変更を破棄しました", rejected: "変更を却下しました" })[change.status] || "構成を変更しました", detail: (change.items || []).map((item) => `${item.action} ${item.name}`).join(" · ") || "構成変更", at: Number(change.updatedAt || change.createdAt || 0) }));
-    const backups = environmentBackups().map((job) => ({ id: `backup:${job.id}`, kind: job.status === "failed" ? "failure" : "change", serviceId: job.resourceId, name: job.kind === "restore" ? "復元" : "バックアップ", title: `${job.kind === "restore" ? "復元" : "バックアップ"}: ${backupStatus(job)}`, detail: job.error || job.targetEnvironmentName || "PostgreSQLリソース", at: Number(job.completedAt || job.createdAt || 0) }));
+    const current = environmentServices().filter((service) => !eventServices.has(service.id)).map((service) => ({ id: `current:${service.id}`, kind: service.state === "failed" || service.lastError ? "failure" : "deployment", result: service.lastError ? "failure" : resultTone(service.state || service.desired, true), serviceId: service.id, tone: service.kind, name: service.name, title: stateName(service.state || service.desired), detail: service.lastError || service.domains?.[0] || `${service.kind === "bot" ? "Worker" : "Web service"} の現在の状態`, at: 0 }));
+    const changes = (state.data?.changes || []).filter((change) => change.environmentId === state.environmentId).map((change) => ({ id: `change:${change.id}`, kind: change.status === "partially_failed" ? "failure" : "change", result: resultTone(change.status), name: "変更", title: change.status === "partially_failed" ? "変更の適用に失敗しました" : ({ applied: "変更を適用しました", approved: "変更を承認しました", awaiting_approval: "変更の承認待ち", validated: "変更を検証しました", discarded: "変更を破棄しました", rejected: "変更を却下しました" })[change.status] || "構成を変更しました", detail: (change.items || []).map((item) => `${item.action} ${item.name}`).join(" · ") || "構成変更", at: Number(change.updatedAt || change.createdAt || 0) }));
+    const backups = environmentBackups().map((job) => ({ id: `backup:${job.id}`, kind: job.status === "failed" ? "failure" : "change", result: resultTone(job.status), serviceId: job.resourceId, name: job.kind === "restore" ? "復元" : "バックアップ", title: `${job.kind === "restore" ? "復元" : "バックアップ"}: ${backupStatus(job)}`, detail: job.error || job.targetEnvironmentName || "PostgreSQLリソース", at: Number(job.completedAt || job.createdAt || 0) }));
     return [...events, ...changes, ...backups, ...current].sort((left, right) => right.at - left.at || left.id.localeCompare(right.id));
   }
   function renderActivity() {
@@ -256,8 +314,12 @@
     if (services.some((service) => service.id === existing)) serviceFilter.value = existing; else state.activityService = "all";
     const records = activityRecords().filter((record) => (state.activityKind === "all" || record.kind === state.activityKind) && (state.activityService === "all" || record.serviceId === state.activityService));
     const list = $("#activity-list"), detail = $("#activity-detail");
-    const mark = (record) => { const glyph = record.tone === "bot" ? "⌁" : record.tone === "postgresql" ? "▤" : record.tone === "valkey" || record.tone === "redis" ? "◇" : "◌"; return `<span class="activity-mark tone-${esc(record.tone || record.kind)}" aria-hidden="true">${glyph}</span>`; };
-    list.innerHTML = records.length ? records.map((record) => `<button class="activity-row ${esc(record.kind)}${state.activitySelected === record.id ? " selected" : ""}" data-activity-id="${esc(record.id)}">${mark(record)}<span><strong>${esc(record.name)}</strong><b>${esc(record.title)}</b>${record.at ? `<small>${esc(timestamp(record.at))}</small>` : ""}</span></button>`).join("") : `<p class="activity-empty">この条件の実行・変更・失敗履歴はありません。</p>`;
+    const mark = (record) => {
+      const result = record.result || "neutral";
+      const icon = result === "failure" ? '<circle cx="10" cy="10" r="6.7"/><path d="M10 6.5v4M10 13.3v.1"/>' : result === "success" ? '<circle cx="10" cy="10" r="6.7"/><path d="m6.9 10.2 2.1 2.1 4.2-4.5"/>' : result === "progress" ? '<circle cx="10" cy="10" r="6.7"/><path d="M10 6v4l2.8 1.8"/>' : record.kind === "change" ? '<path d="M5 5h10v10H5zM7.5 10h5M10 7.5v5"/>' : '<circle cx="10" cy="10" r="6.7"/><path d="M10 6.2v3.9l2.5 1.6"/>';
+      return `<span class="activity-mark result-${esc(result)}" data-service-kind="${esc(record.tone || "")}" aria-hidden="true"><svg viewBox="0 0 20 20">${icon}</svg></span>`;
+    };
+    list.innerHTML = records.length ? records.map((record) => `<button class="activity-row ${esc(record.kind)} result-${esc(record.result || "neutral")}${state.activitySelected === record.id ? " selected" : ""}" data-activity-id="${esc(record.id)}">${mark(record)}<span><strong>${esc(record.name)}</strong><b>${esc(record.title)}</b>${record.at ? `<small title="${esc(timestamp(record.at))}">${esc(relativeTime(record.at))}</small>` : ""}</span></button>`).join("") : `<p class="activity-empty">この条件の実行・変更・失敗履歴はありません。</p>`;
     const selected = records.find((record) => record.id === state.activitySelected);
     detail.hidden = !selected; detail.innerHTML = selected ? `<strong>${esc(selected.title)}</strong><p>${esc(selected.detail)}</p>${selected.at ? `<small>${esc(timestamp(selected.at))}</small>` : ""}` : "";
     list.querySelectorAll("[data-activity-id]").forEach((element) => element.addEventListener("click", () => { state.activitySelected = element.dataset.activityId; const record = records.find((entry) => entry.id === state.activitySelected); if (record?.serviceId) state.selected = [...environmentServices(), ...environmentResources()].find((item) => item.id === record.serviceId) || state.selected; render(); }));
@@ -275,6 +337,61 @@
     const target = $("#git-summary"), service = state.selected && byId(environmentServices(), state.selected.id); const connections = state.data.gitConnections || []; const connectionItem = service && connections.find((item) => item.serviceId === service.id);
     if (!service?.git) { target.textContent = "Gitリポジトリのサービスを選ぶと、pushで自動デプロイできます。"; return; }
     target.innerHTML = connectionItem ? `<strong>${esc(connectionItem.repository)}</strong><span>${connectionItem.branch} へのpush ${connectionItem.autoDeploy ? "で本番へ自動反映" : "は承認待ち"}</span><small>${esc(connectionItem.lastStatus || "Webhook待機中")}</small>` : "このサービスはGitHub連携されていません。";
+  }
+  function validateGitWatchPaths(value) {
+    if (typeof value !== "string") return { error: "監視パスを確認してください" };
+    if (!value) return { paths: [] };
+    const paths = value.split("\n").map((item) => item.endsWith("\r") ? item.slice(0, -1) : item);
+    if (paths.length > 32) return { error: "監視パスは32個までです" };
+    const unique = new Set();
+    for (const path of paths) {
+      const segments = path.split("/");
+      if (![...path].length || [...path].length > 256 || path !== path.trim() || path.startsWith("/") || path.endsWith("/") || path.includes("//") || /[\u0000-\u001f\u007f-\u009f\\,*?\[\]{}]/.test(path) || segments.some((part) => !part || part === "." || part === ".."))
+        return { error: "相対パスを1行ずつ入力してください。空行、末尾の/、..、globは使えません" };
+      if (unique.has(path)) return { error: "同じ監視パスが重複しています" };
+      unique.add(path);
+    }
+    return { paths };
+  }
+  function gitWatchDraft(connection) {
+    return state.gitWatchDrafts[connection.id] || { value: (connection.watchPaths || []).join("\n"), error: "", saving: false };
+  }
+  function renderGitWatchControls(tab, service) {
+    if (!tab || !service.git) return;
+    const connection = (state.data?.gitConnections || []).find((item) => item.serviceId === service.id);
+    const section = document.createElement("section"); section.className = "git-watch-settings"; section.dataset.testid = "git-watch-settings";
+    const heading = document.createElement("div"); heading.className = "git-watch-heading";
+    const copy = document.createElement("div"); const label = document.createElement("p"); label.className = "kicker"; label.textContent = "GIT DEPLOY"; const title = document.createElement("h3"); title.textContent = "監視パス"; copy.append(label, title); heading.append(copy); section.append(heading);
+    if (!connection) {
+      const note = document.createElement("p"); note.className = "git-watch-note"; note.textContent = "GitHub連携を保存すると、monorepoでもサービスごとに監視するパスを選べます。"; section.append(note); tab.append(section); return;
+    }
+    const draft = gitWatchDraft(connection), paths = connection.watchPaths || [];
+    const summary = document.createElement("p"); summary.className = "git-watch-summary"; summary.textContent = paths.length ? `${paths.length}個のパスの変更でpushデプロイします` : "すべての変更でpushデプロイします"; section.append(summary);
+    const form = document.createElement("form"); form.className = "git-watch-form"; form.noValidate = true;
+    const field = document.createElement("label"); field.textContent = "監視するリポジトリ内パス";
+    const textarea = document.createElement("textarea"); textarea.name = "watchPaths"; textarea.dataset.testid = "git-watch-input"; textarea.rows = Math.min(7, Math.max(3, (draft.value.split("\n").length || 1))); textarea.placeholder = "apps/web\npackages/shared\npackage-lock.json"; textarea.value = draft.value; textarea.autocomplete = "off"; textarea.spellcheck = false; field.append(textarea); form.append(field);
+    const note = document.createElement("p"); note.className = "git-watch-note"; note.textContent = "1行に1つ。完全一致またはその配下の変更だけを対象にします。PR Previewには適用されません。"; form.append(note);
+    const error = document.createElement("output"); error.className = "git-watch-error"; error.dataset.testid = "git-watch-error"; error.textContent = draft.error || ""; form.append(error);
+    const actions = document.createElement("div"); actions.className = "git-watch-actions";
+    const save = document.createElement("button"); save.type = "submit"; save.className = "tiny primary"; save.dataset.testid = "git-watch-save"; save.textContent = draft.saving ? "保存中…" : "保存"; save.disabled = draft.saving;
+    const all = document.createElement("button"); all.type = "button"; all.className = "tiny"; all.dataset.testid = "git-watch-all"; all.textContent = "すべての変更に戻す"; all.disabled = draft.saving || (!draft.value && !paths.length); actions.append(save, all); form.append(actions); section.append(form); tab.append(section);
+    textarea.addEventListener("input", () => { const next = { ...gitWatchDraft(connection), value: textarea.value, error: "" }; state.gitWatchDrafts[connection.id] = next; error.textContent = ""; all.disabled = !textarea.value && !paths.length; });
+    const savePaths = async (value) => {
+      const parsed = validateGitWatchPaths(value);
+      if (parsed.error) { state.gitWatchDrafts[connection.id] = { ...gitWatchDraft(connection), value, error: parsed.error }; error.textContent = parsed.error; return; }
+      state.gitWatchDrafts[connection.id] = { value, error: "", saving: true }; save.disabled = true; all.disabled = true; save.textContent = "保存中…";
+      try {
+        const updated = await api(`/git/connections/${encodeURIComponent(connection.id)}/watch-paths`, { method: "POST", body: { watchPaths: parsed.paths } });
+        state.data.gitConnections = (state.data.gitConnections || []).map((item) => item.id === updated.id ? updated : item);
+        delete state.gitWatchDrafts[connection.id];
+        renderInspector();
+      } catch (caught) {
+        const message = caught instanceof Error ? caught.message : "監視パスを保存できませんでした";
+        state.gitWatchDrafts[connection.id] = { value, error: message, saving: false }; error.textContent = message; save.disabled = false; all.disabled = !value && !paths.length; save.textContent = "保存";
+      }
+    };
+    form.addEventListener("submit", (event) => { event.preventDefault(); void savePaths(textarea.value); });
+    all.addEventListener("click", () => void savePaths(""));
   }
   function button(label, classes, handler) { const item = document.createElement("button"); item.type = "button"; item.className = classes; item.textContent = label; item.onclick = handler; return item; }
 
@@ -398,7 +515,7 @@
     if (!project()) return openProjectModal();
     if (!selectedEnvironment()) return openEnvironmentModal();
     modal(`<p class="kicker">CREATE</p><h2>何を置きますか</h2><div class="create-menu"><button data-create="git"><span>GitHub repository</span><small>pushでデプロイ</small></button><button data-create="image"><span>Docker image</span><small>イメージから実行</small></button><button data-create="postgresql"><span>PostgreSQL</span><small>永続データベース</small></button><button data-create="valkey"><span>Redis互換（Valkey）</span><small>キャッシュとキュー</small></button></div>`);
-    $("#modal-content").querySelectorAll("[data-create]").forEach((button) => button.onclick = () => { const type = button.dataset.create; closeModal(); if (type === "git") { openServiceModal(); const source = $("#service-form")?.elements.source; if (source) { source.value = "git"; source.dispatchEvent(new Event("change")); } } else if (type === "image") openServiceModal(); else openResourceModalWithType(type); });
+    $("#modal-content").querySelectorAll("[data-create]").forEach((button) => button.onclick = () => { const type = button.dataset.create; closeModal(); if (type === "git") { const environment = selectedEnvironment(); const importer = window.KnotplaneGitHubApp?.openImport; if (environment && importer) importer({ environmentId: environment.id, protected: isProtected(environment), usedNames: environmentServices().map((service) => service.name) }); else { openServiceModal(); const source = $("#service-form")?.elements.source; if (source) { source.value = "git"; source.dispatchEvent(new Event("change")); } } } else if (type === "image") openServiceModal(); else openResourceModalWithType(type); });
   }
   function openMobileMenu() { const alertCount = currentAlerts().length; modal(`<p class="kicker">MENU</p><h2>${esc(project()?.name || "Knotplane")}</h2><div class="create-menu"><button data-mobile-action="alerts"><span>通知${alertCount ? `（${alertCount}件）` : ""}</span><small>${alertCount ? "確認が必要な項目" : "問題はありません"}</small></button><button data-mobile-action="network"><span>内部ネットワーク</span><small>Private URLs</small></button><button data-mobile-action="preview"><span>Previewを作成</span><small>一時環境</small></button><button data-mobile-action="sync"><span>環境を同期</span><small>構成だけをコピー</small></button><button data-mobile-action="github"><span>GitHub App</span><small>リポジトリと自動デプロイ</small></button><button data-mobile-action="passkeys"><span>パスキーの管理</span><small>この端末のサインイン</small></button><button data-mobile-action="logout"><span>ログアウト</span><small>Controlからサインアウト</small></button></div>`); $("#modal-content").querySelectorAll("[data-mobile-action]").forEach((button) => button.onclick = async () => { const action = button.dataset.mobileAction; closeModal(); if (action === "alerts") { state.alertsOpen = true; renderAlerts(); } else if (action === "network") openNetworkModal(); else if (action === "preview") openPreviewModal(); else if (action === "sync") openSyncModal(); else if (action === "github") window.KnotplaneGitHubApp?.openSettings?.(); else if (action === "passkeys") { $("#passkey-panel").hidden = false; document.body.classList.add("has-passkey-panel"); window.KnotplanePasskeys?.refresh?.(); } else { await $("#logout-button").onclick(); } }); }
   function openResourceModalWithType(type) { openResourceModal(); const field = $("#resource-form")?.elements.type; if (field) field.value = type; }
@@ -452,7 +569,7 @@
   $("#login-form").onsubmit = async (event) => { event.preventDefault(); try { await api("/login", { method: "POST", body: { password: new FormData(event.currentTarget).get("password") } }); await refreshSession(); } catch (error) { setOutput("#login-message", error.message); } };
   $("#logout-button").onclick = async () => { await api("/logout", { method: "POST" }).catch(() => {}); clearInterval(state.poll); state.poll = null; $("#logout-button").hidden = true; await refreshSession(); };
   $("#project-select").onchange = (event) => { state.projectId = event.target.value; state.environmentId = null; state.selected = null; state.connectFrom = null; state.draft = {}; selectDefaults(); render(); };
-  $("#new-project-button").onclick = openProjectModal; $("#new-service-button").onclick = openCreatePalette; $("#empty-deploy").onclick = openCreatePalette; $("#new-preview-button").onclick = openPreviewModal; $("#mobile-menu").onclick = openMobileMenu; [$("#alerts-button"), $("#mobile-alerts-button")].filter(Boolean).forEach((button) => button.onclick = () => { state.alertsOpen = !state.alertsOpen; renderAlerts(); }); $("#close-inspector").onclick = () => { state.selected = null; renderCanvas(); };
+  $("#new-project-button").onclick = openProjectModal; $("#new-service-button").onclick = openCreatePalette; $("#empty-deploy").onclick = openCreatePalette; $("#new-preview-button").onclick = openPreviewModal; $("#mobile-menu").onclick = openMobileMenu; [$("#alerts-button"), $("#mobile-alerts-button")].filter(Boolean).forEach((button) => { button.setAttribute("aria-label", "通知"); button.onclick = () => { state.alertsTrigger = button; state.alertsOpen = !state.alertsOpen; renderAlerts(); }; }); $("#dashboard-notice-open").onclick = () => { state.alertsTrigger = $("#dashboard-notice-open"); openAlertsFromNotice(); }; $("#dashboard-notice-dismiss").onclick = () => { const notice = currentNotice(); if (notice) state.noticeDismissedKey = notice.key; renderNotice(); }; $("#close-inspector").onclick = () => { state.selected = null; renderCanvas(); };
   $("#rail-canvas").onclick = () => { state.selected = null; renderCanvas(); };
   $("#rail-network").onclick = openNetworkModal;
   $("#rail-operations").onclick = () => $("[data-p-open]")?.click();
@@ -465,6 +582,6 @@
   $("#activity-kind").onchange = (event) => { state.activityKind = event.target.value; state.activitySelected = null; renderActivity(); };
   $("#activity-service").onchange = (event) => { state.activityService = event.target.value; state.activitySelected = null; renderActivity(); };
   const compactActivityQuery = window.matchMedia?.("(max-width: 900px)"); compactActivityQuery?.addEventListener("change", (event) => { if (event.matches && state.activityOpen) { state.activityOpen = false; renderActivity(); } });
-  $("#modal-close").onclick = closeModal; $("#modal-backdrop").onclick = (event) => { if (event.target === event.currentTarget) closeModal(); }; document.addEventListener("pointerdown", (event) => { if (state.alertsOpen && !event.target.closest("#alerts-popover, #alerts-button, #mobile-alerts-button")) { state.alertsOpen = false; renderAlerts(); } if (state.selected && event.target.closest("#graph-canvas") && !event.target.closest(".kp-node")) { state.selected = null; renderCanvas(); } }); document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (state.alertsOpen) { state.alertsOpen = false; renderAlerts(); } if (state.connectFrom) { state.connectFrom = null; state.selected = null; renderCanvas(); toast("Bindingの選択を取り消しました"); } closeModal(); } if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); openCreatePalette(); } });
+  $("#modal-close").onclick = closeModal; $("#modal-backdrop").onclick = (event) => { if (event.target === event.currentTarget) closeModal(); }; document.addEventListener("pointerdown", (event) => { if (state.alertsOpen && !event.target.closest("#alerts-popover, #alerts-button, #mobile-alerts-button, #dashboard-notice-open")) closeAlerts(); if (state.selected && event.target.closest("#graph-canvas") && !event.target.closest(".kp-node")) { state.selected = null; renderCanvas(); } }); document.addEventListener("keydown", (event) => { if (event.key === "Escape") { if (state.alertsOpen) { closeAlerts(true); return; } if (state.connectFrom) { state.connectFrom = null; state.selected = null; renderCanvas(); toast("Bindingの選択を取り消しました"); } closeModal(); } if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); openCreatePalette(); } });
   refreshSession();
 })();

@@ -2,6 +2,8 @@ import { request } from "node:http";
 import type { DesiredState, ServiceSpec } from "./types.ts";
 import type { ResourceCredentials, ResourceType } from "./resources.ts";
 
+export interface GitHubArchiveInput { id: string; sha256: string; }
+
 interface ReconcileInput {
   instanceId: string;
   projectId: string;
@@ -16,6 +18,8 @@ interface ReconcileInput {
   env: Record<string, string>;
   limits: ServiceSpec["limits"];
   preDeploy?: string[];
+  /** A short-lived Control-owned archive. No token or remote URL reaches Agent. */
+  githubArchive?: GitHubArchiveInput;
   desired: DesiredState;
 }
 interface RestartInput extends ReconcileInput {

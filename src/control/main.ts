@@ -8,6 +8,8 @@ import { Store } from "./store.ts";
 import { ResourceReconciler } from "./resource-reconciler.ts";
 import { Changes } from "./changes.ts";
 import { GitHub } from "./github.ts";
+import { GitHubApp } from "./github-app.ts";
+import { GitHubSource } from "./github-source.ts";
 import { Backups } from "./backups.ts";
 import { Platform } from "./platform.ts";
 import { createSitesServer } from "./sites-server.ts";
@@ -25,7 +27,9 @@ const passkeys = passkeyConfig ? new PasskeyManager(store, passkeyConfig) : null
 store.setupToken();
 const resources = store.resources;
 const agent = new AgentClient(agentSocket, 10 * 60_000);
-const reconciler = new Reconciler(store, agent);
+const githubApp = new GitHubApp(store);
+const githubSource = new GitHubSource(store, githubApp, agentSocket);
+const reconciler = new Reconciler(store, agent, githubSource);
 const resourceReconciler = new ResourceReconciler(resources, store, agent);
 const changes = new Changes(store);
 const github = new GitHub(store, changes);
@@ -42,6 +46,7 @@ const app = createApp({
   resourceReconciler,
   changes,
   github,
+  githubApp,
   backups,
   platform,
   passkeys,

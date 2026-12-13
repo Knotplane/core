@@ -4,6 +4,7 @@ services:
   control:
     build:
       context: .
+      target: control
     image: ${KNOTPLANE_CONTROL_IMAGE:-knotplane/control:local}
     command: ["node", "src/control/main.ts"]
     environment:
@@ -43,7 +44,8 @@ services:
   agent:
     build:
       context: .
-    image: ${KNOTPLANE_CONTROL_IMAGE:-knotplane/control:local}
+      target: agent
+    image: ${KNOTPLANE_AGENT_IMAGE:-knotplane/agent:local}
     command: ["node", "src/agent/main.ts"]
     environment:
       DATA_DIR: /run/knotplane

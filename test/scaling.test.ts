@@ -25,7 +25,7 @@ const request = {
   port: 3000, domains: ["scale.example.test"], env: { SECRET: "never-persist" }, limits: {}, desired: "running",
 };
 
-type Container = { id: string; labels: Record<string, string>; image: string; env?: string[]; running: boolean; networks: string[] };
+type Container = { id: string; labels: Record<string, string>; image: string; env?: string[]; running: boolean; networks: string[]; health?: string; healthSequence?: string[] };
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void };
 
 function deferred<T>(): Deferred<T> {
@@ -62,7 +62,13 @@ class Docker implements DockerTransport {
     if (match) {
       const container = this.containers.get(decodeURIComponent(match[1]));
       if (!container) return { status: 404, body: {} };
-      if (match[2] === "json") return { status: 200, body: { Id: container.id, Config: { Image: container.image, Env: container.env, Labels: container.labels }, State: { Running: container.running } } };
+      if (match[2] === "json") {
+        const health = container.healthSequence?.shift() ?? container.health;
+        return { status: 200, body: {
+          Id: container.id, Config: { Image: container.image, Env: container.env, Labels: container.labels },
+          State: { Running: container.running, ...(health === undefined ? {} : { Health: { Status: health } }) },
+        } };
+      }
       if (match[2] === "start") { container.running = true; return { status: 204, body: {} }; }
       this.stopCount += 1;
       if (this.stopGate) {
@@ -123,6 +129,99 @@ test("scaling owns labelled web replicas, persists no runtime env, and wakes a z
     const policy = JSON.parse(state).policies[request.serviceId] as { token: string };
     const woken = await agent.execute("wake", { serviceId: request.serviceId, token: policy.token }) as { replicas: number };
     assert.equal(woken.replicas, 3);
+  } finally {
+    if (priorProject === undefined) delete process.env.KNOTPLANE_COMPOSE_PROJECT;
+    else process.env.KNOTPLANE_COMPOSE_PROJECT = priorProject;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("GitHub App scaling reuses an exact primary and never falls back to a Git build", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-scale-app-source-"));
+  const priorProject = process.env.KNOTPLANE_COMPOSE_PROJECT;
+  process.env.KNOTPLANE_COMPOSE_PROJECT = "scale-test";
+  const appRequest = {
+    ...request,
+    source: { kind: "git" as const, url: "https://github.com/acme/private.git", ref: "a".repeat(40) },
+    githubArchive: { id: "11111111-1111-4111-8111-111111111111", sha256: "b".repeat(64) },
+    githubAppSource: true,
+  };
+  try {
+    const docker = new Docker();
+    let clock = 0;
+    const agent = new ScalingAgent(docker, directory, join(directory, "routes"), 0, {
+      now: () => clock,
+      sleep: async (milliseconds) => { clock += milliseconds; },
+    });
+    await assert.rejects(
+      () => agent.execute("sync", { request: appRequest, replicas: 2, idleMs: 30_000 }),
+      /already deployed primary revision/,
+    );
+    assert.equal(docker.calls.some((call) => call.path.startsWith("/build")), false);
+    const primary: Container = {
+      id: "primary", image: "knotplane-build-existing:latest", running: true, env: ["APP=1"], networks: [],
+      labels: {
+        "io.knotplane.managed": "true",
+        "io.knotplane.instance-id": appRequest.instanceId,
+        "io.knotplane.project-id": appRequest.projectId,
+        "io.knotplane.environment-id": appRequest.environmentId,
+        "io.knotplane.service-id": appRequest.serviceId,
+        "io.knotplane.revision-id": appRequest.revisionId,
+      },
+    };
+    docker.containers.set(primary.id, primary);
+    await agent.execute("sync", { request: appRequest, replicas: 2, idleMs: 30_000, wakeTimeoutMs: 1_000 });
+    assert.equal(docker.calls.some((call) => call.path.startsWith("/build")), false);
+    assert.equal([...docker.containers.values()].filter((item) => item.labels["io.knotplane.scale-replica"] !== undefined).length, 1);
+    await agent.execute("sync", { request: appRequest, replicas: 3, idleMs: 30_000, wakeTimeoutMs: 1_000 });
+    assert.equal([...docker.containers.values()].filter((item) => item.labels["io.knotplane.scale-replica"] !== undefined).length, 2);
+    const policy = readFileSync(join(directory, "scaling", "policies.json"), "utf8");
+    assert.match(policy, /"githubAppSource":true/);
+    assert.doesNotMatch(policy, /githubArchive/);
+    const token = (JSON.parse(policy) as { policies: Record<string, { token: string }> }).policies[appRequest.serviceId]?.token;
+    assert.ok(token);
+    await agent.execute("wake", { serviceId: appRequest.serviceId, token });
+    assert.equal(docker.calls.some((call) => call.path.startsWith("/build")), false);
+    const policyAfterWake = readFileSync(join(directory, "scaling", "policies.json"), "utf8");
+    const wakeRoute = readFileSync(join(directory, "routes", `service-${appRequest.serviceId}.yml`), "utf8");
+    docker.containers.delete(primary.id);
+    await assert.rejects(
+      () => agent.execute("remove", { request: appRequest }),
+      /scale removal requires an already deployed primary revision/,
+    );
+    assert.equal(readFileSync(join(directory, "scaling", "policies.json"), "utf8"), policyAfterWake);
+    assert.equal(readFileSync(join(directory, "routes", `service-${appRequest.serviceId}.yml`), "utf8"), wakeRoute);
+    assert.equal([...docker.containers.values()].filter((item) => item.labels["io.knotplane.scale-replica"] !== undefined).length, 2);
+    primary.running = false;
+    primary.healthSequence = ["starting", "starting", "healthy"];
+    docker.containers.set(primary.id, primary);
+    await agent.execute("remove", { request: appRequest });
+    assert.ok(docker.calls.some((call) => call.path === "/containers/primary/start"));
+    const route = readFileSync(join(directory, "routes", `service-${appRequest.serviceId}.yml`), "utf8");
+    assert.match(route, /knotplane-revision-/);
+    assert.doesNotMatch(route, /knotplane-wake-/);
+    await agent.execute("sync", { request: appRequest, replicas: 2, idleMs: 30_000, wakeTimeoutMs: 1_000 });
+    const unhealthyPolicy = readFileSync(join(directory, "scaling", "policies.json"), "utf8");
+    const unhealthyRoute = readFileSync(join(directory, "routes", `service-${appRequest.serviceId}.yml`), "utf8");
+    primary.health = "unhealthy";
+    await assert.rejects(() => agent.execute("remove", { request: appRequest }), /primary health check failed/);
+    assert.equal(readFileSync(join(directory, "scaling", "policies.json"), "utf8"), unhealthyPolicy);
+    assert.equal(readFileSync(join(directory, "routes", `service-${appRequest.serviceId}.yml`), "utf8"), unhealthyRoute);
+    assert.equal([...docker.containers.values()].filter((item) => item.labels["io.knotplane.scale-replica"] !== undefined).length, 1);
+    primary.health = "starting";
+    primary.healthSequence = undefined;
+    clock = 0;
+    await assert.rejects(() => agent.execute("remove", { request: appRequest }), /timed out before it became ready/);
+    assert.equal(readFileSync(join(directory, "scaling", "policies.json"), "utf8"), unhealthyPolicy);
+    assert.equal(readFileSync(join(directory, "routes", `service-${appRequest.serviceId}.yml`), "utf8"), unhealthyRoute);
+    assert.equal([...docker.containers.values()].filter((item) => item.labels["io.knotplane.scale-replica"] !== undefined).length, 1);
+    docker.containers.delete(primary.id);
+    const discarded = await agent.execute("remove", { request: appRequest, discard: true }) as { discarded: boolean };
+    assert.equal(discarded.discarded, true);
+    assert.equal((JSON.parse(readFileSync(join(directory, "scaling", "policies.json"), "utf8")) as { policies: Record<string, unknown> }).policies[appRequest.serviceId], undefined);
+    assert.throws(() => readFileSync(join(directory, "routes", `service-${appRequest.serviceId}.yml`), "utf8"), /ENOENT/);
+    assert.equal([...docker.containers.values()].filter((item) => item.labels["io.knotplane.scale-replica"] !== undefined).length, 0);
+    assert.equal(docker.calls.some((call) => call.path.startsWith("/build")), false);
   } finally {
     if (priorProject === undefined) delete process.env.KNOTPLANE_COMPOSE_PROJECT;
     else process.env.KNOTPLANE_COMPOSE_PROJECT = priorProject;
@@ -343,6 +442,52 @@ test("the authenticated Hono route accepts a UUID service and sends one scoped s
     store.close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("control marks GitHub App scale policies as primary-only and skips an ordinary reconcile on remove", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-scale-app-control-"));
+  const store = new Store(directory);
+  const calls: Array<{ kind: string; request?: Record<string, unknown>; discard?: boolean }> = [];
+  let restoresPrimary = true;
+  const agent = {
+    healthy: async () => true,
+    logs: async () => ({ logs: "" }),
+    platform: async (_domain: string, action: string, input: { request?: Record<string, unknown>; discard?: boolean }) => {
+      calls.push({ kind: `platform:${action}`, request: input.request, discard: input.discard });
+      if (action === "remove") return { removed: true, restoredPrimary: restoresPrimary };
+      return { runningReplicas: 1 };
+    },
+    reconcile: async (input: Record<string, unknown>) => { calls.push({ kind: "reconcile", request: input }); },
+  } as unknown as AgentClient;
+  try {
+    const project = store.createProject("Scale App source");
+    const environment = store.createEnvironment(project.id, "Development");
+    const created = store.createService(environment.id, "web", {
+      source: { kind: "git", url: "https://github.com/acme/private.git", ref: "a".repeat(40) }, kind: "web", port: 3000,
+      domains: ["scale-app-source.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    store.markGitHubAppSource(created.serviceId, "acme/private");
+    const context = { store, agent, backups: {} as never, changes: {} as never, environmentId: environment.id, projectId: project.id, groupId: environment.id, owner: true };
+    await executeScaleControl(context, "scale", "configure", { serviceId: created.serviceId, replicas: 1 });
+    assert.equal(calls[0]?.request?.githubAppSource, true);
+    await tickScaleControl({ store, agent, backups: {} as never, changes: {} as never });
+    assert.equal(calls.filter((call) => call.kind === "platform:sync").every((call) => call.request?.githubAppSource === true), true);
+    restoresPrimary = false;
+    await assert.rejects(
+      () => executeScaleControl(context, "scale", "remove", { serviceId: created.serviceId }),
+      /did not restore its primary revision/,
+    );
+    assert.ok(store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id = ?").get(created.serviceId));
+    restoresPrimary = true;
+    await executeScaleControl(context, "scale", "remove", { serviceId: created.serviceId });
+    assert.equal(store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id = ?").get(created.serviceId), undefined);
+    await executeScaleControl(context, "scale", "configure", { serviceId: created.serviceId, replicas: 1 });
+    store.db.prepare("UPDATE services SET desired = 'stopped' WHERE id = ?").run(created.serviceId);
+    await tickScaleControl({ store, agent, backups: {} as never, changes: {} as never });
+    assert.equal(calls.filter((call) => call.kind === "platform:remove").at(-1)?.discard, true);
+    assert.equal(store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id = ?").get(created.serviceId), undefined);
+    assert.equal(calls.some((call) => call.kind === "reconcile"), false);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("an RPC receiver cannot be placed behind the public scale-to-zero wake proxy", async () => {

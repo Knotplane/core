@@ -1,14 +1,17 @@
 import type { AgentClient } from "./agent-client.ts";
 import type { Store } from "./store.ts";
 import { collectRpcUsage } from "./rpc-runtime.ts";
+import type { GitHubSource, PreparedGitHubSource } from "./github-source.ts";
 
 export class Reconciler {
   private active = false;
   private readonly store: Store;
   private readonly agent: AgentClient;
-  constructor(store: Store, agent: AgentClient) {
+  private readonly githubSource: GitHubSource | null;
+  constructor(store: Store, agent: AgentClient, githubSource: GitHubSource | null = null) {
     this.store = store;
     this.agent = agent;
+    this.githubSource = githubSource;
   }
   async reconcileOne(): Promise<void> {
     if (this.active) return;
@@ -47,7 +50,15 @@ export class Reconciler {
         }
       }
       if (!this.store.startOperation(operation.id)) return;
+      let githubSource: PreparedGitHubSource | null = null;
       try {
+        // A restart uses its existing image. Downloads happen only for a new
+        // desired running revision and are cleaned up as soon as Agent returns.
+        if (operation.kind !== "restart" && service.desired === "running") {
+          if (this.githubSource) githubSource = await this.githubSource.prepare(service);
+          if (service.spec.source.kind === "git" && this.store.requiresGitHubAppSource(service.id) && !githubSource)
+            throw new Error("GitHub App source connection is unavailable");
+        }
         const input = {
           instanceId: this.store.instanceId(),
           projectId: service.projectId,
@@ -55,7 +66,7 @@ export class Reconciler {
           serviceId: service.id,
           revisionId: service.revisionId,
           ...(isPrivateServiceName(service.name) ? { serviceName: service.name } : {}),
-          source: service.spec.source,
+          source: githubSource?.source ?? service.spec.source,
           kind: service.spec.kind,
           ...(service.spec.port === undefined
             ? {}
@@ -66,6 +77,7 @@ export class Reconciler {
           ...(operation.kind === "restart" || operation.kind === "rollback" || !service.spec.preDeploy?.length
             ? {}
             : { preDeploy: service.spec.preDeploy }),
+          ...(githubSource ? { githubArchive: githubSource.archive } : {}),
           desired: service.desired,
         };
         const result = operation.kind === "restart"
@@ -82,6 +94,8 @@ export class Reconciler {
               : "Agent reconciliation failed",
           ),
         );
+      } finally {
+        if (githubSource) await this.githubSource?.remove(githubSource.archive);
       }
     } finally {
       this.active = false;

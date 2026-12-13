@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import type { DockerResponse, DockerTransport } from "../src/agent/docker.ts";
 import {
   environmentNetworkName,
@@ -33,6 +35,7 @@ type Container = {
 
 class FakeDocker implements DockerTransport {
   readonly calls: Array<{ method: string; path: string; body: unknown }> = [];
+  readonly buffers: Array<{ method: string; path: string; body: Buffer; contentType?: string }> = [];
   readonly containers = new Map<string, Container>();
   readonly networks = new Map<string, Record<string, string>>();
   imagePresent = true;
@@ -191,6 +194,11 @@ class FakeDocker implements DockerTransport {
       return { status: 204, body: "" };
     }
     return { status: 500, body: { message: `Unhandled ${method} ${path}` } };
+  }
+
+  async requestBuffer(method: string, path: string, body?: unknown, contentType?: string): Promise<{ status: number; body: Buffer }> {
+    this.buffers.push({ method, path, body: Buffer.isBuffer(body) ? body : Buffer.alloc(0), contentType });
+    return { status: 200, body: Buffer.from('{"stream":"done"}\n') };
   }
 }
 
@@ -436,6 +444,24 @@ test("rejects dangerous request values before contacting Docker", () => {
       }),
     /source or a legacy image/,
   );
+  const archive = { id: "c9ad69e5-5609-4d29-a462-31436b2b9e2f", sha256: "a".repeat(64) };
+  assert.throws(
+    () => validateReconcileRequest({ ...request, githubArchive: archive }),
+    /requires a Git source pinned to a full commit SHA/,
+  );
+  assert.throws(
+    () => validateReconcileRequest({
+      ...request, image: undefined,
+      source: { kind: "git", url: "https://github.com/acme/demo.git", ref: "main" },
+      kind: "bot", githubArchive: archive,
+    }),
+    /requires a Git source pinned to a full commit SHA/,
+  );
+  assert.deepEqual(validateReconcileRequest({
+    ...request, image: undefined,
+    source: { kind: "git", url: "https://github.com/acme/demo.git", ref: "a".repeat(40) },
+    kind: "bot", githubArchive: archive,
+  }).githubArchive, archive);
   assert.deepEqual(
     validateReconcileRequest({
       ...request,
@@ -644,3 +670,49 @@ test("rejects unsafe pre-deploy command shapes before it can contact Docker", ()
     ["/app/check", "--read-only"],
   );
 });
+
+test("builds a full-SHA GitHub App source only from the staged archive", async () => {
+  const stateDirectory = temporaryStateDirectory();
+  const archiveDirectory = join(stateDirectory, "github-builds");
+  const id = "e9ad69e5-5609-4d29-a462-31436b2b9e2f";
+  const archive = gzipSync(tarContext([
+    { name: "repository-a/", type: "5" },
+    { name: "repository-a/Dockerfile", body: "FROM scratch\n" },
+  ]));
+  mkdirSync(archiveDirectory, { recursive: true, mode: 0o700 });
+  writeFileSync(join(archiveDirectory, `${id}.tar.gz`), archive, { mode: 0o600 });
+  const docker = new FakeDocker();
+  try {
+    await new Reconciler(docker, ".routes", stateDirectory, 0, archiveDirectory).reconcile({
+      ...request,
+      image: undefined,
+      source: { kind: "git", url: "https://github.com/acme/private.git", ref: "a".repeat(40) },
+      kind: "bot",
+      githubArchive: { id, sha256: createHash("sha256").update(archive).digest("hex") },
+    });
+    assert.equal(docker.buffers.length, 1);
+    assert.equal(docker.buffers[0]?.contentType, "application/x-tar");
+    assert.equal(docker.buffers[0]?.path.includes("remote="), false);
+  } finally { rmSync(stateDirectory, { recursive: true, force: true }); }
+});
+
+function tarContext(entries: Array<{ name: string; body?: string; type?: string }>): Buffer {
+  const chunks: Buffer[] = [];
+  for (const entry of entries) {
+    const body = Buffer.from(entry.body ?? "");
+    const header = Buffer.alloc(512);
+    header.write(entry.name, 0, "utf8");
+    const octal = (value: number, length: number) => value.toString(8).padStart(length - 1, "0") + "\0";
+    header.write(octal(0o644, 8), 100, "ascii");
+    header.write(octal(body.length, 12), 124, "ascii");
+    header.fill(0x20, 148, 156);
+    header[156] = (entry.type ?? "0").charCodeAt(0);
+    header.write("ustar", 257, "ascii");
+    header.write(octal(header.reduce((sum, byte) => sum + byte, 0), 8), 148, "ascii");
+    chunks.push(header, body);
+    const padding = (512 - (body.length % 512)) % 512;
+    if (padding) chunks.push(Buffer.alloc(padding));
+  }
+  chunks.push(Buffer.alloc(1024));
+  return Buffer.concat(chunks);
+}

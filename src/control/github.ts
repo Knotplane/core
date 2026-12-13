@@ -1,6 +1,7 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Store } from "./store.ts";
 import type { ServiceSummary } from "./types.ts";
+import { canSkipPush, parseWatchPaths } from "./github-watch.ts";
 
 const maxWebhookBytes = 1_000_000;
 const branchPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
@@ -30,6 +31,8 @@ export interface GitConnection {
   branch: string;
   autoDeploy: boolean;
   previews: boolean;
+  /** Directories whose complete, unrelated pushes may be skipped. Empty means all pushes deploy. */
+  watchPaths: string[];
   /** Present only for a connection created through the configured GitHub App. */
   installationId?: number;
   webhookPath: string;
@@ -60,6 +63,20 @@ interface GitConnectionInput {
   repository?: string;
 }
 
+export interface GitHubAppImport {
+  changeId: string;
+  environmentId: string;
+  serviceName: string;
+  appId: number;
+  installationId: number;
+  repositoryId: number;
+  repository: string;
+  branch: string;
+  autoDeploy: boolean;
+  previews: boolean;
+  settingsFingerprint: string;
+}
+
 export class GitHub {
   private readonly store: Store;
   private readonly changes: ChangeCoordinator;
@@ -87,6 +104,10 @@ export class GitHub {
         last_change_id TEXT,
         last_error TEXT,
         last_push_at INTEGER,
+        last_push_sha TEXT,
+        last_push_before TEXT,
+        last_push_chain_invalid INTEGER NOT NULL DEFAULT 0,
+        watch_paths TEXT NOT NULL DEFAULT '[]',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -106,10 +127,47 @@ export class GitHub {
         PRIMARY KEY(connection_id, pull_number)
       );
       CREATE INDEX IF NOT EXISTS github_deliveries_received ON github_deliveries(received_at);
+      CREATE TABLE IF NOT EXISTS github_app_imports (
+        change_id TEXT PRIMARY KEY REFERENCES changes(id) ON DELETE CASCADE,
+        environment_id TEXT NOT NULL REFERENCES environments(id),
+        service_name TEXT NOT NULL,
+        app_id INTEGER NOT NULL,
+        installation_id INTEGER NOT NULL,
+        repository_id INTEGER NOT NULL,
+        repository TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        auto_deploy INTEGER NOT NULL,
+        previews INTEGER NOT NULL,
+        settings_fingerprint TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS github_app_import_requests (
+        idempotency_key TEXT PRIMARY KEY,
+        change_id TEXT NOT NULL UNIQUE REFERENCES changes(id) ON DELETE CASCADE,
+        repository TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        input_fingerprint TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
     `);
     this.ensureColumn("github_connections", "last_push_at", "INTEGER");
+    this.ensureColumn("github_connections", "last_push_sha", "TEXT");
+    this.ensureColumn("github_connections", "last_push_before", "TEXT");
+    this.ensureColumn("github_connections", "last_push_chain_invalid", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("github_connections", "watch_paths", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("github_previews", "head_updated_at", "INTEGER");
     this.ensureColumn("github_connections", "installation_id", "INTEGER");
+    this.ensureColumn("github_app_imports", "settings_fingerprint", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("github_app_import_requests", "input_fingerprint", "TEXT NOT NULL DEFAULT ''");
+    // Connections created before source provenance was introduced must retain
+    // the same private-build requirement. This marker deliberately survives a
+    // later App disconnect, unlike the connection row itself.
+    const existingAppConnections = this.store.db.prepare(
+      "SELECT service_id, repository FROM github_connections WHERE installation_id IS NOT NULL",
+    ).all() as Array<{ service_id: string; repository: string }>;
+    for (const connection of existingAppConnections)
+      this.store.markGitHubAppSource(connection.service_id, connection.repository);
   }
 
   list(): GitConnection[] {
@@ -131,7 +189,16 @@ export class GitHub {
     if (input.installationId === undefined || input.repository === undefined) {
       throw new Error("GitHub App connection fields are invalid");
     }
-    return this.saveConnection(input);
+    this.store.db.exec("SAVEPOINT github_app_connection");
+    try {
+      const connection = this.saveConnection(input);
+      this.store.markGitHubAppSource(connection.serviceId, connection.repository);
+      this.store.db.exec("RELEASE SAVEPOINT github_app_connection");
+      return connection;
+    } catch (error) {
+      this.store.db.exec("ROLLBACK TO SAVEPOINT github_app_connection; RELEASE SAVEPOINT github_app_connection");
+      throw error;
+    }
   }
 
   private saveConnection(input: GitConnectionInput): GitConnection {
@@ -179,6 +246,22 @@ export class GitHub {
     if (Number(result.changes) === 0) throw new Error("GitHub connection not found");
   }
 
+  /** Updates the deliberately small path filter and invalidates the prior
+   * diff chain. A rule change must never make the next push skippable based
+   * on an earlier policy decision. */
+  setWatchPaths(id: string, value: unknown): GitConnection {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("GitHub connection not found");
+    const watchPaths = parseWatchPaths(value);
+    if (!watchPaths) throw new Error("GitHub watch paths are invalid");
+    // Retain the prior ref head as an anti-rollback guard. The invalid flag
+    // alone forces the next coherent push to deploy before skip eligibility
+    // is restored under the new policy.
+    const result = this.store.db.prepare("UPDATE github_connections SET watch_paths = ?, last_push_chain_invalid = 1, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(watchPaths), Date.now(), id);
+    if (Number(result.changes) !== 1) throw new Error("GitHub connection not found");
+    return this.connection(id)!;
+  }
+
   async webhook(id: string, request: Request): Promise<Response> {
     const connection = this.storedConnection(id);
     if (!connection) return json({ error: "GitHub connection not found" }, 404);
@@ -222,6 +305,85 @@ export class GitHub {
 
   disconnectAppConnections(): void {
     this.store.db.prepare("DELETE FROM github_connections WHERE installation_id IS NOT NULL").run();
+  }
+
+  /** Stores an App-only import declaration. It is consumed atomically by the
+   * Change service-creation hook, never by an arbitrary Change payload. */
+  importRequest(idempotencyKey: string): { changeId: string; repository: string; branch: string; sha: string; inputFingerprint: string } | null {
+    const row = this.store.db.prepare("SELECT change_id, repository, branch, sha, input_fingerprint FROM github_app_import_requests WHERE idempotency_key = ?")
+      .get(idempotencyKey) as { change_id: string; repository: string; branch: string; sha: string; input_fingerprint: string } | undefined;
+    return row ? { changeId: row.change_id, repository: row.repository, branch: row.branch, sha: row.sha, inputFingerprint: row.input_fingerprint } : null;
+  }
+
+  scheduleImport(input: GitHubAppImport, idempotencyKey: string, sha: string, inputFingerprint: string): void {
+    if (!/^[0-9a-f-]{36}$/.test(input.changeId) || !/^[0-9a-f-]{36}$/.test(input.environmentId))
+      throw new Error("GitHub App import is invalid");
+    if (!idempotencyKey || idempotencyKey.length > 128 || !/^[0-9a-f]{40}$/.test(sha) || !/^[0-9a-f]{64}$/.test(input.settingsFingerprint) || !/^[0-9a-f]{64}$/.test(inputFingerprint)) throw new Error("GitHub App import is invalid");
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(input.serviceName) ||
+      !Number.isSafeInteger(input.appId) || input.appId < 1 ||
+      !Number.isSafeInteger(input.installationId) || input.installationId < 1 ||
+      !Number.isSafeInteger(input.repositoryId) || input.repositoryId < 1 ||
+      !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input.repository) ||
+      !branchPattern.test(input.branch) || typeof input.autoDeploy !== "boolean" || typeof input.previews !== "boolean")
+      throw new Error("GitHub App import is invalid");
+    const configured = this.store.db.prepare("SELECT app_id FROM github_app_settings WHERE singleton = 1").get() as { app_id: number } | undefined;
+    if (!configured || configured.app_id !== input.appId || this.appSettingsFingerprint() !== input.settingsFingerprint) throw new Error("GitHub App is no longer configured");
+    this.store.db.exec("SAVEPOINT github_app_import");
+    try {
+      this.store.db.prepare(`INSERT INTO github_app_imports(change_id, environment_id, service_name, app_id, installation_id, repository_id, repository, branch, auto_deploy, previews, settings_fingerprint, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.changeId, input.environmentId, input.serviceName, input.appId, input.installationId, input.repositoryId, input.repository, input.branch, input.autoDeploy ? 1 : 0, input.previews ? 1 : 0, input.settingsFingerprint, Date.now());
+      this.store.db.prepare("INSERT INTO github_app_import_requests(idempotency_key, change_id, repository, branch, sha, input_fingerprint, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(idempotencyKey, input.changeId, input.repository, input.branch, sha, inputFingerprint, Date.now());
+      this.store.db.exec("RELEASE SAVEPOINT github_app_import");
+    } catch (error) {
+      this.store.db.exec("ROLLBACK TO SAVEPOINT github_app_import; RELEASE SAVEPOINT github_app_import");
+      throw error;
+    }
+  }
+
+  /** Called inside Store.createService's savepoint. Any failure aborts the
+   * service creation, preventing a private source without its App binding. */
+  materializeImport(changeId: string, serviceId: string): void {
+    const row = this.store.db.prepare(`SELECT i.*, i.environment_id AS import_environment_id, s.environment_id, s.name FROM github_app_imports i
+      JOIN services s ON s.id = ? WHERE i.change_id = ?`).get(serviceId, changeId) as Record<string, unknown> | undefined;
+    if (!row) return;
+    if (String(row.environment_id) !== String(row.import_environment_id) || String(row.name) !== String(row.service_name))
+      throw new Error("GitHub App import does not match the created service");
+    const configured = this.store.db.prepare("SELECT app_id FROM github_app_settings WHERE singleton = 1").get() as { app_id: number } | undefined;
+    if (!configured || configured.app_id !== Number(row.app_id) || this.appSettingsFingerprint() !== String(row.settings_fingerprint)) throw new Error("GitHub App import is no longer configured");
+    this.connectApp({
+      serviceId,
+      repositoryId: Number(row.repository_id),
+      installationId: Number(row.installation_id),
+      repository: String(row.repository),
+      branch: String(row.branch),
+      autoDeploy: Boolean(row.auto_deploy),
+      previews: Boolean(row.previews),
+    });
+    this.store.db.prepare("DELETE FROM github_app_imports WHERE change_id = ?").run(changeId);
+  }
+
+  cancelImport(changeId: string): void {
+    this.store.db.exec("SAVEPOINT github_app_import_cancel");
+    try {
+      this.store.db.prepare("DELETE FROM github_app_imports WHERE change_id = ?").run(changeId);
+      // An idempotency key represents a live declaration, not a permanent
+      // lock. Once that declaration is rejected, discarded, or expires, a
+      // future import with the same key must be able to create a new Change.
+      this.store.db.prepare("DELETE FROM github_app_import_requests WHERE change_id = ?").run(changeId);
+      this.store.db.exec("RELEASE SAVEPOINT github_app_import_cancel");
+    } catch (error) {
+      this.store.db.exec("ROLLBACK TO SAVEPOINT github_app_import_cancel; RELEASE SAVEPOINT github_app_import_cancel");
+      throw error;
+    }
+  }
+
+  appSettingsFingerprint(): string {
+    const row = this.store.db.prepare("SELECT app_id, credentials_encrypted FROM github_app_settings WHERE singleton = 1")
+      .get() as { app_id: number; credentials_encrypted: string } | undefined;
+    if (!row) throw new Error("GitHub App is not configured");
+    return createHash("sha256").update(`${row.app_id}:${row.credentials_encrypted}`).digest("hex");
   }
 
   private async processWebhook(connection: StoredConnection, request: Request, secret: string): Promise<Response> {
@@ -285,11 +447,31 @@ export class GitHub {
     const service = this.connectedService(connection);
     if (!service) return { status: "ignored", error: "Connected service source has changed" };
     const pushedAt = numberValue(object(payload.repository)?.pushed_at);
-    const priorPush = this.store.db.prepare("SELECT last_push_at FROM github_connections WHERE id = ?")
-      .get(connection.id) as { last_push_at: number | null } | undefined;
+    const priorPush = this.store.db.prepare("SELECT last_push_at, last_push_sha, last_push_before, last_push_chain_invalid FROM github_connections WHERE id = ?")
+      .get(connection.id) as { last_push_at: number | null; last_push_sha: string | null; last_push_before: string | null; last_push_chain_invalid: number } | undefined;
     if (pushedAt !== null && priorPush?.last_push_at !== null && priorPush?.last_push_at !== undefined && pushedAt < priorPush.last_push_at)
       return { status: "ignored", sha, error: "Stale push delivery" };
+    const before = string(payload.before);
+    if (pushedAt !== null && priorPush?.last_push_at === pushedAt && priorPush.last_push_sha) {
+      if (before === priorPush.last_push_sha) {
+        // Same-second adjacent deliveries remain valid when they continue the
+        // saved ref chain. Their diff still has to meet canSkipPush below.
+      } else if (sha === priorPush.last_push_before || sha === priorPush.last_push_sha) {
+        return { status: "ignored", sha, error: "Out-of-order push delivery" };
+      } else {
+        // GitHub timestamps are second-granular. A disconnected delivery in
+        // the same second has no ordering proof, so never apply a possibly
+        // older commit. Keep the known head as an anti-rollback guard, but
+        // invalidate only skip eligibility until a coherent push is deployed.
+        this.invalidatePushChain(connection.id);
+        return { status: "ignored", sha, error: "Ambiguous same-second push delivery" };
+      }
+    }
     if (connection.lastSha === sha && connection.lastStatus === "applied") return { status: "ignored", sha };
+    if (!Boolean(priorPush?.last_push_chain_invalid) && canSkipPush(connection.watchPaths, payload, priorPush?.last_push_sha ?? null)) {
+      this.recordPush(connection.id, before, sha, pushedAt);
+      return { status: "skipped", sha };
+    }
     const bindings = this.logicalBindings(service);
     const change = this.changes.plan({
       environmentId: service.environmentId,
@@ -308,12 +490,12 @@ export class GitHub {
     });
     let current = change;
     if (!connection.autoDeploy) {
-      this.recordPushTime(connection.id, pushedAt);
+      this.recordPush(connection.id, before, sha, pushedAt);
       return { status: current.status, sha, changeId: current.id };
     }
     if (current.status === "awaiting_approval") current = this.changes.act(current.id, "approve", current.specHash);
     if (current.status === "approved" || current.status === "validated") current = this.changes.act(current.id, "apply", current.specHash);
-    this.recordPushTime(connection.id, pushedAt);
+    this.recordPush(connection.id, before, sha, pushedAt);
     return { status: current.status, sha, changeId: current.id };
   }
 
@@ -402,7 +584,7 @@ export class GitHub {
   private row(row: Record<string, unknown>): StoredConnection {
     return {
       id: String(row.id), serviceId: String(row.service_id), repositoryId: Number(row.repository_id), repository: String(row.repository),
-      branch: String(row.branch), secret: String(row.secret_encrypted), autoDeploy: Boolean(row.auto_deploy), previews: Boolean(row.previews),
+      branch: String(row.branch), secret: String(row.secret_encrypted), autoDeploy: Boolean(row.auto_deploy), previews: Boolean(row.previews), watchPaths: storedWatchPaths(row.watch_paths),
       ...(row.installation_id === null || row.installation_id === undefined ? {} : { installationId: Number(row.installation_id) }),
       webhookPath: row.installation_id === null || row.installation_id === undefined
         ? `/api/v1/webhooks/github/${String(row.id)}`
@@ -419,10 +601,18 @@ export class GitHub {
     this.store.db.prepare(`UPDATE github_connections SET last_event = ?, last_status = ?, last_sha = ?, last_change_id = ?, last_error = ?, updated_at = ? WHERE id = ?`)
       .run(event, status, sha, changeId, error, Date.now(), id);
   }
-  private recordPushTime(id: string, pushedAt: number | null): void {
-    if (pushedAt === null) return;
-    this.store.db.prepare("UPDATE github_connections SET last_push_at = CASE WHEN last_push_at IS NULL OR last_push_at < ? THEN ? ELSE last_push_at END WHERE id = ?")
-      .run(pushedAt, pushedAt, id);
+  private recordPush(id: string, before: string | null, sha: string, pushedAt: number | null): void {
+    this.store.db.prepare(`UPDATE github_connections
+      SET last_push_sha = ?, last_push_before = ?, last_push_chain_invalid = 0, last_push_at = CASE
+        WHEN ? IS NULL THEN last_push_at
+        WHEN last_push_at IS NULL OR last_push_at < ? THEN ?
+        ELSE last_push_at END
+      WHERE id = ?`)
+      .run(sha, before, pushedAt, pushedAt, pushedAt, id);
+  }
+  private invalidatePushChain(id: string): void {
+    this.store.db.prepare("UPDATE github_connections SET last_push_chain_invalid = 1 WHERE id = ?")
+      .run(id);
   }
   private previewName(connection: StoredConnection, pullNumber: number): string {
     return `pr-${pullNumber}-${connection.id.slice(0, 8)}-${randomUUID().slice(0, 6)}`;
@@ -481,6 +671,12 @@ function object(value: unknown): Record<string, unknown> | null { return record(
 function string(value: unknown): string | null { return typeof value === "string" ? value : null; }
 function numberValue(value: unknown): number | null { return typeof value === "number" && Number.isSafeInteger(value) ? value : null; }
 function nullable(value: unknown): string | null { return typeof value === "string" ? value : null; }
+/** Corrupt legacy storage is deliberately treated as an empty list: it can
+ * cause an extra deployment but can never authorize a skipped push. */
+function storedWatchPaths(value: unknown): string[] {
+  if (typeof value !== "string") return [];
+  try { return parseWatchPaths(JSON.parse(value)) ?? []; } catch { return []; }
+}
 function isoTime(value: string | null): number | null {
   if (!value) return null;
   const result = Date.parse(value);

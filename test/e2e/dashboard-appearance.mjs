@@ -1,0 +1,270 @@
+#!/usr/bin/env node
+/**
+ * Opt-in visual and interaction proof for the dashboard shell. It serves the
+ * real public assets with a local metadata-only fixture. No Control store,
+ * Docker socket, user data, or network account is used.
+ *
+ * Run the current UI:
+ *   KNOTPLANE_E2E=1 KNOTPLANE_E2E_DASHBOARD_APPEARANCE=1 KNOTPLANE_E2E_HELPER_DIR=/absolute/path/to/playwright-parent node test/e2e/dashboard-appearance.mjs
+ * Capture the preserved pre-redesign assets:
+ *   KNOTPLANE_E2E=1 KNOTPLANE_E2E_DASHBOARD_APPEARANCE=1 KNOTPLANE_E2E_HELPER_DIR=/absolute/path/to/playwright-parent KNOTPLANE_DASHBOARD_APPEARANCE_BEFORE=1 KNOTPLANE_DASHBOARD_APPEARANCE_PUBLIC_DIR=/absolute/path/to/saved-public node test/e2e/dashboard-appearance.mjs
+ * Inspect it manually on loopback until Ctrl-C:
+ *   KNOTPLANE_E2E=1 KNOTPLANE_E2E_DASHBOARD_APPEARANCE=1 KNOTPLANE_E2E_HELPER_DIR=/absolute/path/to/playwright-parent KNOTPLANE_DASHBOARD_APPEARANCE_SERVE=1 node test/e2e/dashboard-appearance.mjs
+ */
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { access, mkdtemp, readFile } from "node:fs/promises";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const coreDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const helperDirectory = process.env.KNOTPLANE_E2E_HELPER_DIR || process.env.KNOTPLANE_GITHUB_APP_E2E_HELPER_DIR || process.env.KNOTPLANE_PASSKEY_E2E_HELPER_DIR;
+const enabled = process.env.KNOTPLANE_E2E === "1" && process.env.KNOTPLANE_E2E_DASHBOARD_APPEARANCE === "1";
+if (!enabled) throw new Error("Refusing to run. Set KNOTPLANE_E2E=1 and KNOTPLANE_E2E_DASHBOARD_APPEARANCE=1.");
+if (!helperDirectory || !isAbsolute(helperDirectory) || !relative(coreDirectory, helperDirectory).startsWith(".."))
+  throw new Error("KNOTPLANE_E2E_HELPER_DIR must be an absolute Playwright helper directory outside this repository.");
+
+let chromium;
+try { ({ chromium } = createRequire(resolve(helperDirectory, "package.json"))("playwright")); }
+catch { throw new Error("playwright must be installed in KNOTPLANE_E2E_HELPER_DIR only."); }
+
+const publicDirectory = resolve(process.env.KNOTPLANE_DASHBOARD_APPEARANCE_PUBLIC_DIR || resolve(coreDirectory, "public"));
+const requestedOutputDirectory = process.env.KNOTPLANE_DASHBOARD_APPEARANCE_OUTPUT;
+const before = process.env.KNOTPLANE_DASHBOARD_APPEARANCE_BEFORE === "1";
+const serveOnly = process.env.KNOTPLANE_DASHBOARD_APPEARANCE_SERVE === "1";
+const expectNotice = process.env.KNOTPLANE_DASHBOARD_APPEARANCE_EXPECT_NOTICE !== "0" && !before;
+const captureSlate = process.env.KNOTPLANE_DASHBOARD_APPEARANCE_SLATE !== "0" && !before;
+
+function freePort() {
+  return new Promise((resolvePort, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") return reject(new Error("Could not reserve a loopback port"));
+      server.close((error) => error ? reject(error) : resolvePort(address.port));
+    });
+  });
+}
+
+function contentType(pathname) {
+  return ({ ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".html": "text/html; charset=utf-8" })[extname(pathname)] || "application/octet-stream";
+}
+
+function fixture(withFailure = true) {
+  const now = Date.now();
+  const environmentId = "environment-production", stagingId = "environment-staging";
+  const services = [
+    { id: "service-web", environmentId, projectId: "project-northstar", name: "frontend", kind: "web", state: "running", desired: "running", domains: ["app.northstar.dev"], bindings: { API_URL: "service-api" }, links: { API: "api" }, rpcBindings: {}, image: "northstar/frontend:2026.12", variableNames: ["NEXT_PUBLIC_API_URL"] },
+    { id: "service-api", environmentId, projectId: "project-northstar", name: "api", kind: "web", state: "running", desired: "running", port: 3000, domains: ["api.northstar.dev"], bindings: { DATABASE_URL: "resource-primary", CACHE_URL: "resource-cache" }, links: { WORKER: "worker" }, rpcBindings: {}, image: "northstar/api:2026.12", variableNames: ["LOG_LEVEL", "SENTRY_DSN"] },
+    { id: "service-bot", environmentId, projectId: "project-northstar", name: "github-bot", kind: "bot", state: "running", desired: "running", domains: [], bindings: {}, links: { API: "api" }, rpcBindings: {}, git: { url: "https://github.com/northstar/automation", ref: "main" }, variableNames: ["GITHUB_APP_ID"] },
+    { id: "service-worker", environmentId, projectId: "project-northstar", name: "worker", kind: "bot", state: "running", desired: "running", domains: [], bindings: { DATABASE_URL: "resource-primary" }, links: {}, rpcBindings: {}, image: "northstar/worker:2026.12", variableNames: [] },
+    { id: "service-checkout", environmentId, projectId: "project-northstar", name: "checkout", kind: "web", state: withFailure ? "failed" : "running", desired: "running", port: 8080, domains: ["checkout.northstar.dev"], bindings: { DATABASE_URL: "resource-primary" }, links: {}, rpcBindings: {}, image: "northstar/checkout:2026.12", lastError: withFailure ? "Health check did not become ready" : null, variableNames: [] },
+    { id: "service-docs", environmentId: stagingId, projectId: "project-northstar", name: "docs", kind: "web", state: "running", desired: "running", domains: ["staging.northstar.dev"], bindings: {}, links: {}, rpcBindings: {}, image: "northstar/docs:2026.12", variableNames: [] },
+  ];
+  return {
+    agentOnline: true, localHttpsPort: 8443, sitesUrl: "https://sites.northstar.dev",
+    projects: [{ id: "project-northstar", name: "Northstar" }],
+    environments: [{ id: environmentId, projectId: "project-northstar", name: "production", protected: true }, { id: stagingId, projectId: "project-northstar", name: "staging", protected: false }],
+    services,
+    resources: [
+      { id: "resource-primary", environmentId, name: "primary", type: "postgresql", state: "running", volumeName: "primary-volume", lastError: null },
+      { id: "resource-cache", environmentId, name: "cache", type: "valkey", state: "running", volumeName: "cache-volume", lastError: null },
+    ],
+    activityEvents: [
+      { id: "activity-api", environmentId, serviceId: "service-api", name: "api", kind: "reconcile", desired: "running", state: "succeeded", createdAt: now - 65_000, updatedAt: now - 42_000 },
+      { id: "activity-web", environmentId, serviceId: "service-web", name: "frontend", kind: "reconcile", desired: "running", state: "succeeded", createdAt: now - 180_000, updatedAt: now - 160_000 },
+      ...(withFailure ? [{ id: "activity-checkout", environmentId, serviceId: "service-checkout", name: "checkout", kind: "reconcile", desired: "running", state: "failed", createdAt: now - 320_000, updatedAt: now - 280_000 }] : []),
+    ],
+    changes: [], gitConnections: [], backups: [], audit: [], groups: [], variables: [], mailDomains: [], extensions: [], platform: {},
+  };
+}
+
+async function createFixtureServer() {
+  await access(resolve(publicDirectory, "index.html"));
+  let withFailure = true;
+  let stateFailure = false;
+  const server = createServer(async (request, response) => {
+    const pathname = new URL(request.url || "/", "http://127.0.0.1").pathname;
+    if (pathname === "/api/v1/session") return json(response, { initialized: true, authenticated: true });
+    if (pathname === "/api/v1/state") return stateFailure ? json(response, { error: "Control state fixture temporarily unavailable" }, 503) : json(response, fixture(withFailure));
+    if (pathname === "/_fixture/clean") { withFailure = false; return json(response, { clean: true }); }
+    if (pathname === "/_fixture/failure") { withFailure = true; return json(response, { failure: true }); }
+    if (pathname === "/_fixture/state-error") { stateFailure = true; return json(response, { stateFailure: true }); }
+    if (pathname === "/_fixture/state-ok") { stateFailure = false; return json(response, { stateFailure: false }); }
+    const assetName = pathname === "/" ? "index.html" : pathname.slice(1);
+    const target = resolve(publicDirectory, assetName);
+    if (!target.startsWith(`${publicDirectory}${sep}`) && target !== resolve(publicDirectory, "index.html")) return respond(response, 404);
+    try { const asset = await readFile(target); response.writeHead(200, { "content-type": contentType(target), "cache-control": "no-store" }); response.end(asset); }
+    catch { respond(response, 404); }
+  });
+  const port = await new Promise((resolvePort, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject); const address = server.address();
+      if (!address || typeof address === "string") return reject(new Error("Fixture server could not bind loopback"));
+      resolvePort(address.port);
+    });
+  });
+  return { server, origin: `http://127.0.0.1:${port}` };
+}
+
+function json(response, body, status = 200) { response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }); response.end(JSON.stringify(body)); }
+function respond(response, status) { response.writeHead(status); response.end(); }
+function close(server) { return new Promise((resolveClose) => server.close(() => resolveClose())); }
+
+async function checkNoOverflow(page) {
+  const dimensions = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight, viewport: window.innerWidth, viewportHeight: window.innerHeight }));
+  assert.ok(dimensions.width <= dimensions.viewport + 1, `page has horizontal overflow (${dimensions.width}px over ${dimensions.viewport}px viewport)`);
+  assert.ok(dimensions.height <= dimensions.viewportHeight + 1, `page has vertical overflow (${dimensions.height}px over ${dimensions.viewportHeight}px viewport)`);
+}
+
+async function expectVisible(page, selector, label) { await page.locator(selector).first().waitFor({ state: "visible", timeout: 10_000 }); }
+
+async function expectOneVisible(page, selectors, label) {
+  const count = await page.locator(selectors).evaluateAll((elements) => elements.filter((element) => {
+    const style = getComputedStyle(element); const box = element.getBoundingClientRect();
+    return style.visibility !== "hidden" && style.display !== "none" && box.width > 0 && box.height > 0;
+  }).length);
+  assert.equal(count, 1, `${label} must have exactly one visible control`);
+}
+
+async function expectReachable(page, selector, label) {
+  const result = await page.locator(selector).evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    if (box.width < 1 || box.height < 1 || box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight)
+      return { reachable: false, box: { left: box.left, top: box.top, right: box.right, bottom: box.bottom, viewportWidth: innerWidth, viewportHeight: innerHeight } };
+    const top = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return { reachable: Boolean(top && (top === element || element.contains(top))), box: { left: box.left, top: box.top, right: box.right, bottom: box.bottom, viewportWidth: innerWidth, viewportHeight: innerHeight } };
+  });
+  assert.ok(result.reachable, `${label} is clipped or covered: ${JSON.stringify(result.box)}`);
+}
+
+async function run() {
+  const { server, origin } = await createFixtureServer();
+  let browser;
+  const outputDirectory = requestedOutputDirectory ? resolve(requestedOutputDirectory) : await mkdtemp(resolve(tmpdir(), "knotplane-dashboard-appearance-"));
+  try {
+    if (serveOnly) {
+      process.stdout.write(`Knotplane dashboard appearance fixture: ${origin}\nPress Ctrl-C to stop.\n`);
+      await new Promise((resolveStop) => process.once("SIGINT", resolveStop));
+      return;
+    }
+    browser = await chromium.launch({ headless: true, executablePath: process.env.KNOTPLANE_GITHUB_APP_E2E_EXECUTABLE });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+    const page = await context.newPage();
+    await page.goto(origin, { waitUntil: "networkidle" });
+    await expectVisible(page, "#dashboard-view", "dashboard");
+    await expectVisible(page, ".kp-node", "canvas nodes");
+    if (before) {
+      await page.screenshot({ path: resolve(outputDirectory, "appearance-before.png") });
+      process.stdout.write(`Knotplane dashboard appearance before screenshot captured in ${outputDirectory}.\n`);
+      return;
+    }
+    if (expectNotice) await expectVisible(page, "#dashboard-notice", "dashboard notice");
+    await checkNoOverflow(page);
+    await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", "desktop notification");
+    for (const [selector, label] of [["#alerts-button", "desktop notification"], ["#new-service-button", "desktop create"], [".kp-canvas-controls button[aria-label='全体を表示']", "desktop canvas fit"]]) await expectReachable(page, selector, label);
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-desktop.png") });
+    if (captureSlate) {
+      const slate = await page.addStyleTag({ content: ":root{--kp-base:#101119!important;--kp-canvas:#11121b!important;--kp-panel:#161721!important;--kp-raised:#1c1d2a!important;--kp-line:#303242!important;--kp-border-hover:#494b61!important}" });
+      await page.screenshot({ path: resolve(outputDirectory, "appearance-slate.png") });
+      await slate.evaluate((node) => node.remove());
+    }
+    const zoom = page.locator(".kp-canvas-controls output"); const beforeZoom = await zoom.textContent();
+    await page.getByRole("button", { name: "拡大" }).click();
+    await page.waitForFunction((previous) => document.querySelector(".kp-canvas-zoom")?.textContent !== previous, beforeZoom, { timeout: 2_000 });
+    await page.getByRole("button", { name: "全体を表示" }).click();
+    await page.locator(".kp-node").first().click();
+    await expectVisible(page, "#inspector", "selected node inspector");
+    await page.locator("#close-inspector").click();
+    if (expectNotice) {
+      await page.getByTestId("dashboard-notice-open-alerts").click();
+      await expectVisible(page, "#alerts-popover", "alert detail from the notice");
+      await page.keyboard.press("Escape");
+      await page.locator("#alerts-popover").waitFor({ state: "hidden", timeout: 10_000 });
+      await page.getByTestId("dashboard-notice-dismiss").click();
+      await page.waitForTimeout(4_200);
+      assert.equal(await page.locator("#dashboard-notice").isVisible(), false, "dismissed notice must remain dismissed across the ordinary poll");
+      await page.locator("#alerts-button").click();
+      await expectVisible(page, "#alerts-popover", "alert detail after notice dismissal");
+      assert.match(await page.locator("#alerts-popover").innerText(), /checkout|失敗/);
+      await page.screenshot({ path: resolve(outputDirectory, "appearance-notices.png") });
+      await page.keyboard.press("Escape");
+      await page.locator("#alerts-popover").waitFor({ state: "hidden", timeout: 10_000 });
+    }
+    await page.locator("#activity-list button").first().click();
+    await expectVisible(page, "#activity-detail", "activity detail");
+    await page.getByRole("button", { name: "staging" }).click();
+    await expectVisible(page, ".kp-node", "staging service after environment switch");
+    assert.match(await page.locator("#environment-title").innerText(), /staging/);
+    await page.getByRole("button", { name: "production" }).click();
+    await page.evaluate(() => fetch("/_fixture/clean"));
+    await page.waitForTimeout(4_200);
+    assert.equal(await page.locator("#dashboard-notice").count(), expectNotice ? 1 : 0, "notice element must be retained by the redesigned shell");
+    if (expectNotice) assert.equal(await page.locator("#dashboard-notice").isVisible(), false, "healthy fixture must not display a notice");
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-clean.png") });
+    await page.evaluate(() => fetch("/_fixture/failure"));
+    await page.waitForTimeout(4_200);
+    if (expectNotice) await expectVisible(page, "#dashboard-notice", "notice after a recovered issue recurs");
+    await page.setViewportSize({ width: 768, height: 1024 });
+    await page.waitForTimeout(180);
+    await page.getByRole("button", { name: "全体を表示" }).click();
+    await page.waitForTimeout(180);
+    await checkNoOverflow(page);
+    await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", "tablet notification");
+    for (const [selector, label] of [["#alerts-button", "tablet notification"], ["#new-service-button", "tablet create"], [".kp-canvas-controls button[aria-label='全体を表示']", "tablet canvas fit"]]) await expectReachable(page, selector, label);
+    assert.equal(await page.locator("#activity-panel").isVisible(), false, "tablet activity panel must be closed to preserve Canvas space");
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-tablet-notice.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(180);
+    await expectVisible(page, "#dashboard-view", "mobile dashboard");
+    await page.getByRole("button", { name: "全体を表示" }).click();
+    await page.waitForTimeout(180);
+    await checkNoOverflow(page);
+    await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", "mobile notification");
+    for (const [selector, label] of [["#mobile-alerts-button", "mobile notification"], ["#mobile-menu", "mobile menu"], ["#new-service-button", "mobile create"], [".kp-canvas-controls button[aria-label='全体を表示']", "mobile canvas fit"]]) await expectReachable(page, selector, label);
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-mobile-notice.png") });
+    if (expectNotice) {
+      await page.getByTestId("dashboard-notice-dismiss").click();
+      await page.waitForTimeout(4_200);
+    }
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.waitForTimeout(180);
+    await page.getByRole("button", { name: "全体を表示" }).click();
+    await page.waitForTimeout(180);
+    await checkNoOverflow(page);
+    await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", "320px notification");
+    for (const [selector, label] of [["#mobile-alerts-button", "320px notification"], ["#mobile-menu", "320px menu"], ["#new-service-button", "320px create"], [".kp-canvas-controls button[aria-label='全体を表示']", "320px canvas fit"]]) await expectReachable(page, selector, label);
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-mobile.png") });
+    await page.evaluate(() => fetch("/_fixture/clean"));
+    await page.waitForTimeout(4_200);
+    assert.equal(await page.locator("#mobile-alerts-count").isVisible(), false, "healthy state must clear the mobile notification badge");
+    await page.evaluate(() => fetch("/_fixture/state-error"));
+    await page.waitForTimeout(4_200);
+    await expectVisible(page, "#dashboard-notice", "sync failure notice");
+    await expectVisible(page, "#mobile-alerts-count", "sync failure mobile badge");
+    assert.equal((await page.locator("#mobile-alerts-count").innerText()).trim(), "1", "sync failure must create exactly one alert");
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-sync-error-mobile.png") });
+    await page.getByTestId("dashboard-notice-dismiss").click();
+    await page.waitForTimeout(4_200);
+    assert.equal(await page.locator("#dashboard-notice").isVisible(), false, "dismissed sync failure notice must remain hidden across another failed poll");
+    await page.locator("#mobile-alerts-button").click();
+    await expectVisible(page, "#alerts-popover", "sync failure details from the notification button");
+    assert.match(await page.locator("#alerts-popover").innerText(), /Controlとの接続|temporarily unavailable/);
+    await page.evaluate(() => fetch("/_fixture/state-ok"));
+    await page.waitForTimeout(4_200);
+    assert.equal(await page.locator("#dashboard-notice").isVisible(), false, "recovered sync state must not retain an error notice");
+    assert.equal(await page.locator("#mobile-alerts-count").isVisible(), false, "recovered sync state must clear the mobile badge");
+    assert.match(await page.locator("#alerts-popover").innerText(), /問題はありません/);
+    process.stdout.write(`Knotplane dashboard appearance E2E passed. Screenshots: ${outputDirectory}\n`);
+  } finally {
+    await browser?.close().catch(() => {});
+    await close(server);
+  }
+}
+
+run().catch((error) => { process.stderr.write(`Knotplane dashboard appearance E2E failed: ${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

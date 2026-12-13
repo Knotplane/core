@@ -10,7 +10,7 @@ Knotplane は、1台の Docker ホスト上で小規模な Web
 ## 起動と初期設定
 
 Docker Desktop（または Docker Engine）を起動してから、`core`
-ディレクトリで実行します。管理画面は `http://127.0.0.1:4310`、アプリ公開用
+ディレクトリで実行します。管理画面はブラウザから `http://localhost:4310`、アプリ公開用
 ingress は HTTP `127.0.0.1:8080` / HTTPS `127.0.0.1:8443`
 です。いずれも既定ではローカルバインドです。
 
@@ -121,7 +121,8 @@ GitHub連携では指定ブランチのpushを自動デプロイし、同一リ�
 作れます。初回セットアップ後に、GitHub Appを新規作成して接続するか、既存Appの
 App ID・秘密鍵PEM・Webhook secretを入力できます。あとで設定を選べば、GitHubを
 使わずにDocker imageや手動Webhookの運用を続けられます。Appのインストール先から
-リポジトリとブランチを選び、pushとPR Previewをサービスごとに有効化します。既存Appを
+リポジトリと任意の有効なbranchを選び、ControlがGitHubの`refs/heads`から不変SHAへ解決して
+からimportします。pushとPR Previewをサービスごとに有効化できます。既存Appを
 使う場合は、現在のブラウザURLが公開URLとして自動表示されるので、同じURLに
 `/api/v1/webhooks/github-app` を設定し、`push` と `pull_request` を有効にします。
 Webhook secretは24文字以上にしてください。App ID、RSA秘密鍵PEM、secret、公開URLを
@@ -133,8 +134,13 @@ GitHubから到達できないため、公開URLまたはトンネルを用意�
 配信されません。TLS終端をリバースプロキシで行う場合は、公開URLに合わせて
 `KNOTPLANE_WEBAUTHN_ORIGIN` と `KNOTPLANE_WEBAUTHN_RP_ID` を設定してください。
 [パスキー設定](docs/passkeys.md)を参照してください。GitHub Appの秘密情報はKnotplaneに
-暗号化保存され、サービスコンテナには渡りません。private repositoryのビルドには、別途
-アーカイブミラーの準備が必要です。
+暗号化保存され、サービスコンテナには渡りません。private repositoryのビルドはGitHub App経由の
+短命なコミット固定アーカイブを使います。GitHub Appの秘密鍵・token・一時ダウンロードURLはAgentや
+サービスコンテナに渡りません。これはAppで選択・インストール済みのrepositoryだけが対象です。
+App importの永続マーカーがあるサービスは、Appの切断後にアーカイブなしで再buildできず、
+手動Gitやmirror経路へ自動で切り替わりません。
+GitHub Appを使わない既存の手動Git接続でprivate sourceをビルドする場合だけ、従来の
+operator管理アーカイブミラーが必要です。
 
 デモサービスは `knotplane-demo:local`、port `3000`、`/health` で動作します。Web
 として `port: 3000` を指定し、`demo.localhost` のような `.localhost` domain
@@ -336,7 +342,7 @@ docker build -f examples/counter/Dockerfile -t knotplane-counter:local .
 cd ../core
 credential_dir=$(mktemp -d)
 chmod 700 "$credential_dir"
-docker compose -p knotplane-e2e-p1a build control
+docker compose -p knotplane-e2e-p1a build control agent
 docker compose -p knotplane-e2e-p1a up -d --no-build
 KNOTPLANE_E2E=1 \
 KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-p1a \
@@ -411,3 +417,36 @@ KNOTPLANE_E2E_URL=http://127.0.0.1:4310/api/v1/ \
 KNOTPLANE_E2E_PASSWORD_FILE="$credential_dir/owner-password" \
 npm run test:e2e:platform
 ```
+
+GitHub App import のDocker結合テストは、実GitHubには接続せず、in-processのGitHub応答と
+一時Store・Unix Agent socketだけを使います。`node:22-alpine` を実Dockerでbuildし、ランダムな
+専用container/network/imageを検証後に削除します。既存のKnotplane project・container・GitHub
+権限には触れません。Docker daemonへのアクセスを明示して、空いているローカル環境でだけ実行します。
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_GITHUB_IMPORT_DOCKER=1 \
+node --experimental-strip-types test/e2e/github-import-docker.mjs
+```
+
+GitHub App import のビルド経路は、Controlが検証した不変コミットのアーカイブを
+Agentへ渡します。選択したサブディレクトリに `Dockerfile` または `dockerfile` が
+あればそれを優先し、ない場合はRailpackでアプリケーションを判別します。Railpack
+はAgentイメージに固定された0.46.1、Docker Buildx 0.39.1、Docker CLI 28.5.2を
+使います。ビルド用のGitHub秘密鍵、installation token、Webhook secret、ユーザーの
+Docker設定はコンテナへ渡しません。ControlとAgentは別のCompose build targetで、
+AgentだけがDocker CLI、Buildx、Railpackを含みます。
+
+ローカルの実DockerでRailpack経路を検証する場合は、検証済みLinuxバイナリの絶対パスを
+指定します。このテストはGitHubへ接続せず、専用の一時コンテナ、ネットワーク、イメージだけを
+作成して最後に削除します。
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_RAILPACK=1 \
+node --experimental-strip-types test/e2e/github-railpack.mjs
+```
+
+テストスクリプト自身がLinuxのAgent targetを一時ビルドし、そのAgentコンテナからDocker
+socketを使ってRailpack、Buildx、HTTP probeを実行します。Docker socketへ接続できない
+環境ではテストは開始せずに失敗します。

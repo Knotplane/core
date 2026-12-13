@@ -63,6 +63,14 @@ function webhook(event: string, delivery: string, payload: unknown, signature = 
 function pushPayload(after = sha): Record<string, unknown> {
   return { ref: "refs/heads/main", after, deleted: false, repository: { id: 42, full_name: "knotplane/example", pushed_at: 100 } };
 }
+function watchedPush(before: string, after: string, paths: string[], pushedAt: number): Record<string, unknown> {
+  return {
+    ref: "refs/heads/main", before, after, created: false, deleted: false, forced: false,
+    commits: [{ id: after, added: [], modified: paths, removed: [] }],
+    head_commit: { id: after },
+    repository: { id: 42, full_name: "knotplane/example", pushed_at: pushedAt },
+  };
+}
 
 test("GitHub push pins a verified SHA, excludes duplicate and rejects bad signatures", async () => {
   const { store, github, changes } = fixture();
@@ -153,6 +161,113 @@ test("disabled auto-deploy stages a verified push without approving or applying 
     assert.equal((await github.webhook(connection.id, webhook("push", "dddddddd-dddd-4ddd-8ddd-dddddddddddd", pushPayload()))).status, 202);
     assert.equal(changes.plans.length, 1);
     assert.deepEqual(changes.acts, []);
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("watch paths skip only a continuous, complete unrelated push and reset after a rule change", async () => {
+  const { store, github, changes } = fixture();
+  try {
+    const id = github.list()[0].id;
+    assert.deepEqual(github.setWatchPaths(id, ["apps/api"]).watchPaths, ["apps/api"]);
+    const first = "a".repeat(40), second = "b".repeat(40), third = "c".repeat(40), fourth = "d".repeat(40);
+    await github.webhook(id, webhook("push", "10111111-1111-4111-8111-111111111111", watchedPush("0".repeat(40), first, ["docs/readme.md"], 100)));
+    assert.equal(changes.plans.length, 1, "the first delivery establishes continuity and deploys");
+    const skipped = await github.webhook(id, webhook("push", "10222222-2222-4222-8222-222222222222", watchedPush(first, second, ["docs/readme.md"], 101)));
+    assert.equal(skipped.status, 202);
+    assert.equal(changes.plans.length, 1);
+    assert.equal(github.list()[0].lastStatus, "skipped");
+    await github.webhook(id, webhook("push", "10333333-3333-4333-8333-333333333333", watchedPush(second, third, ["apps/api/index.ts"], 102)));
+    assert.equal(changes.plans.length, 2, "a watched directory is deployable");
+    github.setWatchPaths(id, ["packages/web"]);
+    await github.webhook(id, webhook("push", "10444444-4444-4444-8444-444444444444", watchedPush(third, fourth, ["docs/readme.md"], 103)));
+    assert.equal(changes.plans.length, 3, "changing rules clears the prior SHA continuity proof");
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("watch skips retain an independent push chain across PR updates and reject stale or incomplete data", async () => {
+  const { store, github, changes } = fixture();
+  try {
+    const id = github.list()[0].id;
+    github.setWatchPaths(id, ["apps/api"]);
+    const first = "a".repeat(40), second = "b".repeat(40), stale = "c".repeat(40), incomplete = "d".repeat(40);
+    await github.webhook(id, webhook("push", "20111111-1111-4111-8111-111111111111", watchedPush("0".repeat(40), first, ["docs/a.md"], 200)));
+    const pr = { action: "opened", number: 91, repository: { id: 42, full_name: "knotplane/example" }, pull_request: { base: { ref: "main", repo: { id: 42 } }, head: { sha: "e".repeat(40), repo: { id: 42 } } } };
+    await github.webhook(id, webhook("pull_request", "20222222-2222-4222-822222222222", pr));
+    await github.webhook(id, webhook("push", "20333333-3333-4333-8333-333333333333", watchedPush(first, second, ["docs/b.md"], 201)));
+    assert.equal(changes.plans.length, 1, "a PR result does not overwrite the last push SHA used for continuity");
+    await github.webhook(id, webhook("push", "20444444-4444-4444-8444-444444444444", watchedPush(second, stale, ["docs/c.md"], 199)));
+    assert.equal(changes.plans.length, 1, "a stale push cannot be skipped or deployed");
+    const incompletePayload = watchedPush(second, incomplete, ["docs/d.md"], 202);
+    delete incompletePayload.commits;
+    await github.webhook(id, webhook("push", "20555555-5555-4555-8555-555555555555", incompletePayload));
+    assert.equal(changes.plans.length, 2, "missing diff data is conservatively deployable");
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("same-second reverse deliveries cannot roll a branch backward while adjacent and replayed deliveries stay safe", async () => {
+  const { store, github, changes } = fixture();
+  try {
+    const id = github.list()[0].id;
+    github.setWatchPaths(id, ["apps/api"]);
+    const first = "a".repeat(40), second = "b".repeat(40), third = "c".repeat(40), fourth = "d".repeat(40);
+    await github.webhook(id, webhook("push", "21111111-1111-4111-8111-111111111111", watchedPush("0".repeat(40), first, ["docs/a.md"], 400)));
+    // C arrives before its adjacent predecessor B in the same pushed_at
+    // second. It is newer than the prior A event, so it deploys normally and
+    // becomes the only future continuity anchor.
+    await github.webhook(id, webhook("push", "21222222-2222-4222-8222-222222222222", watchedPush(second, third, ["docs/c.md"], 401)));
+    assert.equal(changes.plans.length, 2);
+    await github.webhook(id, webhook("push", "21333333-3333-4333-8333-333333333333", watchedPush(first, second, ["docs/b.md"], 401)));
+    assert.equal(changes.plans.length, 2, "the delayed predecessor cannot deploy or replace C");
+    assert.equal((store.db.prepare("SELECT last_push_sha FROM github_connections WHERE id = ?").get(id) as { last_push_sha: string }).last_push_sha, third);
+    await github.webhook(id, webhook("push", "21444444-4444-4444-8444-444444444444", watchedPush(third, fourth, ["docs/d.md"], 401)));
+    assert.equal(changes.plans.length, 2, "a same-second successor with before === saved SHA remains eligible for skip");
+    await github.webhook(id, webhook("push", "21555555-5555-4555-8555-555555555555", watchedPush(third, fourth, ["docs/d.md"], 401)));
+    assert.equal(changes.plans.length, 2, "a redelivery with a fresh delivery ID cannot rewind or deploy the already-recorded SHA");
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("an ambiguous same-second delivery preserves the known head and disables skip until a coherent successor deploys", async () => {
+  const { store, github, changes } = fixture();
+  try {
+    const id = github.list()[0].id;
+    github.setWatchPaths(id, ["apps/api"]);
+    const first = "a".repeat(40), known = "c".repeat(40), ambiguousBefore = "d".repeat(40), ambiguousAfter = "e".repeat(40), successor = "f".repeat(40);
+    await github.webhook(id, webhook("push", "22111111-1111-4111-8111-111111111111", watchedPush("0".repeat(40), first, ["docs/a.md"], 500)));
+    await github.webhook(id, webhook("push", "22222222-2222-4222-8222-222222222222", watchedPush("b".repeat(40), known, ["docs/c.md"], 501)));
+    await github.webhook(id, webhook("push", "22333333-3333-4333-8333-333333333333", watchedPush(ambiguousBefore, ambiguousAfter, ["docs/e.md"], 501)));
+    await github.webhook(id, webhook("push", "22444444-4444-4444-8444-444444444444", watchedPush(ambiguousBefore, ambiguousAfter, ["docs/e.md"], 501)));
+    assert.equal(changes.plans.length, 2, "ambiguous and redelivered same-second events do not deploy");
+    assert.equal((store.db.prepare("SELECT last_push_sha, last_push_chain_invalid FROM github_connections WHERE id = ?").get(id) as { last_push_sha: string; last_push_chain_invalid: number }).last_push_sha, known);
+    assert.equal((store.db.prepare("SELECT last_push_chain_invalid FROM github_connections WHERE id = ?").get(id) as { last_push_chain_invalid: number }).last_push_chain_invalid, 1);
+    await github.webhook(id, webhook("push", "22555555-5555-4555-8555-555555555555", watchedPush(known, successor, ["docs/f.md"], 501)));
+    assert.equal(changes.plans.length, 3, "a coherent successor deploys rather than skipping after ambiguity");
+    assert.equal((store.db.prepare("SELECT last_push_sha, last_push_chain_invalid FROM github_connections WHERE id = ?").get(id) as { last_push_sha: string; last_push_chain_invalid: number }).last_push_sha, successor);
+    assert.equal((store.db.prepare("SELECT last_push_chain_invalid FROM github_connections WHERE id = ?").get(id) as { last_push_chain_invalid: number }).last_push_chain_invalid, 0);
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("App webhook fan-out evaluates watch continuity independently for every same-repository service", async () => {
+  const { store, github, changes, serviceId } = fixture();
+  try {
+    github.disconnect(github.list()[0].id);
+    const second = store.createService(store.state().services.find((service) => service.id === serviceId)!.environmentId, "worker", {
+      source: { kind: "git", url: "https://github.com/knotplane/example.git", ref: "main" },
+      kind: "bot", domains: [], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const firstConnection = github.connectApp({ serviceId, repositoryId: 42, repository: "Knotplane/Example", installationId: 9, branch: "main", autoDeploy: true, previews: false });
+    const secondConnection = github.connectApp({ serviceId: second.serviceId, repositoryId: 42, repository: "Knotplane/Example", installationId: 9, branch: "main", autoDeploy: true, previews: false });
+    github.setWatchPaths(firstConnection.id, ["apps/api"]);
+    github.setWatchPaths(secondConnection.id, ["apps/api"]);
+    const appWebhook = (delivery: string, payload: Record<string, unknown>) => {
+      const body = JSON.stringify({ installation: { id: 9 }, ...payload });
+      const digest = createHmac("sha256", secret).update(body).digest("hex");
+      return new Request("http://control.test/api/v1/webhooks/github-app", { method: "POST", headers: { "x-github-event": "push", "x-github-delivery": delivery, "x-hub-signature-256": `sha256=${digest}` }, body });
+    };
+    const first = "a".repeat(40), secondSha = "b".repeat(40);
+    assert.equal((await github.appWebhook(appWebhook("30111111-1111-4111-8111-111111111111", watchedPush("0".repeat(40), first, ["docs/a.md"], 300)), secret)).status, 202);
+    assert.equal(changes.plans.length, 2);
+    assert.equal((await github.appWebhook(appWebhook("30222222-2222-4222-8222-222222222222", watchedPush(first, secondSha, ["docs/b.md"], 301)), secret)).status, 202);
+    assert.equal(changes.plans.length, 2, "both App connections skip only after their own continuous prior SHA");
   } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

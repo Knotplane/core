@@ -13,10 +13,23 @@
   const icon = (item, isResource) => {
     const type = isResource ? item.type : item.kind;
     if (type === "postgresql") return '<svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5.2" rx="6.6" ry="2.7"/><path d="M5.4 5.2v6.7c0 1.5 3 2.7 6.6 2.7s6.6-1.2 6.6-2.7V5.2M5.4 11.9v6.7c0 1.5 3 2.7 6.6 2.7s6.6-1.2 6.6-2.7v-6.7"/></svg>';
-    if (type === "valkey" || type === "redis") return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3.4 8 4.4v8.4L12 20.6l-8-4.4V7.8l8-4.4Z"/><path d="m7.7 9.8 4.3 2.4 4.3-2.4M12 12.2v5"/></svg>';
+    if (type === "valkey" || type === "redis") return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.2 6.1h13.6v3.2H5.2zM4 10.4h16v3.2H4zM5.2 14.7h13.6v3.2H5.2z"/><path d="M8 7.7h.1M8 12h.1M8 16.3h.1M11 7.7h5M11 12h5M11 16.3h5"/></svg>';
+    if (type === "bucket" || type === "storage") return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 7.5h15l-1.1 11H5.6l-1.1-11ZM8 7.5l.9-2h6.2l.9 2M9.2 11.5h5.6"/></svg>';
+    if (type === "microdb" || type === "document") return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.8h8.2L18 7.6v12.6H6zM14 3.8v4h4M9 12h6M9 15.5h4"/></svg>';
     if (type === "bot") return '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="7" width="14" height="11" rx="3"/><path d="M12 3.5V7M8.5 12h.01M15.5 12h.01M9 15h6"/></svg>';
     if (item.domains?.length) return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><path d="M4.5 12h15M12 4.5c2.2 2.1 3.2 4.6 3.2 7.5S14.2 17.4 12 19.5c-2.2-2.1-3.2-4.6-3.2-7.5S9.8 6.6 12 4.5Z"/></svg>';
     return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5-5 7 5 7M15 5l5 7-5 7M13.5 4 10.5 20"/></svg>';
+  };
+  const githubIcon = () => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 19.4c-4 .8-4-2-5.6-2.5M14 21v-3.1c0-.9.1-1.4-.4-2 2.8-.3 5.7-1.4 5.7-6.3a4.9 4.9 0 0 0-1.3-3.4c.1-.3.6-1.6-.1-3.4 0 0-1.1-.4-3.5 1.3a12 12 0 0 0-6.4 0C5.6 2.4 4.5 2.8 4.5 2.8c-.7 1.8-.2 3.1-.1 3.4A4.9 4.9 0 0 0 3.1 9.6c0 4.9 2.9 6 5.7 6.3-.5.5-.5 1.1-.4 2V21"/></svg>';
+  const groupIcon = (kind) => kind === "public"
+    ? '<svg class="kp-group-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.4"/><path d="M2.6 8h10.8M8 2.6c1.6 1.5 2.3 3.3 2.3 5.4S9.6 11.9 8 13.4C6.4 11.9 5.7 10.1 5.7 8S6.4 4.1 8 2.6Z"/></svg>'
+    : '<svg class="kp-group-icon" viewBox="0 0 16 16" aria-hidden="true"><ellipse cx="8" cy="4.1" rx="4.7" ry="1.8"/><path d="M3.3 4.1v4.2c0 1 2.1 1.8 4.7 1.8s4.7-.8 4.7-1.8V4.1M3.3 8.3v3.6c0 1 2.1 1.8 4.7 1.8s4.7-.8 4.7-1.8V8.3"/></svg>';
+  const stateIcon = (item) => {
+    const state = String(item.state || "").toLowerCase();
+    if (["running", "ready", "active"].includes(state)) return '<svg class="kp-node-state-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="m5.1 8.1 1.8 1.8 4-4"/></svg>';
+    if (state === "failed") return '<svg class="kp-node-state-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2.1 6 10.4a1 1 0 0 1-.9 1.4H2.9a1 1 0 0 1-.9-1.4L8 2.1Z"/><path d="M8 5.5v3.6M8 11.4h.01"/></svg>';
+    if (["stopped", "paused"].includes(state)) return '<svg class="kp-node-state-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M6.3 5.5v5M9.7 5.5v5"/></svg>';
+    return '<svg class="kp-node-state-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg>';
   };
   const resourceLabel = (item) => item.type === "postgresql" ? "PostgreSQL" : item.type === "valkey" ? "Redis互換（Valkey）" : item.type || "Resource";
   const serviceLabel = (item) => item.kind === "bot" ? "Worker" : item.kind === "web" ? "Web service" : item.kind || "Service";
@@ -26,7 +39,7 @@
     const graph = {
       environmentId: null, ignoreClickUntil: 0,
       services: [], resources: [], selectedId: null, connectFromId: null, draftedIds: [], sourceEnvironmentId: null,
-      scale: 1, x: 0, y: 0, positions: new Map(), dragging: null, panning: null, connecting: null, history: [], future: [], raf: 0, painted: false, topology: "", layoutMode: null,
+      scale: 1, x: 0, y: 0, positions: new Map(), dragging: null, panning: null, connecting: null, history: [], future: [], raf: 0, painted: false, topology: "", layoutMode: null, autoFit: true, viewport: { width: 0, height: 0 },
     };
     root.classList.add("knotplane-canvas");
     root.replaceChildren();
@@ -202,16 +215,16 @@
     };
     const paintGroups = () => {
       groups.replaceChildren();
-      const addGroup = (items, label, modifier, minimum = 1) => {
+      const addGroup = (items, label, modifier, kind, minimum = 1) => {
         const visible = items.filter((item) => graph.positions.has(item.id)); if (visible.length < minimum) return;
         const cards = visible.map((item) => ({ ...graph.positions.get(item.id), width: root.clientWidth <= 680 ? 150 : 190, height: root.clientWidth <= 680 ? 82 : 94 }));
         const left = Math.min(...cards.map((card) => card.x)) - 13, top = Math.min(...cards.map((card) => card.y)) - 35;
         const right = Math.max(...cards.map((card) => card.x + card.width)) + 13, bottom = Math.max(...cards.map((card) => card.y + card.height)) + 13;
         const group = document.createElement("section"); group.className = `kp-service-group ${modifier}`; group.style.left = `${left}px`; group.style.top = `${top}px`; group.style.width = `${right - left}px`; group.style.height = `${bottom - top}px`;
-        const title = document.createElement("span"); title.textContent = label; group.append(title); groups.append(group);
+        const title = document.createElement("span"); title.innerHTML = groupIcon(kind); title.append(document.createTextNode(label)); group.append(title); groups.append(group);
       };
-      addGroup(graph.services.filter((service) => (service.domains || []).length), "Public", "kp-public-group", 2);
-      addGroup(graph.resources, "Data", "kp-data-group");
+      addGroup(graph.services.filter((service) => (service.domains || []).length), "Public", "kp-public-group", "public", 2);
+      addGroup(graph.resources, "Data", "kp-data-group", "data");
     };
     const paint = () => {
       transform();
@@ -219,7 +232,7 @@
       nodes.replaceChildren(); lines.replaceChildren();
       all().forEach((item) => {
         const resource = isResource(item); const card = document.createElement("button"); card.type = "button";
-        card.className = `node kp-node ${resource ? "resource" : "service"} ${resource ? `type-${safeKey(item.type)}` : `kind-${safeKey(item.kind)}`} state-${String(item.state || "unknown").toLowerCase()}${graph.selectedId === item.id ? " selected" : ""}${graph.connectFromId && graph.connectFromId !== item.id ? " connection-target" : ""}`;
+        card.className = `node kp-node ${resource ? "resource" : "service"} ${resource ? `type-${safeKey(item.type)}` : `kind-${safeKey(item.kind)}`}${!resource && item.git ? " source-github" : ""} state-${String(item.state || "unknown").toLowerCase()}${graph.selectedId === item.id ? " selected" : ""}${graph.connectFromId && graph.connectFromId !== item.id ? " connection-target" : ""}`;
         card.dataset.id = item.id; card.style.left = `${graph.positions.get(item.id)?.x || 0}px`; card.style.top = `${graph.positions.get(item.id)?.y || 0}px`;
         card.setAttribute("aria-label", `${item.name} ${resource ? resourceLabel(item) : serviceLabel(item)}`);
         const handleIn = document.createElement("span"); handleIn.className = "kp-handle kp-handle-in"; handleIn.dataset.handle = "in"; handleIn.title = "接続";
@@ -231,8 +244,9 @@
         const detail = document.createElement("small"); const fullDetail = resource ? resourceLabel(item) : (item.domains || [])[0] || serviceLabel(item); detail.textContent = resource && item.type === "valkey" && root.clientWidth <= 680 ? "Valkey · Redis互換" : fullDetail; detail.title = fullDetail;
         copy.append(name, detail);
         body.append(iconBox, copy);
+        if (!resource && item.git) { const source = document.createElement("span"); source.className = "kp-node-source"; source.title = "GitHub repository"; source.setAttribute("aria-label", "GitHub repository"); source.innerHTML = githubIcon(); body.append(source); }
         const footer = document.createElement("span"); footer.className = "kp-node-footer";
-        const state = document.createElement("em"); state.textContent = stateLabel(item);
+        const state = document.createElement("em"); state.innerHTML = stateIcon(item); state.append(document.createTextNode(stateLabel(item)));
         footer.append(state);
         if (resource) { const volume = document.createElement("small"); const volumeIcon = svg("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" }); volumeIcon.append(svg("path", { d: "M3 4.5h10v7H3zM3 6.5h10M5.2 9.5h.1M7.5 9.5h3" })); volume.append(volumeIcon, document.createTextNode(item.volumeName || `${item.name}-volume`)); footer.append(volume); }
         card.append(handleIn, body, footer, handleOut);
@@ -266,30 +280,32 @@
       const card = event.currentTarget, id = card.dataset.id, point = canvasPoint(event.clientX - root.getBoundingClientRect().left, event.clientY - root.getBoundingClientRect().top), origin = graph.positions.get(id), before = snapshotPositions();
       let moved = false; graph.dragging = id; card.setPointerCapture(event.pointerId);
       const move = (moveEvent) => { const next = canvasPoint(moveEvent.clientX - root.getBoundingClientRect().left, moveEvent.clientY - root.getBoundingClientRect().top); if (Math.abs(next.x - point.x) + Math.abs(next.y - point.y) > 3) moved = true; if (moved) { const position = { x: origin.x + next.x - point.x, y: origin.y + next.y - point.y }; graph.positions.set(id, position); card.style.left = `${position.x}px`; card.style.top = `${position.y}px`; paintLines(); } };
-      const end = () => { card.removeEventListener("pointermove", move); card.removeEventListener("pointerup", end); card.removeEventListener("pointercancel", end); graph.dragging = null; if (moved) { graph.ignoreClickUntil = performance.now() + 280; pushHistory(before); persist(); schedule(); } };
+      const end = () => { card.removeEventListener("pointermove", move); card.removeEventListener("pointerup", end); card.removeEventListener("pointercancel", end); graph.dragging = null; if (moved) { graph.autoFit = false; graph.ignoreClickUntil = performance.now() + 280; pushHistory(before); persist(); schedule(); } };
       card.addEventListener("pointermove", move); card.addEventListener("pointerup", end); card.addEventListener("pointercancel", end);
     }
     function beginPan(event) {
       if (event.button !== 0 || event.target.closest("button, .kp-connection-hit")) return;
-      const origin = { x: graph.x, y: graph.y, clientX: event.clientX, clientY: event.clientY }; graph.panning = true; root.classList.add("is-panning"); root.setPointerCapture?.(event.pointerId);
-      const move = (moveEvent) => { graph.x = origin.x + moveEvent.clientX - origin.clientX; graph.y = origin.y + moveEvent.clientY - origin.clientY; transform(); };
+      const origin = { x: graph.x, y: graph.y, clientX: event.clientX, clientY: event.clientY }; let moved = false; graph.panning = true; root.classList.add("is-panning"); root.setPointerCapture?.(event.pointerId);
+      const move = (moveEvent) => { const dx = moveEvent.clientX - origin.clientX, dy = moveEvent.clientY - origin.clientY; if (Math.abs(dx) + Math.abs(dy) > 2) { moved = true; graph.autoFit = false; } graph.x = origin.x + dx; graph.y = origin.y + dy; transform(); };
       const end = () => { root.removeEventListener("pointermove", move); root.removeEventListener("pointerup", end); root.removeEventListener("pointercancel", end); graph.panning = false; root.classList.remove("is-panning"); persist(); };
       root.addEventListener("pointermove", move); root.addEventListener("pointerup", end); root.addEventListener("pointercancel", end);
     }
     function zoomBy(factor, focus) {
       const before = graph.scale; const next = clamp(before * factor, .45, 1.8); if (next === before) return;
       const rect = root.getBoundingClientRect(); const x = focus?.x ?? rect.width / 2, y = focus?.y ?? rect.height / 2;
-      graph.x = x - ((x - graph.x) / before) * next; graph.y = y - ((y - graph.y) / before) * next; graph.scale = next; persist(); schedule();
+      graph.autoFit = false; graph.x = x - ((x - graph.x) / before) * next; graph.y = y - ((y - graph.y) / before) * next; graph.scale = next; persist(); schedule();
     }
     function fit() {
-      if (!all().length) return;
-      const positions = [...graph.positions.entries()].map(([id, position]) => ({ ...position, box: bounds(id) || { width: 238, height: 102 } }));
+      if (!all().length || root.clientWidth < 80 || root.clientHeight < 80) return;
+      const positions = [...graph.positions.entries()].map(([id, position]) => ({ ...position, box: bounds(id) || { width: root.clientWidth <= 680 ? 150 : 190, height: root.clientWidth <= 680 ? 82 : 94 } }));
       const left = Math.min(...positions.map((position) => position.x)), top = Math.min(...positions.map((position) => position.y));
       const right = Math.max(...positions.map((position) => position.x + position.box.width)), bottom = Math.max(...positions.map((position) => position.y + position.box.height));
-      const padding = root.clientWidth <= 680 ? 48 : 82; graph.scale = clamp(Math.min((root.clientWidth - padding) / Math.max(1, right - left), (root.clientHeight - padding) / Math.max(1, bottom - top)), .45, 1);
-      graph.x = (root.clientWidth - (right - left) * graph.scale) / 2 - left * graph.scale; graph.y = (root.clientHeight - (bottom - top) * graph.scale) / 2 - top * graph.scale; persist(); transform(); paintGroups(); paintLines();
+      const mobile = root.clientWidth <= 680, inset = mobile ? { left: 24, right: 24, top: 58, bottom: 112 } : { left: 64, right: 64, top: 48, bottom: 78 };
+      const width = Math.max(1, root.clientWidth - inset.left - inset.right), height = Math.max(1, root.clientHeight - inset.top - inset.bottom);
+      graph.autoFit = true; graph.scale = clamp(Math.min(width / Math.max(1, right - left), height / Math.max(1, bottom - top)), .45, 1);
+      graph.x = inset.left + (width - (right - left) * graph.scale) / 2 - left * graph.scale; graph.y = inset.top + (height - (bottom - top) * graph.scale) / 2 - top * graph.scale; graph.viewport = { width: root.clientWidth, height: root.clientHeight }; persist(); transform(); paintGroups(); paintLines();
     }
-    function arrange() { pushHistory(); graph.positions.clear(); seedLayout(); graph.scale = 1; graph.x = 0; graph.y = 0; persist(); schedule(); requestAnimationFrame(fit); }
+    function arrange() { pushHistory(); graph.positions.clear(); seedLayout(); graph.scale = 1; graph.x = 0; graph.y = 0; graph.autoFit = true; persist(); schedule(); requestAnimationFrame(fit); }
     function update(next = {}) {
       const environmentChanged = next.environmentId !== undefined && next.environmentId !== graph.environmentId;
       const firstPaint = !graph.painted;
@@ -312,7 +328,20 @@
     }
     root.addEventListener("pointerdown", beginPan);
     let resizeFrame = 0;
-    window.addEventListener("resize", () => { if (layoutMode() === graph.layoutMode) return; cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(() => update({})); });
+    const resized = (width, height) => {
+      if (width < 80 || height < 80) return;
+      const changed = Math.abs(width - graph.viewport.width) > 1 || Math.abs(height - graph.viewport.height) > 1;
+      graph.viewport = { width, height };
+      if (!changed || graph.dragging || graph.panning) return;
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame = requestAnimationFrame(() => {
+        if (graph.dragging || graph.panning) return;
+        if (layoutMode() !== graph.layoutMode) { update({}); return; }
+        if (graph.autoFit && graph.painted) fit();
+      });
+    };
+    if (typeof ResizeObserver === "function") new ResizeObserver((entries) => { const box = entries[0]?.contentRect; if (box) resized(box.width, box.height); }).observe(root);
+    else window.addEventListener("resize", () => resized(root.clientWidth, root.clientHeight));
     root.addEventListener("dblclick", (event) => { if (event.target.closest(".kp-node, button")) return; const rect = root.getBoundingClientRect(); callbacks.onCreate?.(canvasPoint(event.clientX - rect.left, event.clientY - rect.top)); });
     root.addEventListener("contextmenu", (event) => { if (event.target.closest(".kp-node")) return; event.preventDefault(); const rect = root.getBoundingClientRect(); callbacks.onCreate?.(canvasPoint(event.clientX - rect.left, event.clientY - rect.top)); });
     root.addEventListener("wheel", (event) => { if (!event.ctrlKey && !event.metaKey) return; event.preventDefault(); const rect = root.getBoundingClientRect(); zoomBy(event.deltaY < 0 ? 1.1 : .9, { x: event.clientX - rect.left, y: event.clientY - rect.top }); }, { passive: false });

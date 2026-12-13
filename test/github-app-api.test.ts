@@ -50,7 +50,7 @@ function fixture() {
     start: (_input: unknown, _receivedSession: string) => ({ action: "https://github.com/settings/apps/new?state=opaque-state", manifest: { name: "Knotplane" } }),
     complete: async (_input: unknown, _receivedSession: string) => ({ configured: true, appId: 7 }),
     configure: async (_input: unknown) => { configured = true; return { configured: true, appId: 7 }; },
-    disconnect: () => { configured = false; },
+    disconnect: (onDisconnect?: () => void) => { configured = false; onDisconnect?.(); },
     webhookSecret: () => configured ? appSecret : null,
     repositories: async () => [{ installationId: 9, repositoryId: 42, repository: "Knotplane/Example", defaultBranch: "main", private: true }],
   } as unknown as GitHubApp;

@@ -19,6 +19,11 @@ const maxIdleMs = 30 * 24 * 60 * 60 * 1_000;
 const defaultWakeTimeoutMs = 30_000;
 const defaultWakeConcurrency = 16;
 
+type ReadinessClock = {
+  now?: () => number;
+  sleep?: (milliseconds: number) => Promise<void>;
+};
+
 type DockerContainer = {
   Id: string;
   State?: string;
@@ -98,7 +103,9 @@ function boundedInteger(value: unknown, name: string, minimum: number, maximum: 
 }
 
 function containsSecretEnvironment(request: ReconcileRequest): Omit<ReconcileRequest, "env"> {
-  const { env: _environment, ...withoutEnvironment } = request;
+  // Archive references are single-use Control-to-Agent handoffs. A durable
+  // scale policy must never retain one after Control has deleted its file.
+  const { env: _environment, githubArchive: _archive, ...withoutEnvironment } = request;
   return withoutEnvironment;
 }
 
@@ -131,6 +138,8 @@ export class ScalingAgent {
   private readonly routeDirectory: string;
   private readonly statePath: string;
   private readonly routes: TraefikRoutePublisher;
+  private readonly now: () => number;
+  private readonly sleep: (milliseconds: number) => Promise<void>;
   // Every scaling action mutates the same Docker ownership set and state file.
   // Keep one writer even when Control's interval overlaps a wake or rollout.
   private writer: Promise<void> = Promise.resolve();
@@ -141,12 +150,15 @@ export class ScalingAgent {
     stateDirectory = process.env.DATA_DIR ?? ".data",
     routeDirectory = process.env.KNOTPLANE_ROUTE_DIRECTORY ?? ".data/routes",
     routeGraceMs = 1_250,
+    readinessClock: ReadinessClock = {},
   ) {
     this.docker = docker;
     this.stateDirectory = stateDirectory;
     this.routeDirectory = routeDirectory;
     this.statePath = join(stateDirectory, "scaling", "policies.json");
     this.routes = new TraefikRoutePublisher(routeDirectory, routeGraceMs);
+    this.now = readinessClock.now ?? Date.now;
+    this.sleep = readinessClock.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   }
 
   async execute(action: string, input: Record<string, unknown>): Promise<unknown> {
@@ -285,7 +297,26 @@ export class ScalingAgent {
 
   private async remove(input: Record<string, unknown>): Promise<unknown> {
     const request = this.inputRequest(input);
+    if (input.discard !== undefined && typeof input.discard !== "boolean")
+      throw new Error("discard is invalid");
+    const discard = input.discard === true;
+    // A normal scale-policy removal returns traffic to the service's primary.
+    // GitHub App archives are one-shot, so prove that the exact primary can
+    // serve before deleting the policy, wake route, or replicas. In contrast,
+    // lifecycle cleanup is an intentional discard and must not restart a
+    // stopped/closed service merely to remove its scaling artifacts.
     const state = this.readState();
+    const primary = request.githubAppSource && !discard
+      ? (await this.findContainers(request)).find((container) => replicaIndex(container, request) === 0)
+      : undefined;
+    if (request.githubAppSource && !discard) {
+      if (!primary)
+        throw new Error("GitHub App scale removal requires an already deployed primary revision");
+      await this.startPrimaryForDirectRoute(
+        primary.Id,
+        state.policies[request.serviceId]?.wakeTimeoutMs ?? defaultWakeTimeoutMs,
+      );
+    }
     delete state.policies[request.serviceId];
     this.writeState(state);
     await this.routes.unpublish(request.serviceId);
@@ -294,7 +325,21 @@ export class ScalingAgent {
     for (const container of await this.findContainers(request)) {
       if (container.Labels?.[scaleLabel] !== undefined) await this.removeContainer(container.Id);
     }
-    return { serviceId: request.serviceId, removed: true };
+    if (request.githubAppSource && !discard) {
+      // A GitHub App archive is deliberately short-lived. Restoring the
+      // ordinary direct route must reuse an exact existing primary rather
+      // than calling the normal reconciler, which would otherwise ask Docker
+      // to fetch the Git URL without the App authorization path.
+      await this.routes.publish({
+        serviceId: request.serviceId,
+        hostnames: request.domains ?? [],
+        port: request.port as number,
+        target: target(request),
+        ...(process.env.KNOTPLANE_ACME_RESOLVER ? { certificateResolver: process.env.KNOTPLANE_ACME_RESOLVER } : {}),
+      });
+      return { serviceId: request.serviceId, removed: true, restoredPrimary: true };
+    }
+    return { serviceId: request.serviceId, removed: true, ...(discard ? { discarded: true } : {}) };
   }
 
   private async statusFor(request: ReconcileRequest, policy: Pick<StoredPolicy, "replicas" | "minReplicas" | "maxReplicas" | "idleMs" | "wakeTimeoutMs" | "wakeConcurrency" | "lastAccessAt">): Promise<unknown> {
@@ -331,6 +376,13 @@ export class ScalingAgent {
   }
 
   private async reconcile(request: ReconcileRequest, replicas: number): Promise<void> {
+    if (request.githubAppSource) {
+      const primary = (await this.findContainers(request)).find((container) => replicaIndex(container, request) === 0);
+      if (!primary)
+        throw new Error("GitHub App scaling requires an already deployed primary revision");
+      await this.reconcileReplicas(request, replicas, primary);
+      return;
+    }
     // The normal reconciler owns building/pulling, pre-deploy and the primary
     // revision. Replicas are created only after that candidate is healthy.
     if (replicas > 0) await new Reconciler(this.docker, this.routeDirectory, this.stateDirectory, 0).reconcile(request);
@@ -415,6 +467,26 @@ export class ScalingAgent {
     const ready = await dockerRequest(this.docker, "GET", `/containers/${pathSegment(id)}/json`) as { State?: { Running?: boolean; Health?: { Status?: string } } };
     if (!ready.State?.Running || ready.State.Health?.Status === "unhealthy")
       throw new Error("Scale replica did not become healthy");
+  }
+
+  private async startPrimaryForDirectRoute(id: string, timeoutMs: number): Promise<void> {
+    const inspection = await dockerRequest(this.docker, "GET", `/containers/${pathSegment(id)}/json`) as { State?: { Running?: boolean } };
+    if (!inspection.State?.Running) {
+      try { await dockerRequest(this.docker, "POST", `/containers/${pathSegment(id)}/start`); }
+      catch (error) { if (!(error instanceof Error) || !/304/.test(error.message)) throw error; }
+    }
+    const deadline = this.now() + timeoutMs;
+    while (this.now() <= deadline) {
+      const ready = await dockerRequest(this.docker, "GET", `/containers/${pathSegment(id)}/json`) as { State?: { Running?: boolean; Health?: { Status?: string } } };
+      if (!ready.State?.Running) throw new Error("GitHub App scale primary stopped before it became ready");
+      const health = ready.State.Health?.Status;
+      if (health === undefined || health === "healthy") return;
+      if (health === "unhealthy") throw new Error("GitHub App scale primary health check failed");
+      if (health !== "starting") throw new Error("GitHub App scale primary has an unknown health status");
+      if (this.now() >= deadline) break;
+      await this.sleep(Math.min(250, deadline - this.now()));
+    }
+    throw new Error("GitHub App scale primary timed out before it became ready");
   }
 
   private async stopContainer(id: string): Promise<void> {

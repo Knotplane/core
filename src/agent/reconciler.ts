@@ -5,12 +5,13 @@ import {
   type DockerTransport,
 } from "./docker.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   ImageDelivery,
   TraefikRoutePublisher,
   privateGitMirrorOptionsFromEnvironment,
 } from "./delivery.ts";
+import type { GitHubArchiveReference } from "./github-archive.ts";
 import {
   type P0ServiceSource,
   validateP0ImageReference,
@@ -49,6 +50,10 @@ export type ReconcileRequest = {
   env?: Record<string, string>;
   limits?: ServiceLimits;
   preDeploy?: PreDeploy;
+  /** Digest-bound GitHub App tarball staged by the Control service. */
+  githubArchive?: GitHubArchiveReference;
+  /** Scaling may reuse only an already-deployed primary for this App source. */
+  githubAppSource?: boolean;
   desired: DesiredState;
 };
 
@@ -87,6 +92,8 @@ const domainPattern =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const privateServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const preDeployMarkerDirectory = "pre-deploy";
+const fullCommitShaPattern = /^[a-f0-9]{40}$/;
+const archiveDigestPattern = /^[a-f0-9]{64}$/;
 
 type PreDeployMarker = {
   status: "running" | "succeeded" | "failed";
@@ -145,6 +152,9 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
   const env = validateEnvironment(input.env);
   const limits = validateLimits(input.limits);
   const preDeploy = validatePreDeploy(input.preDeploy);
+  const githubArchive = validateGitHubArchive(input.githubArchive, source);
+  if (input.githubAppSource !== undefined && typeof input.githubAppSource !== "boolean")
+    throw new Error("githubAppSource is invalid");
   if (input.desired !== "running" && input.desired !== "stopped") {
     throw new Error("desired must be running or stopped");
   }
@@ -157,7 +167,20 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     env,
     limits,
     ...(preDeploy ? { preDeploy } : {}),
+    ...(githubArchive ? { githubArchive } : {}),
+    ...(input.githubAppSource === true ? { githubAppSource: true } : {}),
   } as unknown as ReconcileRequest;
+}
+
+function validateGitHubArchive(value: unknown, source: ServiceSource): GitHubArchiveReference | undefined {
+  if (value === undefined) return undefined;
+  const archive = asObject(value);
+  if (!archive || typeof archive.id !== "string" || !uuidPattern.test(archive.id) ||
+    typeof archive.sha256 !== "string" || !archiveDigestPattern.test(archive.sha256))
+    throw new Error("githubArchive is invalid");
+  if (source.kind !== "git" || !source.ref || !fullCommitShaPattern.test(source.ref))
+    throw new Error("githubArchive requires a Git source pinned to a full commit SHA");
+  return { id: archive.id, sha256: archive.sha256 };
 }
 
 function validatePreDeploy(value: unknown): PreDeploy | undefined {
@@ -378,6 +401,7 @@ export class Reconciler {
   private readonly delivery: ImageDelivery;
   private readonly routes: TraefikRoutePublisher;
   private readonly stateDirectory: string;
+  private readonly githubArchiveDirectory: string;
   private readonly preDeployTimeoutMs: number;
 
   constructor(
@@ -385,11 +409,13 @@ export class Reconciler {
     routeDirectory = process.env.KNOTPLANE_ROUTE_DIRECTORY ?? ".data/routes",
     stateDirectory = process.env.DATA_DIR ?? ".data",
     preDeployTimeoutMs = Number.parseInt(process.env.KNOTPLANE_PRE_DEPLOY_TIMEOUT_MS ?? "60000", 10),
+    githubArchiveDirectory = process.env.KNOTPLANE_GITHUB_BUILD_DIRECTORY ?? join(dirname(process.env.AGENT_SOCKET ?? join(stateDirectory, "agent.sock")), "github-builds"),
   ) {
     this.docker = docker;
     this.delivery = new ImageDelivery(docker, privateGitMirrorOptionsFromEnvironment());
     this.routes = new TraefikRoutePublisher(routeDirectory);
     this.stateDirectory = stateDirectory;
+    this.githubArchiveDirectory = githubArchiveDirectory;
     this.preDeployTimeoutMs = Number.isSafeInteger(preDeployTimeoutMs) && preDeployTimeoutMs >= 0
       ? preDeployTimeoutMs
       : 60_000;
@@ -1060,6 +1086,8 @@ export class Reconciler {
       image:
         `knotplane-build-${request.serviceId}-${request.revisionId}:latest`,
     };
+    if (request.githubArchive)
+      return this.delivery.buildFromGitHubArchive(build, this.githubArchiveDirectory, request.githubArchive);
     if (this.delivery.usesApprovedPrivateGit(source.url))
       return this.delivery.buildFromApprovedPrivateGit(build);
     return this.delivery.buildFromTrustedGit(build);

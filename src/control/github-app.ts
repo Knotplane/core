@@ -4,7 +4,9 @@ import type { Store } from "./store.ts";
 const githubApi = "https://api.github.com";
 const flowTtlMs = 60 * 60 * 1_000;
 const requestTimeoutMs = 8_000;
+const archiveTimeoutMs = 30_000;
 const maxResponseBytes = 512 * 1024;
+export const maximumGitHubArchiveBytes = 64 * 1024 * 1024;
 const pageSize = 30;
 const maximumPages = 67;
 const githubName = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,33}$/;
@@ -28,6 +30,13 @@ export interface GitHubAppRepository {
   repository: string;
   defaultBranch: string;
   private: boolean;
+}
+
+/** The archive data is intentionally short lived and never persisted by GitHubApp. */
+export interface GitHubAppArchiveRepository {
+  installationId: number;
+  repositoryId: number;
+  repository: string;
 }
 
 interface Credentials {
@@ -217,11 +226,12 @@ export class GitHubApp {
     return this.status();
   }
 
-  disconnect(): void {
+  disconnect(onDisconnect?: () => void): void {
     this.store.db.exec("BEGIN IMMEDIATE");
     try {
       this.store.db.prepare("DELETE FROM github_app_settings WHERE singleton = 1").run();
       this.store.db.prepare("DELETE FROM github_app_flows").run();
+      onDisconnect?.();
       this.store.db.exec("COMMIT");
     } catch (error) { this.store.db.exec("ROLLBACK"); throw error; }
   }
@@ -268,6 +278,56 @@ export class GitHubApp {
       }
     }
     return [...result.values()].sort((a, b) => a.repository.localeCompare(b.repository));
+  }
+
+  /** Resolves a named branch to the exact immutable commit used for a build. */
+  async resolveCommit(repository: GitHubAppArchiveRepository, branch: string): Promise<string> {
+    const target = this.archiveRepository(repository);
+    if (typeof branch !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(branch) || branch.includes("..") || branch.includes("//"))
+      throw new Error("GitHub branch is invalid");
+    const token = await this.installationToken(target);
+    const value = record(await this.api(`/repos/${target.path}/git/ref/heads/${encodeURIComponent(branch)}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    }));
+    const object = record(value.object);
+    if (object.type !== "commit") throw new Error("GitHub branch did not resolve to a commit");
+    const sha = string(object.sha, "commit SHA", 64).toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("GitHub commit SHA is invalid");
+    return sha;
+  }
+
+  /**
+   * Downloads one exact repository revision. The installation token is sent
+   * only to api.github.com. GitHub redirects archive requests to codeload and
+   * the second request deliberately contains no authorization header.
+   */
+  async downloadArchive(repository: GitHubAppArchiveRepository, sha: string): Promise<Buffer> {
+    const target = this.archiveRepository(repository);
+    if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) throw new Error("GitHub commit SHA is invalid");
+    const token = await this.installationToken(target);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), archiveTimeoutMs);
+    try {
+      const initial = await this.fetcher(`${githubApi}/repos/${target.path}/tarball/${sha}`, {
+        method: "GET", redirect: "manual", signal: controller.signal,
+        headers: { "user-agent": "Knotplane-Control", accept: "application/vnd.github+json", authorization: `Bearer ${token}` },
+      });
+      if (initial.status !== 302) throw new Error("GitHub archive request failed");
+      const location = initial.headers.get("location");
+      let download: URL;
+      try { download = new URL(location ?? ""); } catch { throw new Error("GitHub archive redirect was invalid"); }
+      if (download.protocol !== "https:" || download.hostname !== "codeload.github.com" || download.port || download.username || download.password)
+        throw new Error("GitHub archive redirect was rejected");
+      const response = await this.fetcher(download, {
+        method: "GET", redirect: "error", signal: controller.signal,
+        headers: { "user-agent": "Knotplane-Control", accept: "application/x-gzip" },
+      });
+      if (!response.ok) throw new Error("GitHub archive download failed");
+      return await this.binary(response, maximumGitHubArchiveBytes, "GitHub archive");
+    } catch (error) {
+      if (error instanceof Error && /archive (redirect was invalid|redirect was rejected|request failed|download failed|is too large|is invalid)/.test(error.message)) throw error;
+      throw new Error("GitHub archive request failed");
+    } finally { clearTimeout(timer); }
   }
 
   private row(): AppRow | null {
@@ -330,6 +390,26 @@ export class GitHubApp {
     return this.api(path, { ...init, headers: { ...init.headers, authorization: `Bearer ${this.jwt(appId, privateKey)}`, accept: "application/vnd.github+json" } });
   }
 
+  private archiveRepository(repository: GitHubAppArchiveRepository): { installationId: number; repositoryId: number; path: string } {
+    if (!Number.isSafeInteger(repository?.installationId) || repository.installationId < 1 || !Number.isSafeInteger(repository.repositoryId) || repository.repositoryId < 1)
+      throw new Error("GitHub App repository is invalid");
+    const match = typeof repository.repository === "string" && /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repository.repository);
+    if (!match) throw new Error("GitHub App repository is invalid");
+    return { installationId: repository.installationId, repositoryId: repository.repositoryId, path: `${encodeURIComponent(match[1])}/${encodeURIComponent(match[2])}` };
+  }
+
+  private async installationToken(repository: { installationId: number; repositoryId: number }): Promise<string> {
+    const row = this.row();
+    if (!row) throw new Error("GitHub App is not configured");
+    const credentials = this.credentials(row);
+    const value = record(await this.appRequest(row.app_id, credentials.privateKey, `/app/installations/${repository.installationId}/access_tokens`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ repository_ids: [repository.repositoryId], permissions: { contents: "read" } }),
+    }));
+    return string(value.token, "installationToken", 8_192);
+  }
+
   private async api(path: string, init: RequestInit = {}): Promise<unknown> {
     if (!path.startsWith("/") || path.startsWith("//")) throw new Error("GitHub App request was rejected");
     const controller = new AbortController();
@@ -360,5 +440,28 @@ export class GitHubApp {
       if (error instanceof Error && /response is too large|response is invalid/.test(error.message)) throw error;
       throw new Error("GitHub App request failed");
     } finally { clearTimeout(timer); }
+  }
+
+  private async binary(response: Response, maximumBytes: number, label: string): Promise<Buffer> {
+    const declaredLength = response.headers.get("content-length");
+    if (declaredLength && Number(declaredLength) > maximumBytes) throw new Error(`${label} is too large`);
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error(`${label} is invalid`);
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        bytes += next.value.byteLength;
+        if (bytes > maximumBytes) {
+          await reader.cancel();
+          throw new Error(`${label} is too large`);
+        }
+        chunks.push(next.value);
+      }
+    } finally { reader.releaseLock(); }
+    if (bytes < 1) throw new Error(`${label} is invalid`);
+    return Buffer.concat(chunks);
   }
 }

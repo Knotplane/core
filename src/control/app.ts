@@ -20,6 +20,7 @@ import { serviceSpec } from "./service-spec.ts";
 import { Changes } from "./changes.ts";
 import { GitHub } from "./github.ts";
 import { GitHubApp } from "./github-app.ts";
+import { gitHubAppImportFingerprint, gitHubAppImportRequest } from "./github-import.ts";
 import { Backups } from "./backups.ts";
 import { ApprovalRequired, Platform } from "./platform.ts";
 import { collectRpcUsage, rpcUsage } from "./rpc-runtime.ts";
@@ -196,6 +197,8 @@ export function createApp(dependencies: AppDependencies): Hono {
   const changes = dependencies.changes ?? new Changes(store);
   const github = dependencies.github ?? new GitHub(store, changes);
   const githubApp = dependencies.githubApp ?? new GitHubApp(store);
+  changes.setServiceCreationHook((changeId, serviceId) => github.materializeImport(changeId, serviceId));
+  changes.setChangeTerminalHook((changeId) => github.cancelImport(changeId));
   const backups = dependencies.backups ?? new Backups(store, resources, agent);
   const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
   const passkeys = dependencies.passkeys ?? null;
@@ -568,6 +571,20 @@ export function createApp(dependencies: AppDependencies): Hono {
       return error(failure instanceof Error ? failure.message : "Could not disconnect GitHub", 404);
     }
   });
+  app.post("/api/v1/git/connections/:id/watch-paths", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body || Object.keys(body).length !== 1 || !Object.hasOwn(body, "watchPaths"))
+      return error("watchPaths is required", 400);
+    try {
+      return context.json(github.setWatchPaths(context.req.param("id"), body.watchPaths));
+    } catch (failure) {
+      const message = failure instanceof Error ? failure.message : "Could not update GitHub watch paths";
+      return error(message, message === "GitHub connection not found" ? 404 : 400);
+    }
+  });
   app.post("/api/v1/webhooks/github/:id", (context) => github.webhook(context.req.param("id"), context.req.raw));
   app.get("/api/v1/github-app", (context) => {
     const denied = requireAuth(context.req.raw, store);
@@ -618,8 +635,10 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (denied) return denied;
     if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     try {
-      githubApp.disconnect();
-      github.disconnectAppConnections();
+      // The App settings and every App-owned connection must disappear as one
+      // transaction. Source provenance deliberately remains in Store so a
+      // later build cannot fall back to unauthenticated Git transport.
+      githubApp.disconnect(() => github.disconnectAppConnections());
       return context.json(githubApp.status());
     } catch (failure) {
       return error(failure instanceof Error ? failure.message : "Could not disconnect GitHub App", 409);
@@ -658,6 +677,83 @@ export function createApp(dependencies: AppDependencies): Hono {
       }), 201);
     } catch (failure) {
       return error(failure instanceof Error ? failure.message : "Could not connect GitHub App repository", 409);
+    }
+  });
+  app.post("/api/v1/github-app/import", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    const input = gitHubAppImportRequest(body);
+    if (!input) return error("A valid GitHub App import declaration is required");
+    const rawKey = context.req.header("idempotency-key");
+    if (!rawKey || rawKey.length > 128) return error("A valid Idempotency-Key is required", 400);
+    const key = rawKey;
+    const fingerprint = gitHubAppImportFingerprint(input);
+    try {
+      const replay = github.importRequest(key);
+      if (replay) {
+        if (replay.inputFingerprint !== fingerprint) return error("Idempotency-Key was already used for a different import", 409);
+        const change = changes.get(replay.changeId);
+        if (!change) return error("GitHub App import is unavailable", 409);
+        const serviceName = change.items.find((item) => item.kind === "service")?.name;
+        const serviceId = serviceName ? store.state().services.find((service) => service.environmentId === change.environmentId && service.name === serviceName)?.id : undefined;
+        return context.json({ change, repository: replay.repository, branch: replay.branch, sha: replay.sha, ...(serviceId ? { serviceId } : {}) }, 201);
+      }
+      const environment = store.environment(input.environmentId);
+      if (!environment || environment.closedAt || (environment.expiresAt !== null && environment.expiresAt <= Date.now()))
+        return error("Environment is unavailable", 409);
+      if (store.state().services.some((service) => service.environmentId === input.environmentId && service.name === input.name))
+        return error("A service with this name already exists", 409);
+      const initialApp = githubApp.status();
+      if (!initialApp.configured || !initialApp.appId) return error("GitHub App is not configured", 409);
+      const initialSettingsFingerprint = github.appSettingsFingerprint();
+      const repositories = await githubApp.repositories();
+      const repository = repositories.find((item) => item.installationId === input.installationId && item.repositoryId === input.repositoryId);
+      if (!repository) return error("The selected repository is not installed for this GitHub App", 404);
+      const branch = input.branch ?? repository.defaultBranch;
+      const sha = await githubApp.resolveCommit(repository, branch);
+      // Every async call above is followed by a synchronous recheck. A repo,
+      // App, environment, or same-name service cannot change underneath the
+      // sealed declaration that is about to be persisted.
+      const currentEnvironment = store.environment(input.environmentId);
+      if (!currentEnvironment || currentEnvironment.closedAt || (currentEnvironment.expiresAt !== null && currentEnvironment.expiresAt <= Date.now()))
+        return error("Environment is unavailable", 409);
+      const afterAwaitReplay = github.importRequest(key);
+      if (afterAwaitReplay) {
+        if (afterAwaitReplay.inputFingerprint !== fingerprint) return error("Idempotency-Key was already used for a different import", 409);
+        const change = changes.get(afterAwaitReplay.changeId);
+        if (!change) return error("GitHub App import is unavailable", 409);
+        const serviceName = change.items.find((item) => item.kind === "service")?.name;
+        const serviceId = serviceName ? store.state().services.find((service) => service.environmentId === change.environmentId && service.name === serviceName)?.id : undefined;
+        return context.json({ change, repository: afterAwaitReplay.repository, branch: afterAwaitReplay.branch, sha: afterAwaitReplay.sha, ...(serviceId ? { serviceId } : {}) }, 201);
+      }
+      if (store.state().services.some((service) => service.environmentId === input.environmentId && service.name === input.name))
+        return error("A service with this name already exists", 409);
+      const currentApp = githubApp.status();
+      const currentSettingsFingerprint = github.appSettingsFingerprint();
+      if (!currentApp.configured || !currentApp.appId || currentApp.appId !== initialApp.appId || currentSettingsFingerprint !== initialSettingsFingerprint) return error("GitHub App is no longer configured", 409);
+      const subdirectory = input.spec.source.kind === "git" ? input.spec.source.subdirectory : undefined;
+      store.db.exec("SAVEPOINT github_app_import_route");
+      let change;
+      try {
+        const beforePlan = github.importRequest(key);
+        if (beforePlan) throw new Error("GitHub App import idempotency conflict");
+        change = changes.plan({ environmentId: input.environmentId, services: [{ name: input.name, kind: input.spec.kind, git: { url: `https://github.com/${repository.repository}.git`, ref: sha, ...(subdirectory === undefined ? {} : { subdirectory }) }, ...(input.spec.port === undefined ? {} : { port: input.spec.port }), domains: input.spec.domains, variables: {}, bindings: {}, limits: input.spec.limits }] });
+        const appId = currentApp.appId;
+        github.scheduleImport({ changeId: change.id, environmentId: input.environmentId, serviceName: input.name, appId, installationId: repository.installationId, repositoryId: repository.repositoryId, repository: repository.repository, branch, autoDeploy: input.autoDeploy, previews: input.previews, settingsFingerprint: initialSettingsFingerprint }, key, sha, fingerprint);
+        if (change.status === "validated") change = changes.act(change.id, "apply", change.specHash);
+        store.db.exec("RELEASE SAVEPOINT github_app_import_route");
+      } catch (failure) {
+        store.db.exec("ROLLBACK TO SAVEPOINT github_app_import_route; RELEASE SAVEPOINT github_app_import_route");
+        throw failure;
+      }
+      const serviceId = change.status === "awaiting_approval" ? undefined : store.state().services.find((service) => service.environmentId === input.environmentId && service.name === input.name)?.id;
+      if (change.status !== "awaiting_approval") void reconciler.reconcileOne();
+      return context.json({ change, repository: repository.repository, branch, sha, ...(serviceId ? { serviceId } : {}) }, 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not import GitHub App repository", 409);
     }
   });
   app.post("/api/v1/webhooks/github-app", async (context) => {

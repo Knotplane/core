@@ -59,7 +59,22 @@ read access to repository contents and pull requests plus `push` and
 `pull_request` delivery events. Keep the private key and webhook secret in
 Knotplane's encrypted store. They are never returned in status responses,
 included in generated SDK output, or passed to service containers. A private
-repository still needs the deployment-local archive mirror described below.
+repository installed through the App is built from a short-lived, exact-commit
+archive. Control verifies and stages that archive beside the Agent socket, then
+Agent receives only an archive reference and SHA-256. Agent opens and verifies
+that staged archive itself before turning it into the rootless Docker context.
+The installation token and GitHub redirect URL never reach Agent or the service
+container.
+
+The **Import repository** flow accepts only an installed repository ID and any
+valid branch in that repository, including its default branch. Control checks
+the branch through GitHub's `refs/heads` API and resolves it to an immutable
+SHA before it creates the service and App connection; arbitrary repository
+URLs, tokens, or image build arguments are not accepted. Imported services can
+enable push deploys and same-repository PR previews in the normal way. Fork PRs
+remain excluded. The import marker persists the App-source boundary: after an
+App disconnect, a new source build without its staged App archive is rejected
+rather than falling back to the manual Git or mirror path.
 
 The App Manifest flow follows [GitHub's official registration flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
 
@@ -100,12 +115,49 @@ independent of the GitHub App and remain usable after the App is disconnected.
 previews independently. Turning either off preserves the connection while
 events for that feature are ignored or left staged.
 
-## Private repository archive mirror
+## Monorepo watch paths
 
-Private GitHub builds can use an opt-in, deployment-local archive mirror. The
-host operator prepares an archive from a local private clone, then the Agent
-uploads that archive to Docker's ordinary build endpoint. Docker receives no
-GitHub URL, SSH key, token, credential helper, or mounted checkout.
+The Git panel on a service exposes `監視パス`. Each entry is a repository-relative
+file or directory path. Globs, absolute paths, empty segments, `.` and `..` are
+rejected. A maximum of 32 paths, each up to 256 Unicode characters, can be stored.
+Saving an empty list selects every push.
+
+The same setting is available from the API and the SDK/CLI.
+The API requires an authenticated owner session. Browser requests with an `Origin`
+header must be same-origin (or an explicitly configured browser origin); the CLI uses
+the authenticated Control URL without adding a cross-origin header.
+
+```http
+POST /api/v1/git/connections/<connection-id>/watch-paths
+Content-Type: application/json
+
+{"watchPaths":["apps/web","packages/common","package-lock.json"]}
+```
+
+```bash
+# Run from the sibling sdk checkout after `npm ci && npm run build`.
+npm run knotplane -- git watch <connection-id> \
+  --paths apps/web,packages/common,package-lock.json
+npm run knotplane -- git watch <connection-id> --all
+```
+
+Knotplane skips a production push only when the signed event proves a complete,
+continuous commit chain from the saved push SHA and every changed path is outside
+the configured entries. A first push, an unknown or broken predecessor, a forced
+or truncated event, malformed change data, or an event that touches a watched path
+goes through the normal change verification path. This setting never filters PR
+Preview events. Updating the watch list clears the saved predecessor so the next
+push is handled conservatively. A stale or reversed delivery is ignored as an
+out-of-order event. It is never treated as a successful path-only skip.
+
+## Manual private repository archive mirror
+
+The opt-in deployment-local archive mirror is for legacy/manual Git sources,
+or an operator deliberately not using a GitHub App. It is separate from the
+App import archive handoff above. The host operator prepares an archive from a
+local private clone, then the Agent uploads that archive to Docker's ordinary
+build endpoint. Docker receives no GitHub URL, SSH key, token, credential
+helper, or mounted checkout.
 
 Enable the Agent-only mount with Compose's optional file. The host directory
 must be an absolute directory owned by the operator and must not be writable by
@@ -141,10 +193,24 @@ and a missing archive are rejected. A configured private repository with a
 branch name or abbreviated SHA is rejected rather than falling back to a remote
 Docker Git build.
 
-This is an operator-side credential boundary. The archive mirror does not
-replace the GitHub App or webhook integration. It only supplies an immutable
-private-repository archive to the Agent after the App has authorized the
-repository event.
+This is an operator-side credential boundary. It does not grant GitHub App
+permissions or replace its repository-selection and webhook checks.
+
+## GitHub App build selection
+
+For an imported App source, Agent verifies the staged archive and applies the
+configured service subdirectory before building. A `Dockerfile` at that selected
+root takes priority, followed by a lowercase `dockerfile`. If neither exists,
+the Agent runs Railpack's pinned build path. This automatic detection is limited
+to the already authorized App archive; it does not make a manual Git remote or
+an untrusted URL a fallback.
+
+The Agent image contains Docker CLI 28.5.2, Buildx 0.39.1, and Railpack 0.46.1.
+Railpack uses a pinned BuildKit frontend, an empty temporary Docker configuration,
+fixed command paths, bounded build context and output, and a timeout. GitHub
+credentials, SSH files, user Docker configuration, and service secrets are not
+copied into the build context or passed as build arguments. `compose.yaml` keeps
+these tools in the `agent` target and leaves the `control` target without them.
 
 ## Delivery rules
 
@@ -212,3 +278,32 @@ node test/e2e/github.mjs
 The script does not register an external GitHub webhook or change a GitHub
 repository. It verifies the local HTTPS ingress for the production service and
 for one stable PR preview URL.
+
+`test/e2e/github-import-docker.mjs` is a separate opt-in integration proof for
+GitHub App imports. It mocks every GitHub response in-process, configures an
+actual local App credential record, resolves an installed repository branch to
+an immutable SHA, and hands a gzip archive to the real Control-to-Agent Unix
+socket path. The local Docker daemon builds and starts the resulting bot image
+without ingress, so no existing Compose ingress/network is required.
+No GitHub account, external App registration, repository, token, existing
+Knotplane data, fixed port, or ingress is used. The test creates only random,
+label-scoped Docker resources and removes them in `finally`; cleanup failures
+are reported without widening deletion scope.
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_GITHUB_IMPORT_DOCKER=1 \
+node --experimental-strip-types test/e2e/github-import-docker.mjs
+```
+
+`test/e2e/github-railpack.mjs` exercises the Dockerfile-free App archive path with
+the real Agent socket, Railpack, Buildx, and a local Docker daemon. The outer
+test process builds a disposable Linux `agent` target and runs the inner proof
+with the Docker socket mounted. It has no GitHub account dependency and removes
+only its own label-scoped Docker resources.
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_RAILPACK=1 \
+node --experimental-strip-types test/e2e/github-railpack.mjs
+```

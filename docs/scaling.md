@@ -23,6 +23,14 @@ retains the pinned image and runtime environment needed for a wake after an Agen
 restart. The Control Plane re-syncs policies on its periodic tick. Removing a policy
 removes the proxy and restores the ordinary direct route.
 
+For a GitHub App imported service, an ordinary policy removal first locates the exact
+primary revision, starts it if needed, and waits for it to be running and ready. The
+policy, wake proxy, replica containers, and public route remain unchanged when the
+primary is missing, unhealthy, still starting past the timeout, or reports an unknown
+health state. The direct route is published only after readiness succeeds. A stopped
+or closed-service cleanup uses the discard path, which removes scaling artifacts
+without restarting the service or falling back to an unauthenticated Git build.
+
 Within one Agent, configure, wake, idle tick, status, and removal share one writer.
 Repeated interval ticks coalesce while Docker work is pending; an idle decision is
 made only when that writer runs, so an already-recorded wake cannot later be stopped

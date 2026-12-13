@@ -75,6 +75,16 @@ function copy<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function githubRepository(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.hostname !== "github.com" || parsed.port || parsed.username || parsed.password || parsed.search || parsed.hash)
+      return null;
+    const match = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\.git$/.exec(parsed.pathname);
+    return match ? `${match[1]}/${match[2]}` : null;
+  } catch { return null; }
+}
+
 /**
  * Durable, encrypted declarations for protected deployments.  It deliberately
  * advances a service only after approval, then waits for the regular agent
@@ -82,6 +92,8 @@ function copy<T>(value: T): T {
  */
 export class Changes {
   private readonly store: Store;
+  private serviceCreationHook: ((changeId: string, serviceId: string) => void) | null = null;
+  private changeTerminalHook: ((changeId: string) => void) | null = null;
 
   constructor(store: Store) {
     this.store = store;
@@ -101,6 +113,23 @@ export class Changes {
       );
       CREATE INDEX IF NOT EXISTS changes_environment_status ON changes(environment_id, status);
     `);
+  }
+
+  /**
+   * Installs a narrow, synchronous hook for declarations that must attach
+   * metadata while a newly-created service and its first operation are still
+   * inside Store's savepoint.  The hook is deliberately not part of the
+   * generic Change payload, so an ordinary caller cannot smuggle a privileged
+   * side effect into a plan.
+   */
+  setServiceCreationHook(hook: ((changeId: string, serviceId: string) => void) | null): void {
+    this.serviceCreationHook = hook;
+  }
+
+  /** Removes privileged side-effect declarations when an approved Change will
+   * never be applied. The generic Change data remains immutable and auditable. */
+  setChangeTerminalHook(hook: ((changeId: string) => void) | null): void {
+    this.changeTerminalHook = hook;
   }
 
   list(environmentId?: string): Change[] {
@@ -177,6 +206,7 @@ export class Changes {
     if (this.environment(change.environmentId).closedAt) throw new Error("Environment is closed");
     if (Date.now() > change.expiresAt && ["awaiting_approval", "validated", "approved"].includes(change.status)) {
       this.status(id, "discarded");
+      this.changeTerminalHook?.(id);
       throw new Error("Change has expired");
     }
     if (action === "approve") {
@@ -185,11 +215,15 @@ export class Changes {
     }
     if (action === "reject") {
       if (!["awaiting_approval", "approved"].includes(change.status)) throw new Error("Change cannot be rejected");
-      return this.status(id, "rejected");
+      const rejected = this.status(id, "rejected");
+      this.changeTerminalHook?.(id);
+      return rejected;
     }
     if (action === "discard") {
       if (["applying", "applied"].includes(change.status)) throw new Error("Change cannot be discarded");
-      return this.status(id, "discarded");
+      const discarded = this.status(id, "discarded");
+      this.changeTerminalHook?.(id);
+      return discarded;
     }
     if (action === "apply") {
       if (!["validated", "approved"].includes(change.status)) throw new Error("Change requires approval");
@@ -206,9 +240,19 @@ export class Changes {
 
   /** Records terminal operation states and advances resource-dependent work. */
   tick(): void {
+    // Approval-gated declarations otherwise have no operation to wake them
+    // up. Expire them here so privileged import hooks cannot leave a stale
+    // idempotency record indefinitely.
+    for (const change of this.list().filter((item) =>
+      ["awaiting_approval", "validated", "approved"].includes(item.status) && Date.now() > item.expiresAt
+    )) {
+      this.status(change.id, "discarded");
+      this.changeTerminalHook?.(change.id);
+    }
     for (const change of this.list().filter((item) => item.status === "applying")) {
       if (Date.now() > change.expiresAt || this.environment(change.environmentId).closedAt) {
         this.update(change.id, "discarded", change.items);
+        this.changeTerminalHook?.(change.id);
         continue;
       }
       const items = copy(change.items);
@@ -336,6 +380,7 @@ export class Changes {
   private startPending(change: Change, items: ChangeItem[], givenPayload?: ChangePayload): void {
     if (this.environment(change.environmentId).closedAt) {
       this.update(change.id, "discarded", items);
+      this.changeTerminalHook?.(change.id);
       return;
     }
     const payload = givenPayload ?? this.payload(this.store.vault.decrypt<unknown>(this.encryptedPayload(change.id)));
@@ -391,9 +436,24 @@ export class Changes {
     const id = this.serviceId(environmentId, item.name);
     const plannedLinkTargets = new Set(payload.services.map((entry) => entry.name));
     const plannedRpcDeclarations = this.rpcDeclarations(payload, environmentId);
-    return id
-      ? this.store.deploy(id, spec, `change:${changeId}:${item.name}:deploy:${item.attempt}`, false, false, false, false, false, false, plannedLinkTargets, plannedRpcDeclarations, initiallyBlocked).operationId
-      : this.store.createService(environmentId, item.name, spec, `change:${changeId}:${item.name}:create:${item.attempt}`, plannedLinkTargets, plannedRpcDeclarations, initiallyBlocked).operationId;
+    if (id) {
+      this.copyGitHubAppSource(payload.sourceEnvironmentId, item.name, id);
+      return this.store.deploy(id, spec, `change:${changeId}:${item.name}:deploy:${item.attempt}`, false, false, false, false, false, false, plannedLinkTargets, plannedRpcDeclarations, initiallyBlocked).operationId;
+    }
+    const created = this.store.createService(
+      environmentId,
+      item.name,
+      spec,
+      `change:${changeId}:${item.name}:create:${item.attempt}`,
+      plannedLinkTargets,
+      plannedRpcDeclarations,
+      initiallyBlocked,
+      (serviceId) => {
+        this.serviceCreationHook?.(changeId, serviceId);
+        this.copyGitHubAppSource(payload.sourceEnvironmentId, item.name, serviceId);
+      },
+    );
+    return created.operationId;
   }
 
   private diff(payload: ChangePayload, environmentId: string): ChangeItem[] {
@@ -667,6 +727,17 @@ export class Changes {
     return visit(provider);
   }
   private services(environmentId: string): Array<ReturnType<Store["state"]>["services"][number] & { spec: ServiceSpec }> { return this.store.state().services.filter((item) => item.environmentId === environmentId) as Array<ReturnType<Store["state"]>["services"][number] & { spec: ServiceSpec }>; }
+  /** Carries the private-App source constraint into environment syncs and
+   * previews. A disconnected App source must never become an unauthenticated
+   * ordinary Git clone merely because it was copied to another environment. */
+  private copyGitHubAppSource(sourceEnvironmentId: string | undefined, name: string, targetServiceId: string): void {
+    if (!sourceEnvironmentId) return;
+    const source = this.services(sourceEnvironmentId).find((item) => item.name === name);
+    if (!source || !this.store.requiresGitHubAppSource(source.id)) return;
+    const repository = source.git ? githubRepository(source.git.url) : null;
+    if (!repository) throw new Error("GitHub App source no longer has a valid GitHub repository");
+    this.store.markGitHubAppSource(targetServiceId, repository);
+  }
   private resources(environmentId: string) { return this.store.resources.listResources().filter((item) => item.environmentId === environmentId); }
   private serviceId(environmentId: string, name: string): string | null { return this.services(environmentId).find((item) => item.name === name)?.id ?? null; }
   private environment(id: string) { const environment = this.store.environment(id); if (!environment) throw new Error("Environment not found"); return environment; }

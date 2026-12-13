@@ -143,8 +143,28 @@ function agentInput(context: PlatformContext, current: ServiceRow): Record<strin
     ...(current.name.match(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/) ? { serviceName: current.name } : {}),
     source: current.spec.source, kind: "web", port: current.spec.port,
     domains: current.spec.domains, env: context.store.runtimeFor(current), limits: current.spec.limits,
+    ...(context.store.requiresGitHubAppSource(current.id) ? { githubAppSource: true } : {}),
     desired: "running",
   };
+}
+
+function requiresGitHubAppSource(context: PlatformContext, current: ServiceRow): boolean {
+  return context.store.requiresGitHubAppSource(current.id);
+}
+
+async function removeAgentScale(
+  context: PlatformContext,
+  current: ServiceRow,
+  discard = false,
+): Promise<void> {
+  const result = await context.agent.platform("scaling", "remove", {
+    request: agentInput(context, current),
+    ...(discard ? { discard: true } : {}),
+  });
+  // Do not let a missing App primary turn into a successful route transition.
+  if (!discard && requiresGitHubAppSource(context, current) &&
+    (result === null || typeof result !== "object" || (result as { restoredPrimary?: unknown }).restoredPrimary !== true))
+    throw new Error("GitHub App scale removal did not restore its primary revision");
 }
 
 function validatePolicy(input: Row): { replicas: number; minReplicas: number; maxReplicas: number; idleMs: number | null; wakeTimeoutMs: number; wakeConcurrency: number } {
@@ -224,8 +244,9 @@ export async function cleanupGroup(deps: PlatformDeps, groupId: string): Promise
         deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ? AND group_id = ?").run(String(current.service_id), groupId);
         return;
       }
-      await deps.agent.platform("scaling", "remove", { request: agentInput(scoped.context, scoped.service) });
-      await deps.agent.reconcile(agentInput(scoped.context, scoped.service) as never);
+      await removeAgentScale(scoped.context, scoped.service);
+      if (!requiresGitHubAppSource(scoped.context, scoped.service))
+        await deps.agent.reconcile(agentInput(scoped.context, scoped.service) as never);
       // Do not delete a policy reconfigured by another Group after the Agent
       // work completed. That later Group now owns the next lifecycle action.
       deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ? AND group_id = ?").run(String(current.service_id), groupId);
@@ -269,8 +290,9 @@ export async function execute(context: PlatformContext, domain: string, action: 
         .run(current.id, context.projectId, context.environmentId, context.groupId, current.revisionId, next.replicas, next.idleMs, next.minReplicas, next.maxReplicas, next.wakeTimeoutMs, next.wakeConcurrency, now);
       groups.queueInactiveScalingCleanup();
       try {
-        await context.agent.platform("scaling", "remove", { request: agentInput(context, current) });
-        await context.agent.reconcile(agentInput(context, current) as never);
+        await removeAgentScale(context, current);
+        if (!requiresGitHubAppSource(context, current))
+          await context.agent.reconcile(agentInput(context, current) as never);
         context.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ? AND group_id = ?").run(current.id, context.groupId);
       } finally {
         groups.queueInactiveScalingCleanup();
@@ -291,10 +313,13 @@ export async function execute(context: PlatformContext, domain: string, action: 
   if (action === "remove") {
     const prior = context.store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id = ? AND environment_id = ? AND group_id = ?").get(current.id, context.environmentId, context.groupId);
     if (!prior) return { serviceId: current.id, removed: false };
-    await context.agent.platform("scaling", "remove", { request: agentInput(context, current) });
+    await removeAgentScale(context, current);
     context.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ?").run(current.id);
-    // Restore the ordinary direct route and ensure the primary is running.
-    await context.agent.reconcile(agentInput(context, current) as never);
+    // The Agent restores a GitHub App source only from its existing primary.
+    // Re-running the ordinary reconciler here could bypass the short-lived
+    // App archive path after it was intentionally removed.
+    if (!requiresGitHubAppSource(context, current))
+      await context.agent.reconcile(agentInput(context, current) as never);
     return { serviceId: current.id, removed: true };
   }
   throw new Error("Scaling action is unsupported");
@@ -322,7 +347,7 @@ export async function tick(deps: PlatformDeps): Promise<void> {
         if (revision) {
           const spec = JSON.parse(revision.spec_json) as ServiceSpec;
           const full = { ...serviceRow, projectId: String(row.project_id), spec } as ServiceRow;
-          await deps.agent.platform("scaling", "remove", { request: agentInput({ ...deps, environmentId: String(row.environment_id), projectId: String(row.project_id), groupId: String(row.group_id), owner: true }, full) }).catch(() => undefined);
+          await removeAgentScale({ ...deps, environmentId: String(row.environment_id), projectId: String(row.project_id), groupId: String(row.group_id), owner: true }, full, true).catch(() => undefined);
         }
       }
       deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ?").run(String(row.service_id));
@@ -337,7 +362,7 @@ export async function tick(deps: PlatformDeps): Promise<void> {
     const spec = JSON.parse(revision.spec_json) as ServiceSpec;
     const full = { ...serviceRow, projectId: environment.projectId, spec } as ServiceRow;
     if (serviceRow.desired !== "running") {
-      await deps.agent.platform("scaling", "remove", { request: agentInput({ ...deps, environmentId: environment.id, projectId: environment.projectId, groupId: String(row.group_id), owner: true }, full) }).catch(() => undefined);
+      await removeAgentScale({ ...deps, environmentId: environment.id, projectId: environment.projectId, groupId: String(row.group_id), owner: true }, full, true).catch(() => undefined);
       deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ?").run(String(row.service_id));
       return;
     }
