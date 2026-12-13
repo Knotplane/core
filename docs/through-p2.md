@@ -16,6 +16,36 @@ URLs, while Group, Capability, and Share govern the lifecycle and permitted plat
   and a read-only-by-default stdio MCP endpoint.
 - P2D provides replica management and scale-to-zero for eligible public stateless Web services.
 
+## Completion gate before the RPC extension
+
+P2E–P2I were started after the P0A–P2D program. Their release still requires every applicable
+P0A–P2D acceptance flow has evidence from the
+Control API, Canvas, CLI, and generated SDK, plus Docker verification for the
+runtime path it changes. Recovery, authorization-denial, expiry, and cleanup
+paths need the same evidence.
+
+At minimum, the release evidence covers the real private-Git push and PR flow,
+environment sync, backup restore, Sandbox run and preview, usage reporting, and
+operational failure paths. Public DNS/TLS, mail-provider, and off-host recovery
+checks remain separately recorded production validations. The gate does not
+require optional expansion-catalog services or P3 multi-node work.
+
+## Service Binding RPC extension (P2E–P2I)
+
+Before P3, Knotplane extends the existing HTTP Service Binding with an opt-in typed RPC transport. The current private network and
+`services.ALIAS.fetch()` flow remain supported. RPC does not add a service kind,
+a public port, or a replacement for HTTP. It may target an existing `web` or
+`bot` service in the same Environment.
+
+Contracts, short-lived receiver-enforced method grants, compatibility checks,
+the generated SDK, CLI/API configuration, Canvas Change flow, and receiver
+usage aggregation are implemented. Canvas does not draw a direction arrow for
+RPC: services remain peers on the same Environment-private network, and the
+Binding is the explicit contract/capability declaration.
+
+The detailed contract, restrictions, Canvas/API/CLI procedure, and remaining
+P3 boundary are in [Service Binding RPC](service-rpc.md).
+
 ## Operational boundary
 
 PITR is opt-in at PostgreSQL Resource creation by setting `KNOTPLANE_PITR_ENABLED=1`. Existing databases are
@@ -39,3 +69,9 @@ environment and leaves them available for inspection. Its final Group deletion i
 
 `node test/e2e/scale.mjs` uses the same opt-in guard and additionally verifies that deleting a Group which owns
 a replica policy removes the wake proxy and secondary replica, then restores the ordinary public route.
+
+External evidence in this program is deliberately narrow: an owned test GitHub
+repository automatic push, Draft PR Preview and closure, temporary Cloudflare
+DNS/HTTPS, and Ethereal SMTP/IMAP. It does not prove custom DNS/ACME,
+real-recipient mail delivery, production-host operation, or off-host disaster
+recovery. Those remain separate operator validation and recovery exercises.

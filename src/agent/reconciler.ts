@@ -6,7 +6,11 @@ import {
 } from "./docker.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ImageDelivery, TraefikRoutePublisher } from "./delivery.ts";
+import {
+  ImageDelivery,
+  TraefikRoutePublisher,
+  privateGitMirrorOptionsFromEnvironment,
+} from "./delivery.ts";
 import {
   type P0ServiceSource,
   validateP0ImageReference,
@@ -247,6 +251,27 @@ function validateEnvironment(value: unknown): Record<string, string> {
   return environment as Record<string, string>;
 }
 
+/**
+ * Web services always receive a stable private name. A bot only receives one
+ * when Control has issued a provider-side RPC declaration. This does not
+ * publish a route: it is an alias on the already environment-private Docker
+ * network, so RPC never borrows the public ingress path.
+ */
+function needsPrivateDns(request: ReconcileRequest): boolean {
+  if (!request.serviceName) return false;
+  if (request.kind === "web") return true;
+  const raw = request.env?.KNOTPLANE_RPC;
+  if (typeof raw !== "string" || raw.length > 256_000) return false;
+  try {
+    const rpc = JSON.parse(raw) as Record<string, unknown>;
+    const provider = asObject(rpc.provider);
+    return rpc.service === request.serviceName && provider !== null &&
+      Number.isInteger(provider.port) && Number(provider.port) >= 1024 && Number(provider.port) <= 65_535;
+  } catch {
+    return false;
+  }
+}
+
 function validateLimits(value: unknown): ServiceLimits {
   if (value === undefined) return {};
   const limits = asObject(value);
@@ -362,7 +387,7 @@ export class Reconciler {
     preDeployTimeoutMs = Number.parseInt(process.env.KNOTPLANE_PRE_DEPLOY_TIMEOUT_MS ?? "60000", 10),
   ) {
     this.docker = docker;
-    this.delivery = new ImageDelivery(docker);
+    this.delivery = new ImageDelivery(docker, privateGitMirrorOptionsFromEnvironment());
     this.routes = new TraefikRoutePublisher(routeDirectory);
     this.stateDirectory = stateDirectory;
     this.preDeployTimeoutMs = Number.isSafeInteger(preDeployTimeoutMs) && preDeployTimeoutMs >= 0
@@ -556,7 +581,7 @@ export class Reconciler {
         state: "running",
         image: image.image,
         imageDigest: image.digest,
-        ...(request.kind === "web" && request.serviceName
+        ...(needsPrivateDns(request)
           ? { privateAlias: this.hasPrivateAlias(inspection, request) }
           : {}),
       };
@@ -763,7 +788,7 @@ export class Reconciler {
       return {
         containerId: inspection.Id,
         state: "running",
-        ...(request.kind === "web" && request.serviceName
+        ...(needsPrivateDns(request)
           ? { privateAlias: this.hasPrivateAlias(inspection, request) }
           : {}),
       };
@@ -947,7 +972,7 @@ export class Reconciler {
       `${key}=${value}`
     );
     const endpoints: Record<string, { Aliases?: string[] }> = {
-      [networkName]: request.kind === "web"
+      [networkName]: needsPrivateDns(request)
         ? { Aliases: [
           revisionTarget(request.revisionId),
           ...(request.serviceName ? [`${request.serviceName}.knotplane.internal`] : []),
@@ -1028,13 +1053,16 @@ export class Reconciler {
         return this.delivery.pull(source.image);
       }
     }
-    return this.delivery.buildFromTrustedGit({
+    const build = {
       repository: source.url,
       ref: source.ref ?? "HEAD",
       ...(source.subdirectory ? { subdirectory: source.subdirectory } : {}),
       image:
         `knotplane-build-${request.serviceId}-${request.revisionId}:latest`,
-    });
+    };
+    if (this.delivery.usesApprovedPrivateGit(source.url))
+      return this.delivery.buildFromApprovedPrivateGit(build);
+    return this.delivery.buildFromTrustedGit(build);
   }
 
   private async stopOtherRunningContainers(

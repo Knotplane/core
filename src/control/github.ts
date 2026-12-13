@@ -227,6 +227,8 @@ export class GitHub {
         domains: service.domains,
         bindings,
         ...(service.links ? { links: service.links } : {}),
+        ...(service.rpc ? { rpc: service.rpc } : {}),
+        ...(Object.keys(service.rpcBindings).length ? { rpcBindings: service.rpcBindings } : {}),
         limits: service.limits,
       }],
     });

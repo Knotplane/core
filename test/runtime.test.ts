@@ -3,13 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { execute, install, prepareBindingInvocation, prepareWorkerBindingIntent, renderDynamicSite, resolveBinding, tick } from "../src/control/runtime.ts";
+import { execute, install, prepareBindingInvocation, prepareWorkerAppToolIntent, prepareWorkerBindingIntent, renderDynamicSite, resolveBinding, tick } from "../src/control/runtime.ts";
 import { execute as dataExecute, siteAsset } from "../src/control/data-plane.ts";
 import type { PlatformContext } from "../src/control/platform-contract.ts";
 import { Store } from "../src/control/store.ts";
 import { Groups } from "../src/control/groups.ts";
 
 const source = Buffer.from("async (input) => ({ answer: input.value + 1 })").toString("base64url");
+const sandboxPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x80, 0x42]);
 
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-runtime-"));
@@ -24,6 +25,13 @@ function fixture() {
       platform: async (domain: string, action: string, input: Record<string, unknown>) => {
         calls.push({ domain, action, ...input });
         if (action === "gc") return { removed: 0 };
+        if (action === "sandbox") {
+          const artifacts = Array.isArray(input.artifacts) ? input.artifacts : [];
+          if (artifacts.length === 0) return { status: "succeeded", durationMs: 12, stdout: "sandbox works", exitCode: 0, artifacts: {} };
+          if (artifacts.includes("too-large.bin")) return { status: "succeeded", durationMs: 12, stdout: "sandbox works", exitCode: 0, artifacts: { "too-large.bin": Buffer.alloc(64 * 1024 + 1, 1).toString("base64url") } };
+          if (artifacts.includes("image.png")) return { status: "succeeded", durationMs: 12, stdout: "sandbox works", exitCode: 0, artifacts: { "index.html": Buffer.from("<main>built</main>").toString("base64url"), "image.png": sandboxPng.toString("base64url") } };
+          return { status: "succeeded", durationMs: 12, stdout: "sandbox works", exitCode: 0, artifacts: { "index.html": Buffer.from("<main>built</main>").toString("base64url") } };
+        }
         return { status: "succeeded", durationMs: 12, output: { answer: 2 } };
       },
     } as never,
@@ -126,6 +134,13 @@ test("a scoped capability context cannot register or revise executable source", 
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("trusted worker application-tool intents are declarative and reject invalid payloads", () => {
+  assert.deepEqual(prepareWorkerAppToolIntent({ appTool: { name: "records", input: { key: "one" } } }), { name: "records", input: { key: "one" } });
+  assert.equal(prepareWorkerAppToolIntent({ answer: 1 }), null);
+  assert.throws(() => prepareWorkerAppToolIntent({ appTool: { name: "Bad" } }), /name/);
+  assert.throws(() => prepareWorkerAppToolIntent({ appTool: { name: "records", input: [] } }), /object/);
+});
+
 test("sessions, function invocation, bindings and aggregate usage stay group scoped", async () => {
   const { directory, store, context } = fixture();
   try {
@@ -159,6 +174,43 @@ test("sessions, function invocation, bindings and aggregate usage stay group sco
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("an owner can run a bounded trusted sandbox command from session files", async () => {
+  const { directory, store, context, calls } = fixture();
+  try {
+    const session = await execute(context, "sessions", "create", { name: "sandbox" }) as { id: string };
+    await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "write", path: "package.json", content: '{"scripts":{"test":"node test.mjs"}}' });
+    await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "write", path: "test.mjs", content: 'console.log("sandbox works")' });
+    const run = await execute(context, "sessions", "sandbox", { sessionId: session.id, command: ["npm", "run", "test"], artifacts: ["index.html", "image.png"] }) as { status: string; output: { command: string[]; stdout: string; exitCode: number; artifactPath: string; artifacts: string[] } };
+    assert.equal(run.status, "succeeded"); assert.deepEqual(run.output.command, ["npm", "run", "test"]); assert.equal(run.output.exitCode, 0);
+    assert.match(run.output.artifactPath, /^sandbox-results\/[0-9a-f-]+\.log$/);
+    assert.deepEqual(await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "read", path: run.output.artifactPath }), { path: run.output.artifactPath, content: "sandbox works", bytes: 13, revision: 1 });
+    assert.deepEqual(run.output.artifacts, ["image.png", "index.html"]);
+    assert.deepEqual(await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "read", path: "index.html" }), { path: "index.html", content: "<main>built</main>", bytes: Buffer.byteLength("<main>built</main>"), revision: 1 });
+    assert.deepEqual(await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "read", path: "image.png" }), { path: "image.png", contentBase64: sandboxPng.toString("base64url"), bytes: sandboxPng.length, revision: 1 });
+    await assert.rejects(() => execute(context, "sessions", "preview", { sessionId: session.id }), /explicit paths/);
+    const preview = await execute(context, "sessions", "preview", { sessionId: session.id, paths: ["index.html", "image.png"] }) as { urlPath: string };
+    const asset = siteAsset(store, preview.urlPath.split("/")[2]!, "index.html");
+    assert.ok(asset); assert.equal(asset.body.toString("utf8"), "<main>built</main>");
+    const image = siteAsset(store, preview.urlPath.split("/")[2]!, "image.png");
+    assert.ok(image); assert.deepEqual(image.body, sandboxPng);
+    const secondRun = await execute(context, "sessions", "sandbox", { sessionId: session.id, command: ["npm", "run", "test"] }) as { status: string };
+    assert.equal(secondRun.status, "succeeded");
+    const secondCall = calls.filter((entry) => entry.action === "sandbox").at(-1);
+    assert.equal((secondCall?.files as Record<string, string>)["image.png"], sandboxPng.toString("base64url"));
+    await assert.rejects(() => execute(context, "sessions", "files", { sessionId: session.id, fileAction: "write", path: "too-large.bin", contentBase64: Buffer.alloc(64 * 1024 + 1, 1).toString("base64url") }), /contentBase64 is invalid/);
+    const oversizedArtifact = await execute(context, "sessions", "sandbox", { sessionId: session.id, command: ["npm", "run", "test"], artifacts: ["too-large.bin"] }) as { status: string; error: string | null };
+    assert.equal(oversizedArtifact.status, "failed"); assert.match(String(oversizedArtifact.error), /Sandbox artifact is invalid/);
+    const mismatch = await execute(context, "sessions", "create", { name: "sandbox-mismatch" }) as { id: string };
+    const mismatchRun = await execute(context, "sessions", "sandbox", { sessionId: mismatch.id, command: ["npm", "run", "test"], artifacts: ["unexpected.html"] }) as { status: string; error: string | null };
+    assert.equal(mismatchRun.status, "failed"); assert.match(String(mismatchRun.error), /unexpected artifact set/);
+    const call = calls.find((entry) => entry.action === "sandbox"); assert.ok(call); assert.equal(call?.trusted, true); assert.equal(call?.sessionId, session.id);
+    await assert.rejects(() => execute(context, "sessions", "sandbox", { sessionId: session.id, command: ["sh", "-c", "id"] }), /approved/);
+    await assert.rejects(() => execute({ ...context, owner: false }, "sessions", "sandbox", { sessionId: session.id, command: ["npm", "run", "test"] }), /owner/);
+    const usage = await execute(context, "usage", "list", {}) as { runs: number; succeeded: number };
+    assert.equal(usage.runs, 4); assert.equal(usage.succeeded, 2);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("runtime expiry removes availability and tick only asks the agent to collect this instance", async () => {
   const { directory, store, context, calls } = fixture();
   try {
@@ -176,6 +228,7 @@ test("a session preview is a real isolated static site and snapshots restore onl
     const worker = await execute(context, "workers", "create", { name: "previewer", trusted: true, code: source, expiresInSeconds: 60 }) as { id: string };
     const session = await execute(context, "sessions", "create", { name: "preview", workerId: worker.id, expiresInSeconds: 60 }) as { id: string };
     await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "write", path: "index.html", content: "<h1>preview</h1>" });
+    await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "write", path: "image.png", contentBase64: sandboxPng.toString("base64url") });
     const preview = await execute(context, "sessions", "preview", { sessionId: session.id }) as { urlPath: string };
     const publicId = preview.urlPath.split("/")[2]!;
     assert.equal(siteAsset(store, publicId, "index.html")?.body.toString("utf8"), "<h1>preview</h1>");
@@ -189,6 +242,7 @@ test("a session preview is a real isolated static site and snapshots restore onl
     const sessions = await execute(target, "sessions", "list", {}) as Array<{ id: string }>;
     assert.equal(workers.length, 1); assert.equal(sessions.length, 1);
     assert.deepEqual(await execute(target, "sessions", "files", { sessionId: sessions[0]!.id, fileAction: "read", path: "index.html" }), { path: "index.html", content: "<h1>preview</h1>", bytes: 16, revision: 1 });
+    assert.deepEqual(await execute(target, "sessions", "files", { sessionId: sessions[0]!.id, fileAction: "read", path: "image.png" }), { path: "image.png", contentBase64: sandboxPng.toString("base64url"), bytes: sandboxPng.length, revision: 1 });
     const memberKinds = store.db.prepare("SELECT resource_kind FROM platform_group_members WHERE group_id = ? ORDER BY resource_kind").all(targetGroupId) as Array<{ resource_kind: string }>;
     assert.deepEqual(memberKinds.map((member) => member.resource_kind), ["sessions", "workers"]);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }

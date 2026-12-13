@@ -1,9 +1,14 @@
 # Stateless Web scaling
 
-`scale.configure` applies only to a public Web service. A policy has one target
-replica count from 0 through 16 and an optional idle timeout. After an idle stop, a
-wake restores that same target count. A target of zero wakes one replica, then stops it
-after the configured idle timeout. A zero target requires an idle timeout. Bots,
+`scale.configure` applies only to a public Web service. `replicas` is the active
+target from 0 through 16. `minReplicas` and `maxReplicas` bound that target. If
+an idle timeout is set and `minReplicas` is omitted, the floor is zero for
+backward-compatible scale-to-zero behavior. Without an idle timeout, the floor
+defaults to the active target. An idle service returns to its configured floor,
+and a wake restores the active target. A zero floor requires an idle timeout.
+`wakeTimeoutMs` limits the cold-start wait from 1 second through 2 minutes and
+`wakeConcurrency` bounds concurrent requests at the wake proxy from 1 through
+64. Their defaults are 30 seconds and 16 requests. Bots,
 resources, services used through a private link, and services without a public domain
 are rejected.
 
@@ -50,3 +55,7 @@ wait for the Agent tick, and request the public hostname. The wake proxy waits u
 request must reach the health endpoint and the exact
 same three labelled replicas must be running. Deploy a later revision and verify the
 new replicas become healthy before stopped old-revision replicas are removed.
+Also configure an idle policy with `replicas: 3`, `minReplicas: 1`, and verify
+that the idle tick leaves one healthy container before a wake restores three.
+Set a small `wakeConcurrency` and confirm excess requests receive a retryable
+503 while the first requests are waiting for the target.

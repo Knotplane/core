@@ -53,6 +53,13 @@ test("loads the Canvas operations panel as separate public assets", () => {
     /publishDynamic/,
     "trusted session workers can publish a bounded dynamic site",
   );
+  assert.match(script, /session-sandbox/, "Sandbox runs are available from a Session");
+  assert.match(script, /app-tools/, "named application tools are available in the operations panel");
+  assert.match(script, /data-p-tool-revoke/, "application tools can be revoked from the panel");
+  assert.match(script, /timezone: o\.timezone/, "Cron timezone is submitted from the panel");
+  assert.match(script, /minReplicas/, "scale min and max controls are submitted from the panel");
+  assert.match(script, /ai-proposal/, "AI drafts are explicitly created as proposals");
+  assert.match(script, /data-p-sandbox-preview/, "a generated Sandbox index can be previewed by explicit paths");
   assert.match(
     script,
     /environment-actions/,

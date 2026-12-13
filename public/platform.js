@@ -227,11 +227,12 @@
       list("workflows"),
       list("templates"),
     ]);
-    return `${groupBar()}<div class="platform-grid">${card("Queue", "送信、受信、確認まで試せます。", `${rows(queues, "queues")}${form("queue", `<label>名前<input name="name" placeholder="jobs" required pattern="[a-z][a-z0-9-]{0,62}"></label>`)}${st.queueId ? `${form("send", `<input type="hidden" name="queueId" value="${esc(st.queueId)}"><label>本文<textarea name="body">{"type":"example"}</textarea></label>`, "送信")}${form("receive", `<input type="hidden" name="queueId" value="${esc(st.queueId)}">`, "1件受信")}${leases()}` : blank("Queueを選択すると送受信できます。")}`)}${card("Cron", "UTCの分間隔でQueueに送信します。", `${rows(cron, "cron")}${form("cron", `<label>名前<input name="name" placeholder="cleanup" required></label><label>Queue<select name="queueId">${opt(queues, st.queueId)}</select></label><label>間隔<select name="expression"><option>*/5 * * * *</option><option>*/15 * * * *</option></select></label><label>本文<textarea name="body">{}</textarea></label>`)}`)}${card("Mail", "Mailboxの送信状態を確認します。", `${rows(mail, "mail")}${form("mailbox", `<label>名前<input name="name" placeholder="notifications" required></label><label>送信元<input name="allowedFrom" placeholder="noreply@example.com" required type="email"></label><label>受信トークン<input name="inboundToken" required type="password" autocomplete="off"></label>`, "Mailboxを作成")}`)}${card("Actor / Workflow", "状態を持つ処理、開始・待機・再開可能な処理です。", `${rows(actors, "actors")}${form("actor", `<label>名前<input name="name" placeholder="counter" required></label><label>Key<input name="key" value="default" required></label><label>State<textarea name="state">{"count":1}</textarea></label>`, "Actorを呼ぶ")}${rows(flows, "workflows")}${form("workflow", `<label>名前<input name="name" placeholder="sync" required></label><label>Input<textarea name="input">{}</textarea></label><label>最初の処理<select name="stepKind"><option value="complete">完了</option><option value="sleep">待機</option></select></label>`, "Workflowを開始")}`)}${card("Template", "構成の雛形を保存します。", `${rows(templates, "templates")}${form("template", `<label>名前<input name="name" placeholder="web-with-queue" required></label><label>構成(JSON)<textarea name="payload">{"services":[]}</textarea></label>`, "保存")}`)}</div>`;
+    const planner = card("AI構成の下書き", "要求からChangeの下書きを作ります。適用や承認は別操作です。", form("ai-proposal", `<label>やりたいこと<textarea name="request" placeholder="QueueとWorkerを使う検証環境を作りたい" required></textarea></label>`, "下書きを作成"));
+    return `${groupBar()}<div class="platform-grid">${card("Queue", "送信、受信、確認まで試せます。", `${rows(queues, "queues")}${form("queue", `<label>名前<input name="name" placeholder="jobs" required pattern="[a-z][a-z0-9-]{0,62}"></label>`)}${st.queueId ? `${form("send", `<input type="hidden" name="queueId" value="${esc(st.queueId)}"><label>本文<textarea name="body">{"type":"example"}</textarea></label>`, "送信")}${form("receive", `<input type="hidden" name="queueId" value="${esc(st.queueId)}">`, "1件受信")}${leases()}` : blank("Queueを選択すると送受信できます。")}`)}${card("Cron", "曜日・月・タイムゾーンを含む5項目の式でQueueに送信します。", `${rows(cron, "cron")}${form("cron", `<label>名前<input name="name" placeholder="cleanup" required></label><label>Queue<select name="queueId">${opt(queues, st.queueId)}</select></label><label>cron式<input name="expression" value="*/5 * * * *" required></label><label>タイムゾーン<select name="timezone"><option value="UTC">UTC</option><option value="Asia/Tokyo">Asia/Tokyo</option><option value="America/Los_Angeles">America/Los_Angeles</option></select></label><label>本文<textarea name="body">{}</textarea></label>`)}`)}${card("Mail", "Mailboxの送信状態を確認します。", `${rows(mail, "mail")}${form("mailbox", `<label>名前<input name="name" placeholder="notifications" required></label><label>送信元<input name="allowedFrom" placeholder="noreply@example.com" required type="email"></label><label>受信トークン<input name="inboundToken" required type="password" autocomplete="off"></label>`, "Mailboxを作成")}`)}${card("Actor / Workflow", "状態を持つ処理、開始・待機・再開可能な処理です。", `${rows(actors, "actors")}${form("actor", `<label>名前<input name="name" placeholder="counter" required></label><label>Key<input name="key" value="default" required></label><label>State<textarea name="state">{"count":1}</textarea></label>`, "Actorを呼ぶ")}${rows(flows, "workflows")}${form("workflow", `<label>名前<input name="name" placeholder="sync" required></label><label>Input<textarea name="input">{}</textarea></label><label>最初の処理<select name="stepKind"><option value="complete">完了</option><option value="sleep">待機</option></select></label>`, "Workflowを開始")}`)}${card("Template", "構成の雛形を保存します。", `${rows(templates, "templates")}${form("template", `<label>名前<input name="name" placeholder="web-with-queue" required></label><label>構成(JSON)<textarea name="payload">{"services":[]}</textarea></label>`, "保存")}`)}${planner}</div>`;
   }
   async function runtime() {
     if (!hasGroup()) return `${groupBar()}${groupRequired("Worker、Session、Custom Binding")}`;
-    const [workers, sessions, usage, bindings, databases, documents, buckets] =
+    const [workers, sessions, usage, bindings, databases, documents, buckets, tools] =
       await Promise.all([
         list("workers"),
         list("sessions"),
@@ -240,6 +241,7 @@
         list("databases"),
         list("documents"),
         list("buckets"),
+        list("app-tools"),
       ]);
     const resources = A(documents);
     const workerRows = A(workers).length
@@ -254,7 +256,7 @@
       ? `<ul class="platform-list">${A(sessions)
           .map(
             (x) =>
-              `<li><div><strong>${esc(x.name)}</strong><small>${esc(x.status)} / ${time(x.expiresAt)}</small></div><div>${x.status === "ready" ? `<button class="quiet" data-p-session-action="start" data-p-id="${esc(x.id)}">開始</button>` : ""}${x.status === "running" ? `<button class="quiet" data-p-session-action="pause" data-p-id="${esc(x.id)}">一時停止</button>` : ""}${x.status === "paused" ? `<button class="quiet" data-p-session-action="resume" data-p-id="${esc(x.id)}">再開</button>` : ""}<button class="quiet" data-p-session-preview="${esc(x.id)}">静的Preview</button>${x.workerId ? `<button class="quiet" data-p-session-dynamic="${esc(x.id)}">動的サイト</button>` : ""}<button class="quiet" data-p-session-file="${esc(x.id)}">ファイル</button><button class="quiet" data-p-session-action="close" data-p-id="${esc(x.id)}">閉じる</button></div></li>`,
+              `<li><div><strong>${esc(x.name)}</strong><small>${esc(x.status)} / ${time(x.expiresAt)}</small></div><div>${x.status === "ready" ? `<button class="quiet" data-p-session-action="start" data-p-id="${esc(x.id)}">開始</button>` : ""}${x.status === "running" ? `<button class="quiet" data-p-session-action="pause" data-p-id="${esc(x.id)}">一時停止</button>` : ""}${x.status === "paused" ? `<button class="quiet" data-p-session-action="resume" data-p-id="${esc(x.id)}">再開</button>` : ""}<button class="quiet" data-p-session-preview="${esc(x.id)}">静的Preview</button>${x.workerId ? `<button class="quiet" data-p-session-dynamic="${esc(x.id)}">動的サイト</button>` : ""}<button class="quiet" data-p-session-sandbox="${esc(x.id)}">Sandbox</button><button class="quiet" data-p-session-file="${esc(x.id)}">ファイル</button><button class="quiet" data-p-session-action="close" data-p-id="${esc(x.id)}">閉じる</button></div></li>`,
           )
           .join("")}</ul>`
       : blank("Sessionはまだありません。");
@@ -266,7 +268,9 @@
           )
           .join("")}</ul>`
       : blank("Bindingはまだありません。");
-    return `${groupBar()}<div class="platform-grid">${card("Worker", "信頼したコードだけを、期限付きで隔離実行します。関数全体を入力してください。", `${workerRows}${form("worker", `<label>名前<input name="name" placeholder="hello-worker" required></label><label>コード<textarea name="code">async (input) => ({ message: "hello", input })</textarea></label><label>有効時間<select name="expires"><option value="3600">1時間</option><option value="86400">24時間</option></select></label>`, "登録")}`)}${card("Session", "テスト用の実行状態、ファイル、静的または動的なPreviewを管理します。", `${sessionRows}${form("session", `<label>名前<input name="name" placeholder="test-run" required></label><label>Worker<select name="workerId"><option value="">なし</option>${opt(workers)}</select></label>`, "Sessionを作成")}`)}${card("Binding", "WorkerからDocumentの決めた操作だけを実行します。URLや資格情報は指定できません。", resources.length && A(workers).length ? `${bindingRows}${form("binding", `<label>名前<input name="name" placeholder="profiles-read" required></label><label>Worker<select name="workerId">${opt(workers)}</select></label><label>対象Document<select name="targetResourceId">${opt(resources)}</select></label><label>許可<select name="target"><option value="documents.get">読む</option><option value="documents.put">書く</option></select></label>`, "Bindingを作成")}` : `${bindingRows}${blank("先にWorkerとDocumentを作成してください。")}`)}${card("使用量", "このGroupの実行結果です。", usage.__error ? blank(usage.__error) : `<dl class="platform-metrics"><div><dt>実行</dt><dd>${esc(usage.runs || 0)}</dd></div><div><dt>成功</dt><dd>${esc(usage.succeeded || 0)}</dd></div><div><dt>時間</dt><dd>${esc(usage.durationMs || 0)}ms</dd></div></dl>`)}</div>`;
+    const toolRows = A(tools).length ? `<ul class="platform-list">${A(tools).map((x) => `<li><div><strong>${esc(x.name)}</strong><small>${esc(x.targetDomain)}.${esc(x.targetAction)} / ${time(x.expiresAt)}</small></div><button class="quiet" data-p-tool-revoke="${esc(x.id)}">無効化</button></li>`).join("")}</ul>` : blank("Application Toolはまだありません。");
+    const toolCard = card("Application Tool", "このWorkerだけが呼べる、読み取り専用の名前付き操作です。", resources.length && A(workers).length ? `${toolRows}${form("app-tool", `<label>名前<input name="name" placeholder="guild-read" required pattern="[a-z][a-z0-9-]{0,62}"></label><label>Worker<select name="workerId">${opt(workers)}</select></label><label>対象Document<select name="targetResourceId">${opt(resources)}</select></label><label>有効時間<select name="expires"><option value="3600">1時間</option><option value="86400">24時間</option></select></label>`, "読むToolを登録")}` : `${toolRows}${blank("先にWorkerとDocumentを作成してください。")}`);
+    return `${groupBar()}<div class="platform-grid">${card("Worker", "信頼したコードだけを、期限付きで隔離実行します。関数全体を入力してください。", `${workerRows}${form("worker", `<label>名前<input name="name" placeholder="hello-worker" required></label><label>コード<textarea name="code">async (input) => ({ message: "hello", input })</textarea></label><label>有効時間<select name="expires"><option value="3600">1時間</option><option value="86400">24時間</option></select></label>`, "登録")}`)}${card("Session", "テスト用の実行状態、ファイル、Sandbox、Previewを管理します。", `${sessionRows}${form("session", `<label>名前<input name="name" placeholder="test-run" required></label><label>Worker<select name="workerId"><option value="">なし</option>${opt(workers)}</select></label>`, "Sessionを作成")}`)}${card("Binding", "WorkerからDocumentの決めた操作だけを実行します。URLや資格情報は指定できません。", resources.length && A(workers).length ? `${bindingRows}${form("binding", `<label>名前<input name="name" placeholder="profiles-read" required></label><label>Worker<select name="workerId">${opt(workers)}</select></label><label>対象Document<select name="targetResourceId">${opt(resources)}</select></label><label>許可<select name="target"><option value="documents.get">読む</option><option value="documents.put">書く</option></select></label>`, "Bindingを作成")}` : `${bindingRows}${blank("先にWorkerとDocumentを作成してください。")}`)}${toolCard}${card("使用量", "このGroupの実行結果です。", usage.__error ? blank(usage.__error) : `<dl class="platform-metrics"><div><dt>実行</dt><dd>${esc(usage.runs || 0)}</dd></div><div><dt>成功</dt><dd>${esc(usage.succeeded || 0)}</dd></div><div><dt>時間</dt><dd>${esc(usage.durationMs || 0)}ms</dd></div></dl>`)}</div>`;
   }
   async function recovery() {
     const [policies, pitr, snap] = await Promise.all([
@@ -378,7 +382,7 @@
   }
   function scaling(id) {
     dialog(
-      `<h2>公開Webのスケール</h2>${form("scale", `<input type="hidden" name="serviceId" value="${esc(id)}"><label>常駐レプリカ<input name="replicas" type="number" min="0" value="1"></label><label>アイドル復帰まで(秒)<input name="idle" type="number" min="1" value="300"></label>`, "保存")}<button class="quiet" data-p-dialog-close>閉じる</button>`,
+      `<h2>公開Webのスケール</h2>${form("scale", `<input type="hidden" name="serviceId" value="${esc(id)}"><label>開始レプリカ<input name="replicas" type="number" min="0" value="1"></label><label>最小レプリカ<input name="minReplicas" type="number" min="0" value="0"></label><label>最大レプリカ<input name="maxReplicas" type="number" min="0" value="1"></label><label>アイドル復帰まで(秒)<input name="idle" type="number" min="30" value="300"></label><label>起動待機(秒)<input name="wakeTimeout" type="number" min="1" max="120" value="30"></label><label>同時復帰上限<input name="wakeConcurrency" type="number" min="1" max="64" value="16"></label>`, "保存")}<button class="quiet" data-p-dialog-close>閉じる</button>`,
     );
   }
   function restoreSnapshot(id) {
@@ -402,6 +406,11 @@
   function editSessionFile(id) {
     dialog(
       `<h2>Session ファイル</h2>${form("session-file", `<input type="hidden" name="sessionId" value="${esc(id)}"><label>Path<input name="path" value="index.html" required></label><label>内容<textarea name="content" rows="10"><!doctype html><main><h1>Hello from session</h1></main></textarea></label>`, "保存")}<button class="quiet" data-p-dialog-close>閉じる</button>`,
+    );
+  }
+  function sandboxSession(id) {
+    dialog(
+      `<h2>Sandboxで検証</h2><p>Session内のファイルをネットワークなしの一時コンテナで実行します。成果物がなければ空欄のままテストだけ実行できます。</p>${form("session-sandbox", `<input type="hidden" name="sessionId" value="${esc(id)}"><label>実行<select name="command"><option value="test">npm run test</option><option value="build">npm run build</option><option value="node-test">node --test test.mjs</option></select></label><label>成果物のパス <span>任意</span><input name="artifact" value="index.html" pattern="[A-Za-z0-9][A-Za-z0-9._/-]{0,159}"></label><label>制限時間<select name="timeoutMs"><option value="10000">10秒</option><option value="30000" selected>30秒</option><option value="60000">60秒</option></select></label>`, "Sandboxを実行")}<button class="quiet" data-p-dialog-close>閉じる</button>`,
     );
   }
   async function submit(f) {
@@ -475,6 +484,7 @@
           name: o.name,
           queueId: o.queueId,
           expression: o.expression,
+          timezone: o.timezone,
           body: parse(o.body, "本文"),
         });
       if (f.dataset.pf === "mailbox")
@@ -522,6 +532,15 @@
           targetResourceId: o.targetResourceId,
         });
       }
+      if (f.dataset.pf === "app-tool")
+        r = await call("app-tools", "create", {
+          name: o.name,
+          workerId: o.workerId,
+          targetDomain: "documents",
+          targetAction: "get",
+          targetResourceId: o.targetResourceId,
+          expiresAt: Date.now() + Number(o.expires) * 1000,
+        });
       if (f.dataset.pf === "policy")
         r = await call("policies", "upsert", {
           resourceId: o.resourceId,
@@ -555,8 +574,14 @@
         r = await call("scale", "configure", {
           serviceId: o.serviceId,
           replicas: Number(o.replicas),
+          minReplicas: Number(o.minReplicas),
+          maxReplicas: Number(o.maxReplicas),
           idleMs: Number(o.idle) * 1000,
+          wakeTimeoutMs: Number(o.wakeTimeout) * 1000,
+          wakeConcurrency: Number(o.wakeConcurrency),
         });
+      if (f.dataset.pf === "ai-proposal")
+        r = await call("mcp", "ai_propose", { request: o.request });
       if (f.dataset.pf === "session-preview") {
         r = await call("sessions", "preview", {
           sessionId: o.sessionId,
@@ -593,6 +618,20 @@
           content: o.content,
           expectedRevision: 0,
         });
+      if (f.dataset.pf === "session-sandbox") {
+        const commands = { test: ["npm", "run", "test"], build: ["npm", "run", "build"], "node-test": ["node", "--test", "test.mjs"] };
+        r = await call("sessions", "sandbox", {
+          sessionId: o.sessionId,
+          command: commands[o.command],
+          artifacts: o.artifact.trim() ? [o.artifact.trim()] : [],
+          timeoutMs: Number(o.timeoutMs),
+        });
+        const artifacts = A(r?.output?.artifacts).filter((path) => typeof path === "string");
+        const preview = artifacts.includes("index.html") ? `<button class="button primary" data-p-sandbox-preview="${esc(o.sessionId)}" data-p-preview-paths="${esc(artifacts.join(","))}">成果物をPreview</button>` : "";
+        const summary = `<p>${esc(r?.status || "unknown")} / ${esc(r?.durationMs || 0)}ms${r?.error ? ` / ${esc(r.error)}` : ""}</p>`;
+        dialog(`<h2>Sandboxの実行結果</h2>${summary}<pre class="platform-result">${esc(JSON.stringify(r?.output || r, null, 2))}</pre>${preview}<button class="quiet" data-p-sandbox-refresh>使用量を更新</button><button class="quiet" data-p-dialog-close>閉じる</button>`);
+        return;
+      }
       if (f.dataset.pf === "pitr-baseline")
         r = await call("pitr", "create-baseline", { resourceId: o.resourceId });
       if (f.dataset.pf === "pitr-restore")
@@ -641,6 +680,23 @@
     if (b.dataset.pSessionDynamic)
       return publishDynamicSession(b.dataset.pSessionDynamic);
     if (b.dataset.pSessionFile) return editSessionFile(b.dataset.pSessionFile);
+    if (b.dataset.pSessionSandbox) return sandboxSession(b.dataset.pSessionSandbox);
+    if (b.dataset.pSandboxPreview) {
+      try {
+        const paths = String(b.dataset.pPreviewPaths || "").split(",").filter((path) => /^[A-Za-z0-9][A-Za-z0-9._/-]{0,159}$/.test(path));
+        if (!paths.includes("index.html")) throw Error("index.htmlの成果物が必要です");
+        const result = await call("sessions", "preview", { sessionId: b.dataset.pSandboxPreview, paths });
+        const url = st.data?.sitesUrl && result?.urlPath ? new URL(result.urlPath, st.data.sitesUrl).toString() : null;
+        if (!url) throw Error("Preview URLを構成できません。Sites originを確認してください。");
+        window.open(url, "_blank", "noopener,noreferrer");
+      } catch (err) { message(err.message, true); }
+      return;
+    }
+    if (b.dataset.pSandboxRefresh) {
+      closeDialog();
+      await refresh();
+      return render();
+    }
     if (b.dataset.pAction === "group") return newGroup();
     try {
       if (b.dataset.pApprove) {
@@ -694,6 +750,11 @@
           bindingId: b.dataset.pBindingRevoke,
         });
         message("Bindingを無効化しました");
+        return render();
+      }
+      if (b.dataset.pToolRevoke) {
+        await call("app-tools", "revoke", { toolId: b.dataset.pToolRevoke });
+        message("Application Toolを無効化しました");
         return render();
       }
       if (b.dataset.pSessionAction) {

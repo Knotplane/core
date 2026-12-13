@@ -28,11 +28,11 @@ export interface Capability {
 
 export interface GroupCleanupTask {
   groupId: string;
-  adapter: "data-plane" | "automation" | "runtime" | "extensions" | "scaling";
+  adapter: "data-plane" | "automation" | "runtime" | "extensions" | "scaling" | "app-tools";
   attempts: number;
 }
 
-const cleanupAdapters = ["data-plane", "automation", "runtime", "extensions", "scaling"] as const;
+const cleanupAdapters = ["data-plane", "automation", "runtime", "extensions", "scaling", "app-tools"] as const;
 
 /** A Group defines lifetime and capability scope. It is not OS isolation. */
 export class Groups {
@@ -40,7 +40,7 @@ export class Groups {
   constructor(store: Store) {
     this.store = store;
     store.db.exec("CREATE TABLE IF NOT EXISTS platform_groups (id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), name TEXT NOT NULL, expires_at INTEGER, pinned INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL CHECK(state IN ('active','deleting','deleted')), created_at INTEGER NOT NULL, UNIQUE(environment_id, name)); CREATE TABLE IF NOT EXISTS platform_group_members (group_id TEXT NOT NULL REFERENCES platform_groups(id), resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL, ownership TEXT NOT NULL CHECK(ownership IN ('owned','shared','external')), created_at INTEGER NOT NULL, PRIMARY KEY(group_id, resource_kind, resource_id)); CREATE TABLE IF NOT EXISTS platform_capabilities (id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES platform_groups(id), environment_id TEXT NOT NULL REFERENCES environments(id), audience TEXT NOT NULL, operations_json TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS platform_capabilities_token ON platform_capabilities(token_hash, expires_at);");
-    store.db.exec("CREATE TABLE IF NOT EXISTS platform_group_grants (id TEXT PRIMARY KEY, source_group_id TEXT NOT NULL REFERENCES platform_groups(id), target_group_id TEXT NOT NULL REFERENCES platform_groups(id), resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL, operations_json TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_quotas (group_id TEXT PRIMARY KEY REFERENCES platform_groups(id), max_resources INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN ('data-plane','automation','runtime','extensions','scaling')), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter));");
+    store.db.exec("CREATE TABLE IF NOT EXISTS platform_group_grants (id TEXT PRIMARY KEY, source_group_id TEXT NOT NULL REFERENCES platform_groups(id), target_group_id TEXT NOT NULL REFERENCES platform_groups(id), resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL, operations_json TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_quotas (group_id TEXT PRIMARY KEY REFERENCES platform_groups(id), max_resources INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN ('data-plane','automation','runtime','extensions','scaling','app-tools')), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter));");
     this.migrateCleanupAdapters();
     this.queueInactiveScalingCleanup();
     store.db.exec("INSERT OR IGNORE INTO platform_group_quotas(group_id, max_resources) SELECT id, 1000 FROM platform_groups;");
@@ -224,10 +224,10 @@ export class Groups {
    * same durable lifecycle treatment as the other Group-owned resources. */
   private migrateCleanupAdapters(): void {
     const current = this.store.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_group_cleanup'").get() as { sql?: string } | undefined;
-    if (!current?.sql || current.sql.includes("'scaling'")) return;
+    if (!current?.sql || current.sql.includes("'app-tools'")) return;
     this.store.db.exec("SAVEPOINT platform_group_cleanup_migration");
     try {
-      this.store.db.exec("ALTER TABLE platform_group_cleanup RENAME TO platform_group_cleanup_legacy; CREATE TABLE platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN ('data-plane','automation','runtime','extensions','scaling')), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter)); INSERT INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) SELECT group_id, adapter, state, attempts, last_error, created_at, updated_at FROM platform_group_cleanup_legacy; DROP TABLE platform_group_cleanup_legacy;");
+      this.store.db.exec("ALTER TABLE platform_group_cleanup RENAME TO platform_group_cleanup_legacy; CREATE TABLE platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN ('data-plane','automation','runtime','extensions','scaling','app-tools')), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter)); INSERT INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) SELECT group_id, adapter, state, attempts, last_error, created_at, updated_at FROM platform_group_cleanup_legacy; DROP TABLE platform_group_cleanup_legacy;");
       this.store.db.exec("RELEASE SAVEPOINT platform_group_cleanup_migration");
     } catch (error) {
       this.store.db.exec("ROLLBACK TO SAVEPOINT platform_group_cleanup_migration; RELEASE SAVEPOINT platform_group_cleanup_migration");

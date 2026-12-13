@@ -8,18 +8,29 @@ ID from a different group or environment is treated as unavailable.
 
 | Domain      | Actions                                                                                                     |
 | ----------- | ----------------------------------------------------------------------------------------------------------- |
-| `databases` | `create`, `list`, `insert`, `select`, `getRow`, `deleteRow`, `export`, `import`, `update`, `deleteResource` |
-| `documents` | `create`, `list`, `put`, `get`, `listRecords`, `delete`, `export`, `import`, `update`, `deleteResource`     |
+| `databases` | `create`, `list`, legacy row actions, `createTable`, `listTables`, `putRow`, `queryRows`, `deleteTableRow`, `transaction`, `export`, `import`, `update`, `deleteResource` |
+| `documents` | `create`, `list`, `createCollection`, `listCollections`, `put`, `get`, `query`, `batch`, `delete`, `export`, `import`, `update`, `deleteResource`     |
 | `buckets`   | `create`, `list`, `put`, `get`, `listRecords`, `delete`, `export`, `import`, `update`, `deleteResource`     |
 | `sites`     | `create`, `list`, `publish`, `versions`, `rollback`, `update`, `delete`                                     |
 | `snapshots` | `create`, `list`, `restore`                                                                                 |
 
-`databases` is an isolated SQLite file per resource. It exposes a fixed
-`rows(id, kind, value_json, revision, created_at, updated_at)` relation through
-parameterised actions. The control-plane database is never an input to a query,
-and raw SQL, `ATTACH`, schema mutation, and bulk database-file access are not
-part of this API. `documents` stores JSON documents. `buckets` accepts only
-base64url bytes and a validated object key.
+`databases` is an isolated SQLite file per resource. The legacy fixed
+`rows(id, kind, value_json, revision, created_at, updated_at)` relation remains
+available. `createTable` adds a logical table with a declared shallow schema and
+optional scalar indexes. `putRow`, `queryRows`, `deleteTableRow`, and
+`transaction` accept structured values and parameters. They never accept SQL.
+Transactions contain at most 100 declared writes and roll back as a unit.
+
+`documents` starts with an untyped `default` collection for compatibility.
+Additional collections have a declared shallow JSON schema and up to 16 scalar
+indexes. `query` supports equality filters only. Indexes narrow candidate keys,
+then every filter is verified against the stored value. `batch` provides the
+same bounded, revision-guarded atomic put/delete operations as tables.
+
+The control-plane database is never an input to a query. Raw SQL, `ATTACH`,
+schema mutation outside these declarations, and bulk database-file access are
+not part of this API. `buckets` accepts only base64url bytes and a validated
+object key.
 
 ## Consistency and lifecycle
 
@@ -28,7 +39,8 @@ Create returns `revision: 1`. Updating a resource or an existing row requires
 The periodic data-plane tick removes expired resources and their contained
 records. Group cleanup can also remove the resources using their `group_id`.
 
-Snapshots copy data only into a fresh target group. They do not copy grants,
+Snapshots copy data only into a fresh target group. They include logical table
+definitions, rows, document collections, and records. They do not copy grants,
 capabilities, credentials, or existing group membership. The platform router
 must confirm that the target group belongs to the same environment before it
 calls `snapshots.restore`.

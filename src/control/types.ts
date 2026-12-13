@@ -6,6 +6,7 @@ export type ServiceState =
   | "failed"
   | "unknown";
 export type OperationState =
+  | "blocked"
   | "queued"
   | "running"
   | "succeeded"
@@ -13,6 +14,25 @@ export type OperationState =
   | "cancelled";
 export type OperationKind = "reconcile" | "restart" | "rollback";
 export type ServiceKind = "web" | "bot";
+export type RpcSchema = "string" | "number" | "boolean" | "null" | { object: Record<string, RpcSchema> } | { array: RpcSchema } | { nullable: RpcSchema };
+export interface RpcMethod {
+  input: RpcSchema[];
+  output: RpcSchema;
+  timeoutMs?: number;
+  maxConcurrent?: number;
+  mutation?: boolean;
+  idempotency?: "required";
+  routing?: Array<"shard" | "route" | "broadcast">;
+}
+export interface RpcContract {
+  port: number;
+  versions: Record<string, Record<string, RpcMethod>>;
+}
+export interface RpcBinding {
+  service: string;
+  version: string;
+  methods: string[];
+}
 export type ServiceSource =
   | { kind: "image"; image: string }
   | { kind: "git"; url: string; ref?: string; subdirectory?: string };
@@ -27,6 +47,8 @@ export interface ServiceSpec {
   links?: Record<string, string>;
   /** Optional argv executed once for a new revision before it can receive traffic. */
   preDeploy?: string[];
+  rpc?: RpcContract;
+  rpcBindings?: Record<string, RpcBinding>;
   limits: { cpu?: number; memoryMB?: number; pids?: number };
 }
 
@@ -55,6 +77,8 @@ export interface ServiceSummary {
   bindings: Record<string, string>;
   links: Record<string, string>;
   preDeploy?: string[];
+  rpc?: RpcContract;
+  rpcBindings: Record<string, RpcBinding>;
   limits: { cpu?: number; memoryMB?: number; pids?: number };
   variableNames: string[];
 }

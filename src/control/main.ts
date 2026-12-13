@@ -12,6 +12,7 @@ import { Backups } from "./backups.ts";
 import { Platform } from "./platform.ts";
 import { createSitesServer } from "./sites-server.ts";
 import { renderDynamicSite } from "./runtime.ts";
+import { PasskeyManager, passkeyConfigFromEnvironment } from "./passkeys.ts";
 
 const dataDir = resolve(process.env.DATA_DIR ?? ".data");
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -19,6 +20,8 @@ const agentSocket = resolve(
   process.env.AGENT_SOCKET ?? `${dataDir}/agent.sock`,
 );
 const store = new Store(dataDir);
+const passkeyConfig = passkeyConfigFromEnvironment();
+const passkeys = passkeyConfig ? new PasskeyManager(store, passkeyConfig) : null;
 store.setupToken();
 const resources = store.resources;
 const agent = new AgentClient(agentSocket, 10 * 60_000);
@@ -41,6 +44,7 @@ const app = createApp({
   github,
   backups,
   platform,
+  passkeys,
   publicDir: resolve("public"),
   sessionTtlMs: 12 * 60 * 60 * 1_000,
 });

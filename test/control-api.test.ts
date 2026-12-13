@@ -93,6 +93,30 @@ test("control API initializes, authenticates, queues services and hides variable
     assert.ok(stateText.includes("API_TOKEN"));
     assert.equal(stateText.includes("never-return-this"), false);
 
+    const rpc = { port: 4100, versions: { v1: { getStats: { input: [], output: "number" } } } };
+    const providerResponse = await app.request(jsonRequest("/api/v1/services", {
+      environmentId: environment.id, name: "rpcbot", image: "busybox:1.36", rpc,
+    }, cookie));
+    assert.equal(providerResponse.status, 202);
+    const providerId = ((await providerResponse.json()) as { serviceId: string }).serviceId;
+    const callerResponse = await app.request(jsonRequest("/api/v1/services", {
+      environmentId: environment.id, name: "rpccaller", image: "busybox:1.36",
+      rpcBindings: { BOT: { service: "rpcbot", version: "v1", methods: ["getStats"] } },
+    }, cookie));
+    assert.equal(callerResponse.status, 202);
+    const callerId = ((await callerResponse.json()) as { serviceId: string }).serviceId;
+    const providerOperationId = (store.db.prepare("SELECT id FROM operations WHERE service_id = ? ORDER BY created_at DESC LIMIT 1").get(providerId) as { id: string }).id;
+    const providerOperation = store.getOperation(providerOperationId)!;
+    store.startOperation(providerOperation.id);
+    store.completeOperation(providerOperation, { containerId: "rpcbot", state: "running" });
+    const ordinaryDeploy = await app.request(jsonRequest(`/api/v1/services/${callerId}/deploy`, {
+      image: "busybox:1.37",
+    }, cookie));
+    assert.equal(ordinaryDeploy.status, 202, "an ordinary deploy must retain omitted RPC config");
+    assert.deepEqual(store.state().services.find((item) => item.id === callerId)?.rpcBindings, {
+      BOT: { service: "rpcbot", version: "v1", methods: ["getStats"] },
+    });
+
     const protectedEnvironment = await app.request(
       jsonRequest(
         "/api/v1/environments",

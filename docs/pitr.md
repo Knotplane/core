@@ -43,3 +43,14 @@ the fresh target with the source. Verify the source retains the later row and
 that a failed replay leaves the target masked. The PostgreSQL recovery procedure
 follows the required combination of a base backup and a continuous WAL archive
 described in the [PostgreSQL 16 documentation](https://www.postgresql.org/docs/16/continuous-archiving.html).
+
+`node test/e2e/pitr.mjs` automates that positive-path check only when all of
+the following are explicitly set: `KNOTPLANE_E2E=1`, a loopback
+`KNOTPLANE_E2E_URL`, a dedicated `knotplane-check*` or `knotplane-e2e*` Compose
+project, and `KNOTPLANE_E2E_PASSWORD_FILE` pointing to a regular mode-0600 file
+outside this repository. It creates an isolated project, source Environment,
+and target Environment; it never restores into an existing Environment. Start
+the dedicated stack with `KNOTPLANE_PITR_ENABLED=1` before creating the source
+Resource, then run the check with the same dedicated project name. The test
+uses a baseline row, a row before `targetTime`, and a row after it, and confirms
+the target contains only the first two while the source retains all three.

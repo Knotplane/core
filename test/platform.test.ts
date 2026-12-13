@@ -43,6 +43,19 @@ test("platform groups scope capabilities and bind protected approval input", asy
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("platform action names permit the underscore used by MCP actions", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-platform-action-"));
+  const store = new Store(directory);
+  const app = createApp({ store, agent: { healthy: async () => true } as unknown as AgentClient, reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: store.resources, resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler, publicDir: directory, sessionTtlMs: 60_000 });
+  try {
+    // Authentication is checked after route validation. A 401 proves the
+    // request reached the platform handler instead of being rejected as an
+    // invalid route (the historical behavior for ai_propose).
+    const response = await app.request(post("/api/v1/platform/mcp/ai_propose", {}));
+    assert.equal(response.status, 401);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("expired and deleted groups deny immediately while cleanup retries durably", async () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-platform-groups-"));
   const store = new Store(directory);
@@ -77,7 +90,7 @@ test("expired and deleted groups deny immediately while cleanup retries durably"
     groups.delete(explicit.id);
     assert.equal(groups.get(explicit.id), null);
     assert.equal(groups.authorize(explicitCapability.token, environment.id, explicit.id, "documents.list", "operator"), null);
-    assert.equal(groups.cleanupState(explicit.id).length, 5);
+    assert.equal(groups.cleanupState(explicit.id).length, 6);
 
     groups.noteCleanupAttempt(source.id, "runtime");
     groups.failCleanup(source.id, "runtime", new Error("transient adapter failure"));

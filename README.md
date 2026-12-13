@@ -228,11 +228,44 @@ P1BのRecovery policyはPostgreSQLの暗号化論理backupを5分から7日間�
 operatorが所有する絶対パスのbind mountを設定した場合だけ有効です。PITRは新規作成時に
 `KNOTPLANE_PITR_ENABLED=1` を指定したPostgreSQL Resourceだけで利用します。詳細は
 [recovery](docs/recovery.md)、[PITR](docs/pitr.md)、[platform](docs/platform.md)、
-[runtime](docs/runtime.md)を参照してください。
+[runtime](docs/runtime.md)、[P1B–P2の境界](docs/through-p2.md)、
+[Service Binding RPC](docs/service-rpc.md)を参照してください。
 
 P2Dのreplicaとscale-to-zeroは公開されたstateless Web serviceに限ります。DB、Queue consumer、Bot、
 WebSocket、shared volumeには適用できません。単一DockerホストのためHA、複数node/region、自動再配置、
 外部Providerのdelivery保証はありません。
+
+## Service Binding RPC
+
+RPCは既存のPrivate Networkを分ける機能ではありません。同じEnvironmentの `web` または `bot`
+サービスが、明示したバージョン・メソッドだけを公開し、同じEnvironmentの呼び出し元が名前付き
+Client Bindingとして受け取る機能です。通常の `services.ALIAS.fetch()`、Private URL、resource
+Bindingはそのまま使えます。
+
+Canvasでは対象サービスの **RPC** タブで公開契約を作り、呼び出し元側でサービス・版・alias・
+必要なメソッドを選びます。IP、内部URL、資格情報、任意のJSONを入力する必要はありません。変更は
+必ずChangeとして作られ、保護環境では承認後に適用されます。通常のサービス編集、HTTP Binding編集、
+再デプロイは既存のRPC契約とClient Bindingを保持します。
+
+契約は `rpc: {port, versions}` と `rpcBindings` で設定できます。CLIでは
+`knotplane rpc plan <service> --environment <environment> --data <json>`、利用状況は
+`knotplane rpc usage <service> --environment <environment>` を使います。SDKの生成結果は選んだ
+alias とメソッドだけを型付きClientとして公開します。入力/出力スキーマ、10–30000ms timeout、
+1–100 concurrency、更新系のidempotency、routingの宣言が検証されます。更新系broadcast、
+互換性を壊すメソッド変更、利用中version/providerの削除、同名Binding衝突、環境をまたぐ参照は拒否
+されます。
+
+RPCの短期認可と監査はreceiverで検証されます。利用状況はcaller/target/version/method/outcome/
+count/durationだけを集計し、request body、response body、token、secretは記録・表示しません。
+サービス認可はエンドユーザーの業務権限を保証しないため、GuildやDocument等へのアクセス権はアプリ側で
+引き続き検証してください。詳細な手順と境界は[Service Binding RPC](docs/service-rpc.md)にあります。
+
+## 外部検証の範囲
+
+外部実証は、テスト用GitHubリポジトリへの自動push、Draft PR Previewと閉鎖、Cloudflareの一時DNS/
+HTTPS、Ethereal SMTP/IMAPに限ります。独自DNS/ACME、実際の受信者へのメール、本番ホストでの
+運用、オフホスト災害復旧は今回検証していません。これらを実運用の保証として扱わず、別途の運用確認と
+復旧訓練を行ってください。
 
 ## P0 の範囲
 

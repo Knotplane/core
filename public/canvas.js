@@ -15,9 +15,10 @@
     if (type === "postgresql") return '<svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5.2" rx="6.6" ry="2.7"/><path d="M5.4 5.2v6.7c0 1.5 3 2.7 6.6 2.7s6.6-1.2 6.6-2.7V5.2M5.4 11.9v6.7c0 1.5 3 2.7 6.6 2.7s6.6-1.2 6.6-2.7v-6.7"/></svg>';
     if (type === "valkey" || type === "redis") return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3.4 8 4.4v8.4L12 20.6l-8-4.4V7.8l8-4.4Z"/><path d="m7.7 9.8 4.3 2.4 4.3-2.4M12 12.2v5"/></svg>';
     if (type === "bot") return '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="7" width="14" height="11" rx="3"/><path d="M12 3.5V7M8.5 12h.01M15.5 12h.01M9 15h6"/></svg>';
-    return '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M8 10.5h8M8 14h5"/></svg>';
+    if (item.domains?.length) return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><path d="M4.5 12h15M12 4.5c2.2 2.1 3.2 4.6 3.2 7.5S14.2 17.4 12 19.5c-2.2-2.1-3.2-4.6-3.2-7.5S9.8 6.6 12 4.5Z"/></svg>';
+    return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5-5 7 5 7M15 5l5 7-5 7M13.5 4 10.5 20"/></svg>';
   };
-  const resourceLabel = (item) => item.type === "postgresql" ? "PostgreSQL" : item.type === "valkey" ? "Valkey" : item.type || "Resource";
+  const resourceLabel = (item) => item.type === "postgresql" ? "PostgreSQL" : item.type === "valkey" ? "Redis互換（Valkey）" : item.type || "Resource";
   const serviceLabel = (item) => item.kind === "bot" ? "Worker" : item.kind === "web" ? "Web service" : item.kind || "Service";
   const stateLabel = (item) => ({ running: "Running", ready: "Ready", active: "Active", pending: "Deploying", failed: "Failed", stopped: "Stopped" })[item.state] || item.state || "Ready";
 
@@ -25,12 +26,13 @@
     const graph = {
       environmentId: null, ignoreClickUntil: 0,
       services: [], resources: [], selectedId: null, connectFromId: null, draftedIds: [], sourceEnvironmentId: null,
-      scale: 1, x: 0, y: 0, positions: new Map(), dragging: null, panning: null, connecting: null, history: [], future: [], raf: 0,
+      scale: 1, x: 0, y: 0, positions: new Map(), dragging: null, panning: null, connecting: null, history: [], future: [], raf: 0, painted: false, topology: "", layoutMode: null,
     };
     root.classList.add("knotplane-canvas");
     root.replaceChildren();
     const scene = document.createElement("div"); scene.className = "kp-canvas-scene";
-    const lines = svg("svg", { id: "graph-lines", "aria-hidden": "true" });
+    const groups = document.createElement("div"); groups.className = "kp-canvas-groups";
+    const lines = svg("svg", { id: "graph-lines", role: "group", "aria-label": "サービス間の接続" });
     const nodes = document.createElement("div"); nodes.id = "graph-nodes"; nodes.className = "kp-canvas-nodes";
     const empty = document.createElement("div"); empty.className = "kp-canvas-empty";
     const emptyTitle = document.createElement("strong"); emptyTitle.textContent = "最初のサービスを置く";
@@ -38,17 +40,21 @@
     const emptyButton = document.createElement("button"); emptyButton.type = "button"; emptyButton.className = "kp-empty-button"; emptyButton.textContent = "＋ 作成";
     emptyButton.addEventListener("click", () => callbacks.onCreate?.(canvasPoint(root.clientWidth / 2, root.clientHeight / 2)));
     empty.append(emptyTitle, emptyCopy, emptyButton);
-    scene.append(lines, nodes); root.append(scene, empty);
+    scene.append(groups, lines, nodes); root.append(scene, empty);
     const controls = document.createElement("div"); controls.className = "kp-canvas-controls";
     const control = (label, action, title, iconMarkup) => { const button = document.createElement("button"); button.type = "button"; button.innerHTML = iconMarkup || label; button.title = title; button.setAttribute("aria-label", title); button.addEventListener("click", action); controls.append(button); return button; };
     control("−", () => zoomBy(.84), "縮小");
     const zoomText = document.createElement("output"); zoomText.className = "kp-canvas-zoom"; controls.append(zoomText);
     control("＋", () => zoomBy(1.19), "拡大");
     control("", fit, "全体を表示", '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2.5 6V2.5H6M12 2.5h3.5V6M15.5 12v3.5H12M6 15.5H2.5V12"/></svg>');
-    control("", arrange, "整列", '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3 4.5h12M3 9h12M3 13.5h12"/><circle cx="5" cy="4.5" r="1"/><circle cx="10" cy="9" r="1"/><circle cx="13" cy="13.5" r="1"/></svg>');
+    control("", () => applyHistory(graph.history, graph.future), "元に戻す", '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="M7 5 3.5 8.5 7 12M4 8.5h6.1a4.1 4.1 0 1 1 0 8.2"/></svg>');
+    control("", () => applyHistory(graph.future, graph.history), "やり直す", '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="m11 5 3.5 3.5-3.5 3.5M14 8.5H7.9a4.1 4.1 0 1 0 0 8.2"/></svg>');
     root.append(controls);
 
-    const storageKey = () => `knotplane.canvas.v2.${safeKey(graph.environmentId)}`;
+    // v4 is intentionally a fresh saved layout. v2/v3 used wide horizontal cards
+    // and would force the compact Canvas to fit at unreadable zoom levels.
+    const layoutMode = () => root.clientWidth <= 680 ? "mobile" : "desktop";
+    const storageKey = () => `knotplane.canvas.v4.${safeKey(graph.environmentId)}.${graph.layoutMode || layoutMode()}`;
     const all = () => [...graph.services, ...graph.resources];
     const itemFor = (id) => all().find((item) => item.id === id);
     const isResource = (item) => graph.resources.some((candidate) => candidate.id === item.id);
@@ -68,7 +74,10 @@
         return graph.positions.size > 0;
       } catch (_) { return false; /* A corrupt layout should never prevent the project loading. */ }
     };
-    const schedule = () => { cancelAnimationFrame(graph.raf); graph.raf = requestAnimationFrame(paint); };
+    const schedule = () => { cancelAnimationFrame(graph.raf); graph.raf = requestAnimationFrame(() => { graph.raf = 0; paint(); }); };
+    // Browser automation and backgrounded desktop windows may defer animation
+    // frames for seconds. Initial data must not wait for a visual optimization.
+    const paintNow = () => { cancelAnimationFrame(graph.raf); graph.raf = 0; paint(); };
     const transform = () => { scene.style.transform = `translate(${graph.x}px, ${graph.y}px) scale(${graph.scale})`; zoomText.value = `${Math.round(graph.scale * 100)}%`; zoomText.textContent = `${Math.round(graph.scale * 100)}%`; };
     const canvasPoint = (x, y) => ({ x: (x - graph.x) / graph.scale, y: (y - graph.y) / graph.scale });
     const bounds = (id) => {
@@ -79,6 +88,18 @@
     const seedLayout = () => {
       const services = graph.services; const resources = graph.resources;
       if (!services.length && !resources.length) return;
+      if (!graph.positions.size) {
+        const publicServices = services.filter((service) => (service.domains || []).length);
+        const privateServices = services.filter((service) => !publicServices.includes(service));
+        const mobile = root.clientWidth <= 680;
+        const columns = mobile ? 2 : 3, rowGap = mobile ? 108 : 122;
+        const place = (items, y) => { items.forEach((item, index) => graph.positions.set(item.id, { x: mobile ? 18 + (index % columns) * 190 : 92 + (index % columns) * 258, y: y + Math.floor(index / columns) * rowGap })); return Math.max(1, Math.ceil(items.length / columns)); };
+        let nextY = 78;
+        if (publicServices.length) nextY += place(publicServices, nextY) * rowGap + 22;
+        if (privateServices.length) nextY += place(privateServices, nextY) * rowGap + 22;
+        place(resources, nextY);
+        return;
+      }
       const byName = new Map(services.map((service) => [service.name, service]));
       const outgoing = new Map(services.map((service) => [service.id, Object.values(service.links || {}).map((name) => byName.get(name)?.id).filter(Boolean)]));
       // Tarjan's components keep a mutual reference together without creating
@@ -96,7 +117,7 @@
       components.forEach((_, groupIndex) => levelFor(groupIndex));
       const columns = new Map(); components.forEach((group, groupIndex) => { const level = levels.get(groupIndex); (columns.get(level) || columns.set(level, []).get(level)).push(...group.map((id) => byId(services, id))); });
       const mobile = root.clientWidth <= 680;
-      const columnWidth = 375, cardHeight = mobile ? 88 : 116, verticalGap = mobile ? 20 : 40, centerY = mobile ? 66 : 330;
+      const columnWidth = mobile ? 244 : 262, cardHeight = mobile ? 82 : 94, verticalGap = mobile ? 18 : 26, centerY = mobile ? 58 : 250;
       if (mobile) {
         let y = centerY;
         [...columns.entries()].sort(([a], [b]) => a - b).forEach(([, items]) => items.forEach((item) => { if (!graph.positions.has(item.id)) graph.positions.set(item.id, { x: 52, y: y += cardHeight + verticalGap }); }));
@@ -129,31 +150,42 @@
           const key = [service.id, target.id].sort().join(":");
           if (!seen.has(key)) { seen.add(key); edges.push({ source: service.id, target: target.id, alias, type: "link" }); }
         });
+        Object.entries(service.rpcBindings || {}).forEach(([alias, binding]) => {
+          const target = graph.services.find((item) => item.name === binding?.service);
+          if (!target) return;
+          const key = [service.id, target.id].sort().join(":");
+          if (!seen.has(key)) { seen.add(key); edges.push({ source: service.id, target: target.id, alias, type: "rpc" }); }
+        });
       });
       return edges;
     };
+    const topologyKey = () => JSON.stringify({
+      services: graph.services.map((service) => ({ id: service.id, name: service.name, kind: service.kind, state: service.state, bindings: service.bindings || {}, links: service.links || {}, rpcBindings: service.rpcBindings || {} })).sort((a, b) => String(a.id).localeCompare(String(b.id))),
+      resources: graph.resources.map((resource) => ({ id: resource.id, name: resource.name, type: resource.type, state: resource.state })).sort((a, b) => String(a.id).localeCompare(String(b.id))),
+    });
     const addEdge = (edge) => {
       const a = bounds(edge.source), b = bounds(edge.target); if (!a || !b) return;
       const aRight = a.x + a.width, bRight = b.x + b.width;
       const verticalStack = Math.abs(a.x - b.x) < 24;
       const sourceIsLeft = a.x <= b.x;
-      const x1 = verticalStack ? aRight : (sourceIsLeft ? aRight : a.x), y1 = a.y + a.height / 2;
-      const x2 = verticalStack ? bRight : (sourceIsLeft ? b.x : bRight), y2 = b.y + b.height / 2;
-      const bend = Math.max(74, Math.abs(x2 - x1) * .48);
-      const lane = 66 + (connectionEdges().findIndex((candidate) => candidate.source === edge.source && candidate.target === edge.target && candidate.alias === edge.alias) % 3) * 25;
-      const d = verticalStack
-        ? `M ${x1} ${y1} C ${x1 + lane} ${y1}, ${x2 + lane} ${y2}, ${x2} ${y2}`
-        : `M ${x1} ${y1} C ${x1 + (sourceIsLeft ? bend : -bend)} ${y1}, ${x2 - (sourceIsLeft ? bend : -bend)} ${y2}, ${x2} ${y2}`;
-      const path = svg("path", { d, class: `kp-connection kp-${edge.type}${verticalStack ? " kp-vertical-connection" : ""}` });
-      const hit = svg("path", { d: path.getAttribute("d"), class: "kp-connection-hit", tabindex: "0", role: "button", "aria-label": `${edge.alias} binding` });
-      hit.addEventListener("click", (event) => { event.stopPropagation(); callbacks.onEdge?.(edge.source, edge.target); });
-      hit.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); callbacks.onEdge?.(edge.source, edge.target); } });
-      const socket = (x, y) => svg("circle", { cx: x, cy: y, r: 4.5, class: `kp-connection-socket kp-${edge.type}-socket` });
+      const x1 = verticalStack ? a.x + a.width / 2 : (sourceIsLeft ? aRight : a.x), y1 = verticalStack ? (a.y <= b.y ? a.y + a.height : a.y) : a.y + a.height / 2;
+      const x2 = verticalStack ? b.x + b.width / 2 : (sourceIsLeft ? b.x : bRight), y2 = verticalStack ? (a.y <= b.y ? b.y : b.y + b.height) : b.y + b.height / 2;
+      const laneOffset = 18 + (connectionEdges().findIndex((candidate) => candidate.source === edge.source && candidate.target === edge.target && candidate.alias === edge.alias) % 3) * 7;
+      // Route side-to-side edges in the gap immediately before their target.
+      // This preserves a clear vertical lane even when two bindings share a row.
+      const midX = verticalStack ? x1 + laneOffset : (sourceIsLeft ? b.x - laneOffset : bRight + laneOffset);
+      const midY = verticalStack ? (y1 + y2) / 2 : y1 + (y2 >= y1 ? laneOffset : -laneOffset);
+      const d = verticalStack ? `M ${x1} ${y1} V ${midY} H ${x2} V ${y2}` : `M ${x1} ${y1} H ${midX} V ${y2} H ${x2}`;
+      const path = svg("path", { d, class: `kp-connection kp-${edge.type}${verticalStack ? " kp-vertical-connection" : ""}`, "aria-hidden": "true" });
+      const hit = svg("path", { d: path.getAttribute("d"), class: "kp-connection-hit", tabindex: "0", role: "button", "aria-label": `${edge.alias || "サービス"} の接続を編集` });
+      hit.addEventListener("click", (event) => { event.stopPropagation(); callbacks.onEdge?.(edge.source, edge.target, edge); });
+      hit.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); callbacks.onEdge?.(edge.source, edge.target, edge); } });
+      const socket = (x, y) => svg("circle", { cx: x, cy: y, r: 4.5, class: `kp-connection-socket kp-${edge.type}-socket`, "aria-hidden": "true" });
       lines.append(path, socket(x1, y1), socket(x2, y2), hit);
       if (edge.alias) {
-        const labelX = verticalStack ? x1 + lane : (x1 + x2) / 2, labelY = (y1 + y2) / 2 - (Math.abs(y2 - y1) < 18 ? 11 : 0);
+        const labelX = verticalStack ? midX : (x1 + x2) / 2, labelY = (y1 + y2) / 2 - (Math.abs(y2 - y1) < 18 ? 11 : 0);
         const hidden = verticalStack || String(edge.alias).length > 10 ? " kp-label-long" : "";
-        const label = svg("text", { x: labelX, y: labelY, class: `kp-connection-label kp-${edge.type}-label${hidden}`, "text-anchor": "middle" });
+        const label = svg("text", { x: labelX, y: labelY, class: `kp-connection-label kp-${edge.type}-label${hidden}`, "text-anchor": "middle", "aria-hidden": "true" });
         const title = svg("title"); title.textContent = edge.alias; label.append(title, document.createTextNode(edge.alias));
         lines.append(label);
       }
@@ -165,8 +197,21 @@
       const source = bounds(graph.connecting.sourceId); if (!source) return;
       const sourceX = source.x + source.width, sourceY = source.y + source.height / 2;
       const pointer = graph.connecting.pointer;
-      const preview = svg("path", { d: `M ${sourceX} ${sourceY} C ${sourceX + 72} ${sourceY}, ${pointer.x - 72} ${pointer.y}, ${pointer.x} ${pointer.y}`, class: "kp-connection-preview" });
-      lines.append(preview, svg("circle", { cx: sourceX, cy: sourceY, r: 4.5, class: "kp-connection-preview-socket" }));
+      const preview = svg("path", { d: `M ${sourceX} ${sourceY} C ${sourceX + 72} ${sourceY}, ${pointer.x - 72} ${pointer.y}, ${pointer.x} ${pointer.y}`, class: "kp-connection-preview", "aria-hidden": "true" });
+      lines.append(preview, svg("circle", { cx: sourceX, cy: sourceY, r: 4.5, class: "kp-connection-preview-socket", "aria-hidden": "true" }));
+    };
+    const paintGroups = () => {
+      groups.replaceChildren();
+      const addGroup = (items, label, modifier, minimum = 1) => {
+        const visible = items.filter((item) => graph.positions.has(item.id)); if (visible.length < minimum) return;
+        const cards = visible.map((item) => ({ ...graph.positions.get(item.id), width: root.clientWidth <= 680 ? 150 : 190, height: root.clientWidth <= 680 ? 82 : 94 }));
+        const left = Math.min(...cards.map((card) => card.x)) - 13, top = Math.min(...cards.map((card) => card.y)) - 35;
+        const right = Math.max(...cards.map((card) => card.x + card.width)) + 13, bottom = Math.max(...cards.map((card) => card.y + card.height)) + 13;
+        const group = document.createElement("section"); group.className = `kp-service-group ${modifier}`; group.style.left = `${left}px`; group.style.top = `${top}px`; group.style.width = `${right - left}px`; group.style.height = `${bottom - top}px`;
+        const title = document.createElement("span"); title.textContent = label; group.append(title); groups.append(group);
+      };
+      addGroup(graph.services.filter((service) => (service.domains || []).length), "Public", "kp-public-group", 2);
+      addGroup(graph.resources, "Data", "kp-data-group");
     };
     const paint = () => {
       transform();
@@ -174,25 +219,31 @@
       nodes.replaceChildren(); lines.replaceChildren();
       all().forEach((item) => {
         const resource = isResource(item); const card = document.createElement("button"); card.type = "button";
-        card.className = `node kp-node ${resource ? "resource" : "service"} state-${String(item.state || "unknown").toLowerCase()}${graph.selectedId === item.id ? " selected" : ""}${graph.connectFromId && graph.connectFromId !== item.id ? " connection-target" : ""}`;
+        card.className = `node kp-node ${resource ? "resource" : "service"} ${resource ? `type-${safeKey(item.type)}` : `kind-${safeKey(item.kind)}`} state-${String(item.state || "unknown").toLowerCase()}${graph.selectedId === item.id ? " selected" : ""}${graph.connectFromId && graph.connectFromId !== item.id ? " connection-target" : ""}`;
         card.dataset.id = item.id; card.style.left = `${graph.positions.get(item.id)?.x || 0}px`; card.style.top = `${graph.positions.get(item.id)?.y || 0}px`;
         card.setAttribute("aria-label", `${item.name} ${resource ? resourceLabel(item) : serviceLabel(item)}`);
         const handleIn = document.createElement("span"); handleIn.className = "kp-handle kp-handle-in"; handleIn.dataset.handle = "in"; handleIn.title = "接続";
         const handleOut = document.createElement("span"); handleOut.className = "kp-handle kp-handle-out"; handleOut.dataset.handle = "out"; handleOut.title = "接続";
         const iconBox = document.createElement("span"); iconBox.className = "kp-node-icon"; iconBox.innerHTML = icon(item, resource);
+        const body = document.createElement("span"); body.className = "kp-node-body";
         const copy = document.createElement("span"); copy.className = "kp-node-copy";
         const name = document.createElement("strong"); name.textContent = item.name;
-        const detail = document.createElement("small"); detail.textContent = resource ? resourceLabel(item) : (item.domains || [])[0] || serviceLabel(item);
-        const bottom = document.createElement("em"); bottom.textContent = `${stateLabel(item)} · ${resource ? "managed" : (item.git ? "Git" : ((item.domains || []).length ? "public" : "private"))}`;
-        copy.append(name, detail, bottom);
-        card.append(handleIn, iconBox, copy, handleOut);
+        const detail = document.createElement("small"); const fullDetail = resource ? resourceLabel(item) : (item.domains || [])[0] || serviceLabel(item); detail.textContent = resource && item.type === "valkey" && root.clientWidth <= 680 ? "Valkey · Redis互換" : fullDetail; detail.title = fullDetail;
+        copy.append(name, detail);
+        body.append(iconBox, copy);
+        const footer = document.createElement("span"); footer.className = "kp-node-footer";
+        const state = document.createElement("em"); state.textContent = stateLabel(item);
+        footer.append(state);
+        if (resource) { const volume = document.createElement("small"); const volumeIcon = svg("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" }); volumeIcon.append(svg("path", { d: "M3 4.5h10v7H3zM3 6.5h10M5.2 9.5h.1M7.5 9.5h3" })); volume.append(volumeIcon, document.createTextNode(item.volumeName || `${item.name}-volume`)); footer.append(volume); }
+        card.append(handleIn, body, footer, handleOut);
         card.addEventListener("click", (event) => { if (graph.dragging || graph.panning || performance.now() < graph.ignoreClickUntil) return; event.stopPropagation(); if (graph.connecting || graph.connectFromId) finishConnect(item.id); else callbacks.onSelect?.(graph.selectedId === item.id ? null : item.id); });
         card.addEventListener("pointerdown", beginNodePointer);
         [handleIn, handleOut].forEach((handle) => handle.addEventListener("pointerdown", (event) => beginConnect(event, item.id)));
         nodes.append(card);
       });
-      paintLines();
-      nodes.style.width = "1120px"; nodes.style.height = `${Math.max(540, ...[...graph.positions.values()].map((position) => position.y + 150))}px`;
+      paintGroups(); paintLines();
+      nodes.style.width = "1280px"; nodes.style.height = `${Math.max(540, ...[...graph.positions.values()].map((position) => position.y + 130))}px`;
+      graph.painted = true;
     };
     function finishConnect(targetId) {
       const sourceId = graph.connecting?.sourceId || graph.connectFromId; graph.connecting = null;
@@ -235,20 +286,33 @@
       const positions = [...graph.positions.entries()].map(([id, position]) => ({ ...position, box: bounds(id) || { width: 238, height: 102 } }));
       const left = Math.min(...positions.map((position) => position.x)), top = Math.min(...positions.map((position) => position.y));
       const right = Math.max(...positions.map((position) => position.x + position.box.width)), bottom = Math.max(...positions.map((position) => position.y + position.box.height));
-      const padding = 72; graph.scale = clamp(Math.min((root.clientWidth - padding) / Math.max(1, right - left), (root.clientHeight - padding) / Math.max(1, bottom - top)), .45, 1);
-      graph.x = (root.clientWidth - (right - left) * graph.scale) / 2 - left * graph.scale; graph.y = (root.clientHeight - (bottom - top) * graph.scale) / 2 - top * graph.scale; persist(); schedule();
+      const padding = root.clientWidth <= 680 ? 48 : 82; graph.scale = clamp(Math.min((root.clientWidth - padding) / Math.max(1, right - left), (root.clientHeight - padding) / Math.max(1, bottom - top)), .45, 1);
+      graph.x = (root.clientWidth - (right - left) * graph.scale) / 2 - left * graph.scale; graph.y = (root.clientHeight - (bottom - top) * graph.scale) / 2 - top * graph.scale; persist(); transform(); paintGroups(); paintLines();
     }
     function arrange() { pushHistory(); graph.positions.clear(); seedLayout(); graph.scale = 1; graph.x = 0; graph.y = 0; persist(); schedule(); requestAnimationFrame(fit); }
     function update(next = {}) {
       const environmentChanged = next.environmentId !== undefined && next.environmentId !== graph.environmentId;
+      const firstPaint = !graph.painted;
       Object.assign(graph, next);
       if (graph.dragging || graph.panning) return;
-      const restored = environmentChanged ? restore() : true;
-      if (environmentChanged) { graph.history = []; graph.future = []; }
-      seedLayout(); schedule();
-      if (environmentChanged && !restored) requestAnimationFrame(fit);
+      const nextLayoutMode = layoutMode(); const layoutChanged = nextLayoutMode !== graph.layoutMode;
+      if (layoutChanged) graph.layoutMode = nextLayoutMode;
+      const restored = environmentChanged || layoutChanged ? restore() : true;
+      if (environmentChanged || layoutChanged) { graph.history = []; graph.future = []; }
+      seedLayout();
+      const nextTopology = topologyKey();
+      const compositionChanged = nextTopology !== graph.topology;
+      graph.topology = nextTopology;
+      if (!graph.painted || environmentChanged || layoutChanged || compositionChanged) {
+        paintNow();
+        if (firstPaint || ((environmentChanged || layoutChanged) && !restored)) fit();
+        return;
+      }
+      schedule();
     }
     root.addEventListener("pointerdown", beginPan);
+    let resizeFrame = 0;
+    window.addEventListener("resize", () => { if (layoutMode() === graph.layoutMode) return; cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(() => update({})); });
     root.addEventListener("dblclick", (event) => { if (event.target.closest(".kp-node, button")) return; const rect = root.getBoundingClientRect(); callbacks.onCreate?.(canvasPoint(event.clientX - rect.left, event.clientY - rect.top)); });
     root.addEventListener("contextmenu", (event) => { if (event.target.closest(".kp-node")) return; event.preventDefault(); const rect = root.getBoundingClientRect(); callbacks.onCreate?.(canvasPoint(event.clientX - rect.left, event.clientY - rect.top)); });
     root.addEventListener("wheel", (event) => { if (!event.ctrlKey && !event.metaKey) return; event.preventDefault(); const rect = root.getBoundingClientRect(); zoomBy(event.deltaY < 0 ? 1.1 : .9, { x: event.clientX - rect.left, y: event.clientY - rect.top }); }, { passive: false });

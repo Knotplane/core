@@ -13,6 +13,7 @@ const modules: Record<string, string> = {
   queues: "automation", cron: "automation", mail: "automation", actors: "automation", workflows: "automation", templates: "automation",
   policies: "recovery", pitr: "recovery", alerts: "recovery",
   workers: "runtime", sessions: "runtime", functions: "runtime", usage: "runtime", bindings: "runtime",
+  "app-tools": "app-tools",
   scale: "scaling", plugins: "extensions", mcp: "extensions",
 };
 const readActions = new Set(["list", "get", "status", "logs", "listRecords", "getRow", "usage", "inspect"]);
@@ -30,7 +31,7 @@ export class Platform {
   }
   async executeOwner(domain: string, action: string, input: Record<string, unknown>): Promise<unknown> {
     const context = this.ownerContext(input);
-    if (context.protected && !readActions.has(action)) {
+    if (context.protected && !this.isReadAction(domain, action)) {
       const approval = input.approval;
       if (!approval || typeof approval !== "object" || Array.isArray(approval)) throw new ApprovalRequired(this.plan(context.context, domain, action, input));
       const verified = this.approve(context.context, domain, action, approval as Record<string, unknown>);
@@ -43,7 +44,7 @@ export class Platform {
     const groupId = typeof input.groupId === "string" ? input.groupId : "";
     const audience = typeof input.audience === "string" ? input.audience : undefined;
     const environment = this.groups.assertActiveEnvironment(environmentId);
-    if (environment.protected && !readActions.has(action)) throw new Error("Capability writes to protected environments require owner approval");
+    if (environment.protected && !this.isReadAction(domain, action)) throw new Error("Capability writes to protected environments require owner approval");
     const grant = this.groups.authorize(token, environmentId, groupId, domain + "." + action, audience);
     if (!grant) throw new Error("Capability is invalid, expired, revoked, or out of scope");
     return this.dispatch({ ...this.deps, environmentId, projectId: environment.projectId, groupId, owner: false }, domain, action, input);
@@ -73,14 +74,29 @@ export class Platform {
       const target = runtime.prepareBindingInvocation(context, bindingId, input.input);
       return this.dispatch(context, target.domain, target.action, target.input);
     }
+    if (domain === "app-tools" && action === "invoke") {
+      const tools = await import("./app-tools.ts");
+      const target = tools.prepareInvocation(context, input);
+      return { tool: target.tool, result: await this.dispatch(context, target.domain, target.action, target.input) };
+    }
     const name = modules[domain];
     if (!name) throw new Error("Unsupported platform domain");
     const result = await (await this.module(name)).execute(context, domain, action, input);
     const target = domain === "workers" && action === "run" ? this.workerBindingTarget(result) : null;
+    const appTool = domain === "workers" && action === "run" ? await this.workerAppToolTarget(context, input, result) : null;
+    if (target && appTool) throw new Error("A runtime worker may request only one binding or application tool");
     if (target) {
       return { ...(result as Record<string, unknown>), bindingResult: await this.dispatch(context, target.domain, target.action, target.input) };
     }
+    if (appTool) return { ...(result as Record<string, unknown>), appToolResult: { tool: appTool.tool, result: await this.dispatch(context, appTool.domain, appTool.action, appTool.input) } };
     return result;
+  }
+  private isReadAction(domain: string, action: string): boolean {
+    return readActions.has(action) || (domain === "app-tools" && action === "invoke");
+  }
+  private async workerAppToolTarget(context: PlatformContext, input: Record<string, unknown>, result: unknown) {
+    if (typeof input.workerId !== "string") return null;
+    return (await import("./app-tools.ts")).prepareWorkerInvocation(context, input.workerId, result);
   }
   private async groupsAction(context: PlatformContext, action: string, input: Record<string, unknown>): Promise<unknown> {
     if (!context.owner) throw new Error("Group administration requires an owner session");

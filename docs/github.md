@@ -11,8 +11,52 @@ closes.
 Create an authenticated connection with the service ID, GitHub repository ID,
 the deployment branch, and a fresh webhook secret. The service must already
 use an `https://github.com/OWNER/REPOSITORY.git` source. This endpoint accepts
-the standard GitHub HTTPS URL. Private repository checkout credentials are a
-separate GitHub App phase and are not part of this local webhook integration.
+the standard GitHub HTTPS URL.
+
+## Private repository archive mirror
+
+Private GitHub builds can use an opt-in, deployment-local archive mirror. The
+host operator prepares an archive from a local private clone, then the Agent
+uploads that archive to Docker's ordinary build endpoint. Docker receives no
+GitHub URL, SSH key, token, credential helper, or mounted checkout.
+
+Enable the Agent-only mount with Compose's optional file. The host directory
+must be an absolute directory owned by the operator and must not be writable by
+the Agent container.
+
+```sh
+export KNOTPLANE_PRIVATE_GIT_HOST_DIRECTORY=/srv/knotplane/private-git
+export KNOTPLANE_PRIVATE_GIT_REPOSITORIES=owner/private-repository
+docker compose -f compose.yaml -f compose.git-mirror.yaml up -d --build
+```
+
+For each deployment, prepare the exact commit named by GitHub's signed event.
+The helper confirms the local clone's `origin`, confirms that the supplied value
+resolves to the same full 40-character commit SHA, and writes the archive
+atomically. It reads no credentials and it does not send anything to GitHub.
+
+```sh
+node scripts/prepare-private-git-archive.mjs \
+  --source /srv/git/private-repository \
+  --mirror-root /srv/knotplane/private-git \
+  --repository owner/private-repository \
+  --commit 0123456789abcdef0123456789abcdef01234567 \
+  --subdirectory apps/web
+```
+
+The resulting file is
+`/private-git/owner/private-repository/COMMIT/apps/web.tar` inside the Agent.
+For a repository-root build it is `__root__.tar` below the commit directory.
+Only an exact allowlisted GitHub `owner/repository`, a full immutable SHA, a
+validated subdirectory, a regular size-bounded tar file, and safe regular tar
+entries are accepted. Symlinks, special tar entries, path traversal, redirects,
+and a missing archive are rejected. A configured private repository with a
+branch name or abbreviated SHA is rejected rather than falling back to a remote
+Docker Git build.
+
+This is an operator-side credential boundary. The archive mirror does not yet
+install a GitHub App, create webhooks, or fetch commits by itself. Those remain
+separate GitHub integration work.
 
 ```http
 POST /api/v1/git/connections

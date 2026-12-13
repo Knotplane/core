@@ -340,3 +340,198 @@
     padding: 7px 9px;
   }
 }
+
+/* RPC inspector and dialogs: keep the contract, caller and activity concerns compact. */
+#inspector .rpc-tab {
+  display: grid;
+  gap: 18px;
+}
+#inspector .rpc-intro {
+  margin: 0;
+  color: #aaaab6;
+  font-size: 12px;
+  line-height: 1.65;
+}
+#inspector .rpc-section {
+  min-width: 0;
+  padding-top: 16px;
+  border-top: 1px solid #30303a;
+}
+#inspector .rpc-section-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+#inspector .rpc-section-heading > div {
+  min-width: 0;
+}
+#inspector .rpc-section-heading h3 {
+  margin: 2px 0 0;
+  color: #f2f2f6;
+  font-size: 13px;
+}
+#inspector .rpc-section-label {
+  margin: 0;
+  color: #928aff;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: .12em;
+}
+#inspector .rpc-section-heading .button,
+#inspector .rpc-section-heading .tiny {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding-inline: 9px;
+}
+#inspector .rpc-empty {
+  margin: 0;
+  color: #a7a7b4;
+  font-size: 11px;
+  line-height: 1.55;
+}
+#inspector .rpc-error {
+  color: #ffa0ae;
+}
+#inspector .rpc-binding-list,
+#inspector .rpc-contract-list,
+#inspector .rpc-usage-table {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+}
+#inspector .rpc-binding-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 7px;
+  min-width: 0;
+}
+#inspector .rpc-binding-target {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  padding: 9px 10px;
+  border: 1px solid #353543;
+  border-radius: 7px;
+  color: #e9e9f0;
+  background: #22222c;
+  text-align: left;
+}
+#inspector .rpc-binding-target:hover {
+  border-color: #5b5791;
+  background: #292936;
+}
+#inspector .rpc-binding-target strong,
+#inspector .rpc-binding-target span,
+#inspector .rpc-binding-target small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#inspector .rpc-binding-target strong {
+  color: #f3f3f8;
+  font-size: 11px;
+}
+#inspector .rpc-binding-target span,
+#inspector .rpc-binding-target small {
+  color: #aaaabc;
+  font-size: 10px;
+}
+#inspector .rpc-binding-target small {
+  color: #9089e7;
+}
+#inspector .rpc-binding-remove {
+  align-self: stretch;
+  min-height: 0;
+  color: #e8a4b1;
+}
+#inspector .rpc-contract-card,
+#inspector .rpc-usage-table > div {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  padding: 9px 10px;
+  border: 1px solid #353543;
+  border-radius: 7px;
+  background: #202029;
+}
+#inspector .rpc-contract-card strong,
+#inspector .rpc-usage-table strong {
+  color: #f1f1f6;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+#inspector .rpc-contract-card small,
+#inspector .rpc-usage-table span,
+#inspector .rpc-usage-table small {
+  color: #aaaabc;
+  font-size: 10px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+#inspector .rpc-contract-card span {
+  color: #cac8ff;
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+.modal .rpc-modal-heading {
+  margin: 23px 0 9px;
+  color: #f3f3f7;
+  font-size: 13px;
+}
+.modal .rpc-method-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.modal .rpc-method-row > div:first-child {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+.modal .rpc-method-row strong,
+.modal .rpc-method-row small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.modal .rpc-method-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 5px;
+}
+.modal .rpc-method-actions .tiny {
+  justify-self: auto;
+  margin-top: 0;
+}
+.modal #rpc-method-options {
+  display: grid;
+  gap: 8px;
+}
+.modal #rpc-method-options .check {
+  align-items: flex-start;
+  min-width: 0;
+  line-height: 1.4;
+}
+.modal #rpc-method-options .check span {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 420px) {
+  #inspector .rpc-section-heading {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  #inspector .rpc-section-heading .button,
+  #inspector .rpc-section-heading .tiny {
+    align-self: flex-start;
+  }
+  .modal .rpc-method-row {
+    align-items: stretch;
+    grid-template-columns: 1fr;
+  }
+  .modal .rpc-method-actions {
+    justify-content: flex-start;
+  }
+}

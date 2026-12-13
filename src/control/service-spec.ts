@@ -1,4 +1,5 @@
 import type { ServiceSpec } from "./types.ts";
+import { rpcBindings, rpcContract } from "./rpc-contract.ts";
 import {
   validateP0GitRef,
   validateP0GitUrl,
@@ -39,7 +40,12 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   const variables = objectOfStrings(body.variables, 100, 8_192);
   const bindings = objectOfStrings(body.bindings, 100, logicalBindings ? 63 : 36);
   const links = body.links === undefined ? undefined : objectOfStrings(body.links, 100, 63);
-  if (!variables || !bindings || links === null || "KNOTPLANE_BINDINGS" in variables || "KNOTPLANE_BINDINGS" in bindings || (links && "KNOTPLANE_BINDINGS" in links) || Object.keys(bindings).some((name) => name in variables || Boolean(links && name in links)) || Object.keys(links ?? {}).some((name) => name in variables)) return null;
+  const rpc = body.rpc === undefined ? undefined : rpcContract(body.rpc, kind, port as number | undefined);
+  const configuredRpcBindings = body.rpcBindings === undefined ? undefined : rpcBindings(body.rpcBindings);
+  if (!variables || !bindings || links === null || (body.rpc !== undefined && !rpc) || (body.rpcBindings !== undefined && !configuredRpcBindings) ||
+    ["KNOTPLANE_BINDINGS", "KNOTPLANE_RPC"].some((name) => name in variables || name in bindings || Boolean(links && name in links) || Boolean(configuredRpcBindings && name in configuredRpcBindings)) ||
+    Object.keys(bindings).some((name) => name in variables || Boolean(links && name in links) || Boolean(configuredRpcBindings && name in configuredRpcBindings)) ||
+    Object.keys(links ?? {}).some((name) => name in variables || Boolean(configuredRpcBindings && name in configuredRpcBindings))) return null;
   const validBinding = logicalBindings ? /^[a-z][a-z0-9-]{0,62}$/ : /^[0-9a-f-]{36}$/;
   if (Object.values(bindings).some((id) => !validBinding.test(id))) return null;
   if (links && Object.values(links).some((service) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(service))) return null;
@@ -55,7 +61,7 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   if (typeof limitsInput.cpu === "number") limits.cpu = limitsInput.cpu;
   if (typeof limitsInput.memoryMB === "number") limits.memoryMB = limitsInput.memoryMB;
   if (typeof limitsInput.pids === "number") limits.pids = limitsInput.pids;
-  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, variables, bindings, ...(links === undefined ? {} : { links }), ...(preDeploy === undefined ? {} : { preDeploy }), limits };
+  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, variables, bindings, ...(links === undefined ? {} : { links }), ...(preDeploy === undefined ? {} : { preDeploy }), ...(rpc ? { rpc } : {}), ...(configuredRpcBindings ? { rpcBindings: configuredRpcBindings } : {}), limits };
 }
 
 /** Validates an argv declaration without permitting a shell expression. */

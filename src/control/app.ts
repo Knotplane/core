@@ -2,9 +2,11 @@ import { Hono } from "hono";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  expirePasskeyChallengeCookie,
   expireSessionCookie,
   hashPassword,
   parseCookies,
+  passkeyChallengeCookie,
   sessionCookie,
   verifyPassword,
 } from "./auth.ts";
@@ -19,6 +21,8 @@ import { Changes } from "./changes.ts";
 import { GitHub } from "./github.ts";
 import { Backups } from "./backups.ts";
 import { ApprovalRequired, Platform } from "./platform.ts";
+import { collectRpcUsage, rpcUsage } from "./rpc-runtime.ts";
+import { PasskeyError, PasskeyManager } from "./passkeys.ts";
 
 interface AppDependencies {
   store: Store;
@@ -32,6 +36,7 @@ interface AppDependencies {
   github?: GitHub;
   backups?: Backups;
   platform?: Platform;
+  passkeys?: PasskeyManager | null;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
@@ -67,12 +72,34 @@ async function jsonBody(
     return null;
   }
 }
+async function passkeyJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  const contentType = request.headers.get("content-type") ?? "";
+  const length = Number.parseInt(request.headers.get("content-length") ?? "0", 10);
+  if (!contentType.toLowerCase().startsWith("application/json") || (Number.isFinite(length) && length > 128 * 1024)) return null;
+  try {
+    const text = await request.text();
+    if (Buffer.byteLength(text, "utf8") > 128 * 1024) return null;
+    const body = JSON.parse(text);
+    return body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
+  } catch { return null; }
+}
 function requestOrigin(request: Request): string {
   return new URL(request.url).origin;
 }
 function sameOrigin(request: Request): boolean {
   const origin = request.headers.get("origin");
   return !origin || origin === requestOrigin(request);
+}
+function samePasskeyOrigin(request: Request, passkeys: PasskeyManager | null): boolean {
+  return Boolean(passkeys && request.headers.get("origin") === passkeys.config.origin);
+}
+/**
+ * Never infer HTTPS from a forwarded header. A configured WebAuthn origin has
+ * already been validated at boot and represents the browser-facing origin when
+ * TLS is terminated by a reverse proxy; direct HTTPS remains secure as well.
+ */
+function secureCookie(request: Request, passkeys: PasskeyManager | null): boolean {
+  return new URL(request.url).protocol === "https:" || passkeys?.config.origin.startsWith("https://") === true;
 }
 function limited(request: Request): boolean {
   const ip = "local";
@@ -142,12 +169,15 @@ export function createApp(dependencies: AppDependencies): Hono {
   const github = dependencies.github ?? new GitHub(store, changes);
   const backups = dependencies.backups ?? new Backups(store, resources, agent);
   const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
+  const passkeys = dependencies.passkeys ?? null;
   const app = new Hono();
 
   app.get(
     "/",
     () => asset(publicDir, "index.html", "text/html; charset=utf-8"),
   );
+  app.get("/passkey.js", () => asset(publicDir, "passkey.js", "text/javascript; charset=utf-8"));
+  app.get("/passkey.css", () => asset(publicDir, "passkey.css", "text/css; charset=utf-8"));
   app.get(
     "/app.js",
     () => asset(publicDir, "app.js", "text/javascript; charset=utf-8"),
@@ -171,6 +201,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     context.json({
       initialized: store.initialized(),
       authenticated: store.validSession(sessionId(context.req.raw)),
+      passkeysAvailable: Boolean(passkeys),
     }));
   app.post("/api/v1/setup", async (context) => {
     if (!sameOrigin(context.req.raw)) {
@@ -194,7 +225,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     const session = store.createSession(ownerId, sessionTtlMs);
     context.header(
       "set-cookie",
-      sessionCookie(session, new URL(context.req.url).protocol === "https:"),
+      sessionCookie(session, secureCookie(context.req.raw, passkeys)),
     );
     return context.json({ initialized: true }, 201);
   });
@@ -212,7 +243,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     const session = store.createSession(owner.id, sessionTtlMs);
     context.header(
       "set-cookie",
-      sessionCookie(session, new URL(context.req.url).protocol === "https:"),
+      sessionCookie(session, secureCookie(context.req.raw, passkeys)),
     );
     return context.json({ authenticated: true });
   });
@@ -221,8 +252,87 @@ export function createApp(dependencies: AppDependencies): Hono {
       return error("Cross-origin request rejected", 403);
     }
     store.removeSession(sessionId(context.req.raw));
-    context.header("set-cookie", expireSessionCookie());
+    context.header("set-cookie", expireSessionCookie(secureCookie(context.req.raw, passkeys)));
     return context.body(null, 204);
+  });
+  app.get("/api/v1/passkeys", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!passkeys) return error("Passkeys are not configured", 503);
+    const owner = store.owner();
+    if (!owner) return error("Authentication required", 401);
+    return context.json({ passkeys: passkeys.list(owner.id) });
+  });
+  app.post("/api/v1/passkeys/registration/options", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!samePasskeyOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    if (!passkeys) return error("Passkeys are not configured", 503);
+    const body = await passkeyJsonBody(context.req.raw);
+    if (!body) return error("A valid JSON request body is required", 413);
+    const owner = store.owner();
+    if (!owner || typeof body.password !== "string" || !(await verifyPassword(body.password, owner.passwordHash))) return error("Password confirmation failed", 401);
+    try {
+      const ceremony = await passkeys.registrationOptions(owner.id, sessionId(context.req.raw)!, body.name);
+      return context.json({ publicKey: ceremony.options });
+    } catch (failure) {
+      return error(failure instanceof PasskeyError ? failure.message : "Passkey registration failed", 400);
+    }
+  });
+  app.post("/api/v1/passkeys/registration/verify", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!samePasskeyOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    if (!passkeys) return error("Passkeys are not configured", 503);
+    const body = await passkeyJsonBody(context.req.raw);
+    if (!body || !body.response) return error("A valid passkey response is required", 400);
+    const owner = store.owner();
+    if (!owner) return error("Authentication required", 401);
+    try {
+      await passkeys.verifyRegistration(owner.id, sessionId(context.req.raw)!, body.response, body.name);
+      return context.json({ registered: true }, 201);
+    } catch { return error("Passkey registration failed", 400); }
+  });
+  app.post("/api/v1/passkeys/authentication/options", async (context) => {
+    if (!samePasskeyOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    if (!passkeys) return error("Passkeys are not configured", 503);
+    const body = await passkeyJsonBody(context.req.raw);
+    if (!body) return error("A valid JSON request body is required", 413);
+    if (limited(context.req.raw)) return error("Too many authentication attempts", 429);
+    try {
+      const ceremony = await passkeys.authenticationOptions();
+      context.header("set-cookie", passkeyChallengeCookie(ceremony.challengeId, ceremony.browserToken, secureCookie(context.req.raw, passkeys)));
+      return context.json({ publicKey: ceremony.options });
+    } catch { return error("Passkey authentication unavailable", 401); }
+  });
+  app.post("/api/v1/passkeys/authentication/verify", async (context) => {
+    if (!samePasskeyOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    if (!passkeys) return error("Passkeys are not configured", 503);
+    const body = await passkeyJsonBody(context.req.raw);
+    if (!body || !body.response) return error("Passkey authentication failed", 401);
+    if (limited(context.req.raw)) return error("Too many authentication attempts", 429);
+    try {
+      const userId = await passkeys.verifyAuthentication(parseCookies(context.req.header("cookie")).kp_passkey_challenge, body.response);
+      const session = store.createSession(userId, sessionTtlMs);
+      const secure = secureCookie(context.req.raw, passkeys);
+      context.header("set-cookie", sessionCookie(session, secure));
+      context.header("set-cookie", expirePasskeyChallengeCookie(secure), { append: true });
+      return context.json({ authenticated: true });
+    } catch {
+      context.header("set-cookie", expirePasskeyChallengeCookie(secureCookie(context.req.raw, passkeys)));
+      return context.json({ error: "Passkey authentication failed" }, 401);
+    }
+  });
+  app.delete("/api/v1/passkeys/:id", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!samePasskeyOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    if (!passkeys) return error("Passkeys are not configured", 503);
+    const body = await passkeyJsonBody(context.req.raw);
+    if (!body) return error("A valid JSON request body is required", 413);
+    const owner = store.owner();
+    if (!owner || typeof body.password !== "string" || !(await verifyPassword(body.password, owner.passwordHash))) return error("Password confirmation failed", 401);
+    return passkeys.revoke(owner.id, context.req.param("id")) ? context.body(null, 204) : error("Passkey not found", 404);
   });
   app.get("/api/v1/state", async (context) => {
     const denied = requireAuth(context.req.raw, store);
@@ -240,7 +350,7 @@ export function createApp(dependencies: AppDependencies): Hono {
   });
   app.post("/api/v1/platform/:domain/:action", async (context) => {
     const domain = context.req.param("domain"), action = context.req.param("action");
-    if (!/^[a-z][a-z0-9-]{0,62}$/.test(domain) || !/^[a-z][A-Za-z0-9-]{0,62}$/.test(action)) return error("Platform route is invalid", 404);
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(domain) || !/^[a-z][A-Za-z0-9_-]{0,62}$/.test(action)) return error("Platform route is invalid", 404);
     const body = await jsonBody(context.req.raw);
     if (!body) return error("A JSON request body is required");
     const authorization = context.req.header("authorization");
@@ -515,6 +625,8 @@ export function createApp(dependencies: AppDependencies): Hono {
         body.bindings === undefined,
         body.links === undefined,
         body.preDeploy === undefined,
+        body.rpc === undefined,
+        body.rpcBindings === undefined,
       );
       void reconciler.reconcileOne();
       return context.json(result, 202);
@@ -570,6 +682,48 @@ export function createApp(dependencies: AppDependencies): Hono {
           502,
         )
       );
+  });
+  app.get("/api/v1/services/:id/rpc/usage", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    const serviceId = context.req.param("id");
+    const scope = store.logScopeFor(serviceId);
+    if (!scope) return error("Service not found", 404);
+    try {
+      // RPC audit records are receiver-authenticated, but Agent logs are not
+      // an authority by themselves. The collector verifies HMACs and accepts
+      // only this receiver/environment before durable de-duplication.
+      await collectRpcUsage(store, agent, true);
+      return context.json({ items: rpcUsage(store, serviceId) });
+    } catch (failure) {
+      return error(
+        failure instanceof Error ? failure.message : "Could not collect RPC usage",
+        502,
+      );
+    }
+  });
+  app.post("/api/v1/services/:id/rpc/plan", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    if (Object.keys(body).some((key) => key !== "rpc" && key !== "rpcBindings"))
+      return error("Only rpc and rpcBindings can be changed by this endpoint");
+    const serviceId = context.req.param("id");
+    if (!store.logScopeFor(serviceId)) return error("Service not found", 404);
+    try {
+      // The helper is intentionally the only RPC mutation path. It snapshots
+      // the rest of the current spec and passes through ordinary Change
+      // approval instead of allowing protected environments to be updated
+      // directly.
+      return context.json(changes.planServiceRpc(serviceId, {
+        ...(Object.hasOwn(body, "rpc") ? { rpc: body.rpc } : {}),
+        ...(Object.hasOwn(body, "rpcBindings") ? { rpcBindings: body.rpcBindings } : {}),
+      }), 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not plan RPC changes", 409);
+    }
   });
   app.post("/api/v1/services/:id/desired", async (context) => {
     const denied = requireAuth(context.req.raw, store);

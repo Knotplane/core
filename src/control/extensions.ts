@@ -9,6 +9,9 @@ const pluginVersion =
 const uuid = /^[0-9a-f-]{36}$/;
 const maxManifestBytes = 16 * 1024;
 const maxConnectionBytes = 16 * 1024;
+const maxPlannerRequestBytes = 4 * 1024;
+const maxProviderResponseBytes = 128 * 1024;
+const maxPlannerResponseBytes = 128 * 1024;
 
 type Row = Record<string, unknown>;
 type PluginRow = {
@@ -38,6 +41,12 @@ type Manifest = {
   apiVersion: typeof apiVersion;
   operations: string[];
   tools: string[];
+  provider: { inspect: boolean };
+};
+
+type ProviderConnectionConfig = {
+  endpoint: string;
+  token?: string;
 };
 
 /**
@@ -86,6 +95,12 @@ function optionalText(
     value.trim().length === 0 ||
     value.length > maximum
   )
+    throw new Error(`${label} is invalid`);
+  return value.trim();
+}
+
+function nonEmptyText(value: unknown, label: string, maximum: number): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > maximum)
     throw new Error(`${label} is invalid`);
   return value.trim();
 }
@@ -147,10 +162,20 @@ function manifest(value: unknown): Manifest {
     tools.some((entry) => typeof entry !== "string" || !identifier.test(entry))
   )
     throw new Error("Plugin manifest tools are invalid");
+  const providerInput = input.provider === undefined ? {} : object(input.provider, "provider");
+  if (Object.keys(providerInput).some((key) => key !== "inspect"))
+    throw new Error("Plugin provider capabilities are invalid");
+  if (
+    providerInput.inspect !== undefined &&
+    providerInput.inspect !== true &&
+    providerInput.inspect !== false
+  )
+    throw new Error("Plugin provider inspect capability is invalid");
   const parsed: Manifest = {
     apiVersion,
     operations: [...new Set(operations)].sort(),
     tools: [...new Set(tools)].sort(),
+    provider: { inspect: providerInput.inspect === true },
   };
   bytes(parsed, "Plugin manifest", maxManifestBytes);
   return parsed;
@@ -159,8 +184,9 @@ function manifest(value: unknown): Manifest {
 function parseManifest(value: string): Manifest {
   try {
     return manifest(JSON.parse(value));
-  } catch {
-    throw new Error("Stored plugin manifest is invalid");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "unknown error";
+    throw new Error(`Stored plugin manifest is invalid: ${detail}`);
   }
 }
 
@@ -175,6 +201,7 @@ function pluginSummary(row: PluginRow) {
     apiVersion: row.api_version,
     operations: parsed.operations,
     tools: parsed.tools,
+    provider: parsed.provider,
     enabled: row.enabled === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -248,6 +275,22 @@ function connection(ctx: PlatformContext, id: string): ConnectionRow {
     .get(id, ctx.environmentId, ctx.groupId) as ConnectionRow | undefined;
   if (!row) throw new Error("Plugin connection is unavailable in this group");
   return row;
+}
+
+function connectionConfig(ctx: PlatformContext, id: string): ProviderConnectionConfig {
+  const row = ctx.store.db
+    .prepare(
+      "SELECT config_secret FROM platform_plugin_connections WHERE id = ? AND environment_id = ? AND group_id = ? AND state = 'connected'",
+    )
+    .get(id, ctx.environmentId, ctx.groupId) as { config_secret: string | null } | undefined;
+  if (!row?.config_secret) throw new Error("Plugin connection is unavailable");
+  const value = ctx.store.vault.decrypt<unknown>(row.config_secret);
+  const input = object(value, "Stored plugin connection config");
+  if (Object.keys(input).some((key) => key !== "endpoint" && key !== "token"))
+    throw new Error("Stored provider configuration is invalid");
+  const endpoint = nonEmptyText(input.endpoint, "Provider endpoint", 1_024);
+  const token = input.token === undefined ? undefined : nonEmptyText(input.token, "Provider token", 8_192);
+  return { endpoint, ...(token === undefined ? {} : { token }) };
 }
 
 function requireOwner(ctx: PlatformContext, action: string): void {
@@ -356,6 +399,13 @@ function mcpTools() {
       action: "changes.plan",
       readOnly: false,
     },
+    {
+      name: "knotplane_ai_changes_plan",
+      description:
+        "Create a draft Change from a bounded request through the configured AI planner. It never approves or applies a deployment.",
+      action: "ai.propose",
+      readOnly: false,
+    },
   ];
 }
 
@@ -398,6 +448,165 @@ function proposal(ctx: PlatformContext, input: Row) {
   };
 }
 
+function plannerPrompt(ctx: PlatformContext, request: string): Record<string, unknown> {
+  return {
+    version: "knotplane-ai-plan/v1",
+    instruction:
+      "Return JSON only. Return {payload:{resources:[],services:[],actions:[]}}. Do not include variables, credentials, commands, code, URLs, approval, or extra fields. The result only creates a draft and cannot apply changes.",
+    request,
+    environment: safeEnvironment(ctx),
+    services: safeServices(ctx),
+    resources: safeResources(ctx),
+  };
+}
+
+function rejectPlannerSecrets(request: string): void {
+  if (/\b(?:secret|password|token|credential|authorization|api[ _-]?key)\b/i.test(request))
+    throw new Error("AI planner requests cannot contain secret material");
+}
+
+function plannerPayload(value: unknown): Row {
+  const input = object(value, "AI planner response");
+  const payload = object(input.payload, "AI planner payload");
+  if (Object.keys(input).some((key) => key !== "payload"))
+    throw new Error("AI planner response contains unsupported fields");
+  rejectProposalSecrets(payload);
+  return {
+    resources: payload.resources ?? [],
+    services: payload.services ?? [],
+    actions: payload.actions ?? [],
+  };
+}
+
+function deterministicPlanner(request: string): Row {
+  const web = /^create web ([a-z][a-z0-9-]{0,62}) using image ([a-z0-9./:@_-]{1,255}) on port ([1-9][0-9]{0,4})$/i.exec(request);
+  if (web) {
+    const port = Number(web[3]);
+    if (port > 65_535) throw new Error("AI planner port is invalid");
+    return { resources: [], services: [{ name: web[1], kind: "web", image: web[2], port }], actions: [] };
+  }
+  const resource = /^create (postgresql|valkey) resource ([a-z][a-z0-9-]{0,62})$/i.exec(request);
+  if (resource)
+    return { resources: [{ type: resource[1].toLowerCase(), name: resource[2] }], services: [], actions: [] };
+  throw new Error("Deterministic AI planner supports a web service or PostgreSQL/Valkey resource request");
+}
+
+function configuredHost(variable: string, endpoint: URL): void {
+  const allowed = (process.env[variable] ?? "")
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowed.length === 0 || !allowed.includes(endpoint.hostname.toLowerCase()))
+    throw new Error("Endpoint host is not allowed by the operator");
+}
+
+function endpoint(value: string, label: string, allowlist: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${label} is invalid`);
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password)
+    throw new Error(`${label} must use HTTPS without embedded credentials`);
+  configuredHost(allowlist, parsed);
+  return parsed;
+}
+
+async function responseJson(response: Response, label: string, maximum: number): Promise<unknown> {
+  if (!response.ok) throw new Error(`${label} failed with HTTP ${response.status}`);
+  const contentLength = Number(response.headers.get("content-length") ?? "0");
+  if (!Number.isFinite(contentLength) || contentLength > maximum)
+    throw new Error(`${label} response exceeds its size limit`);
+  const body = await response.text();
+  if (Buffer.byteLength(body) > maximum) throw new Error(`${label} response exceeds its size limit`);
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error(`${label} response is not valid JSON`);
+  }
+}
+
+async function aiProposal(ctx: PlatformContext, input: Row) {
+  requireOwner(ctx, "AI change proposals");
+  const request = nonEmptyText(input.request, "AI planner request", maxPlannerRequestBytes);
+  rejectPlannerSecrets(request);
+  const prompt = plannerPrompt(ctx, request);
+  let payload: Row;
+  let adapter: "deterministic" | "remote";
+  if (process.env.KNOTPLANE_AI_PLANNER_ADAPTER === "deterministic") {
+    payload = deterministicPlanner(request);
+    adapter = "deterministic";
+  } else {
+    const url = endpoint(
+      nonEmptyText(process.env.KNOTPLANE_AI_PLANNER_URL, "AI planner endpoint", 1_024),
+      "AI planner endpoint",
+      "KNOTPLANE_AI_PLANNER_HOSTS",
+    );
+    const token = nonEmptyText(process.env.KNOTPLANE_AI_PLANNER_TOKEN, "AI planner token", 8_192);
+    const response = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(prompt),
+    });
+    payload = plannerPayload(await responseJson(response, "AI planner", maxPlannerResponseBytes));
+    adapter = "remote";
+  }
+  const change = proposal(ctx, { payload });
+  audit(ctx.store.db, "platform.ai.proposed_change", change.id, {
+    adapter,
+    requestHash: createHash("sha256").update(request).digest("hex"),
+    requestBytes: Buffer.byteLength(request),
+    environmentId: ctx.environmentId,
+  });
+  return { ...change, planner: { adapter } };
+}
+
+function sanitiseProviderValue(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") return value.slice(0, 2_048);
+  if (depth >= 4) return "[truncated]";
+  if (Array.isArray(value)) return value.slice(0, 32).map((item) => sanitiseProviderValue(item, depth + 1));
+  if (!value || typeof value !== "object") return null;
+  const result: Row = {};
+  for (const [key, nested] of Object.entries(value as Row).slice(0, 32)) {
+    if (/secret|password|token|credential|authorization|api.?key/i.test(key)) continue;
+    result[key.slice(0, 80)] = sanitiseProviderValue(nested, depth + 1);
+  }
+  return result;
+}
+
+async function inspectProvider(ctx: PlatformContext, item: PluginRow, input: Row) {
+  requireOwner(ctx, "Provider inspection");
+  if (item.enabled !== 1) throw new Error("Plugin is disabled");
+  if (!parseManifest(item.manifest_json).provider.inspect)
+    throw new Error("Plugin does not declare provider inspection");
+  const connectionId = text(input.connectionId, "connectionId", uuid);
+  const selected = connection(ctx, connectionId);
+  if (selected.plugin_id !== item.id) throw new Error("Plugin connection is unavailable");
+  const config = connectionConfig(ctx, selected.id);
+  const url = endpoint(config.endpoint, "Provider endpoint", "KNOTPLANE_PROVIDER_INSPECT_HOSTS");
+  const response = await fetch(url, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+    headers: {
+      "content-type": "application/json",
+      ...(config.token ? { authorization: `Bearer ${config.token}` } : {}),
+    },
+    body: JSON.stringify({ action: "inspect", externalRef: selected.external_ref }),
+  });
+  const metadata = sanitiseProviderValue(await responseJson(response, "Provider inspection", maxProviderResponseBytes));
+  audit(ctx.store.db, "platform.plugin.provider_inspected", selected.id, { pluginId: item.id });
+  return { connection: connectionSummary(selected), metadata };
+}
+
 function inspect(ctx: PlatformContext, input: Row) {
   const tool = optionalText(input.tool, "tool", 96);
   if (!tool) throw new Error("MCP tool is required");
@@ -432,6 +641,12 @@ async function plugins(
   }
   if (action === "invoke")
     return invokePlugin(
+      ctx,
+      plugin(ctx, text(input.pluginId, "pluginId", uuid)),
+      input,
+    );
+  if (action === "inspect")
+    return inspectProvider(
       ctx,
       plugin(ctx, text(input.pluginId, "pluginId", uuid)),
       input,
@@ -560,6 +775,7 @@ async function mcp(
   if (action === "list") return mcpTools();
   if (action === "inspect") return inspect(ctx, input);
   if (action === "propose") return proposal(ctx, input);
+  if (action === "ai_propose") return aiProposal(ctx, input);
   throw new Error("MCP action is unsupported");
 }
 

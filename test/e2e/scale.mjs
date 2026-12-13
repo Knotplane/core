@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * Opt-in P2D verification. It creates an isolated public Web service inside a
- * dedicated local Compose project and proves that deleting its Group removes
- * the scale policy before returning the ordinary direct route.
+ * dedicated local Compose project and proves the full zero-floor lifecycle:
+ * idle to zero, first HTTPS request wake, then Group cleanup restoring the
+ * ordinary direct route.
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -158,21 +159,51 @@ async function main() {
   await waitForOperation(created.operationId);
   await waitFor("ordinary route before scaling", async () => (await httpsGet(hostname)).status === 200);
 
-  stage = "creating a Group-owned replica policy";
+  stage = "creating a Group-owned zero-floor policy";
   const group = await platform("groups", "create", { ...scope, name: `scale-${runId}`, maxResources: 1 });
-  const policy = await platform("scale", "configure", { ...scope, groupId: group.id, serviceId: created.serviceId, replicas: 2 });
-  assert.equal(policy.status.runningReplicas, 2, "scale configure must make both replicas healthy");
-  await waitFor("scaled proxy and replicas", async () => {
-    const [serviceContainers, proxies, replicas, response] = await Promise.all([
+  const policy = await platform("scale", "configure", {
+    ...scope, groupId: group.id, serviceId: created.serviceId,
+    replicas: 1, minReplicas: 0, maxReplicas: 1, idleMs: 30_000,
+  });
+  assert.equal(policy.status.runningReplicas, 1, "scale configure must make the initial replica healthy");
+  assert.equal(policy.idleMs, 30_000);
+  assert.equal(policy.minReplicas, 0);
+  await waitFor("zero-floor wake proxy and initial replica", async () => {
+    const [serviceContainers, proxies, response] = await Promise.all([
       containersWithLabel(created.serviceId),
       containersWithLabel(created.serviceId, "io.knotplane.scale-proxy=true"),
-      containersWithLabel(created.serviceId, "io.knotplane.scale-replica=1"),
       httpsGet(hostname),
     ]);
-    // The wake proxy carries the same service label as the two application
-    // containers. Count the direct targets after excluding that proxy.
+    // This HTTPS response is intentionally the final access before the idle
+    // observation. It updates the wake timestamp and starts the 30s clock.
     const directTargets = without(serviceContainers, proxies);
-    return directTargets.length === 2 && proxies.length === 1 && replicas.length === 1 && directTargets.includes(replicas[0]) && response.status === 200;
+    return directTargets.length === 1 && proxies.length === 1 && response.status === 200;
+  });
+
+  stage = "waiting for 30 second idle scale-to-zero";
+  await waitFor("idle zero replicas", async () => {
+    const [serviceContainers, proxies, stoppedContainers, status] = await Promise.all([
+      containersWithLabel(created.serviceId),
+      containersWithLabel(created.serviceId, "io.knotplane.scale-proxy=true"),
+      containersWithLabel(created.serviceId, "", true),
+      platform("scale", "status", { ...scope, groupId: group.id, serviceId: created.serviceId }),
+    ]);
+    const directTargets = without(serviceContainers, proxies);
+    return directTargets.length === 0 && proxies.length === 1 && stoppedContainers.length >= 1 &&
+      status?.runningReplicas === 0 && status?.minReplicas === 0 && status?.idleMs === 30_000;
+  });
+
+  stage = "waking from the first HTTPS request";
+  const coldResponse = await httpsGet(hostname);
+  assert.equal(coldResponse.status, 200, `first HTTPS wake request failed: ${coldResponse.body.slice(0, 300)}`);
+  assert.match(coldResponse.body, /"ok":true/);
+  await waitFor("woken running replica", async () => {
+    const [serviceContainers, proxies, status] = await Promise.all([
+      containersWithLabel(created.serviceId),
+      containersWithLabel(created.serviceId, "io.knotplane.scale-proxy=true"),
+      platform("scale", "status", { ...scope, groupId: group.id, serviceId: created.serviceId }),
+    ]);
+    return without(serviceContainers, proxies).length === 1 && proxies.length === 1 && status?.runningReplicas === 1;
   });
 
   stage = "deleting Group and restoring the direct route";

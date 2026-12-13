@@ -135,8 +135,37 @@ test("scale-to-zero requires an idle timeout and only accepts public web request
   try {
     const agent = new ScalingAgent(new Docker(), directory, join(directory, "routes"), 0);
     await assert.rejects(() => agent.execute("sync", { request, replicas: 0 }), /idle timeout/);
+    await assert.rejects(() => agent.execute("sync", { request, replicas: 2, minReplicas: 3, maxReplicas: 3, idleMs: 30_000 }), /within minReplicas/);
+    await assert.rejects(() => agent.execute("sync", { request, replicas: 2, minReplicas: 1, maxReplicas: 2, wakeTimeoutMs: 999, idleMs: 30_000 }), /wakeTimeoutMs/);
+    await assert.rejects(() => agent.execute("sync", { request, replicas: 2, minReplicas: 1, maxReplicas: 2, wakeConcurrency: 65, idleMs: 30_000 }), /wakeConcurrency/);
     await assert.rejects(() => agent.execute("sync", { request: { ...request, kind: "bot" }, replicas: 1 }), /Only running web services/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("scaling keeps the configured floor when idle and exposes wake limits", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-scale-limits-"));
+  const priorProject = process.env.KNOTPLANE_COMPOSE_PROJECT;
+  process.env.KNOTPLANE_COMPOSE_PROJECT = "scale-test";
+  try {
+    const docker = new Docker();
+    const agent = new ScalingAgent(docker, directory, join(directory, "routes"), 0);
+    await agent.execute("sync", { request, replicas: 3, minReplicas: 1, maxReplicas: 4, idleMs: 30_000, wakeTimeoutMs: 4_000, wakeConcurrency: 2 });
+    const statePath = join(directory, "scaling", "policies.json");
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as { policies: Record<string, { lastAccessAt: number }> };
+    state.policies[request.serviceId]!.lastAccessAt = 0;
+    writeFileSync(statePath, JSON.stringify(state), "utf8");
+    await agent.execute("tick", {});
+    const status = await agent.execute("status", { serviceId: request.serviceId }) as { runningReplicas: number; minReplicas: number; maxReplicas: number; wakeTimeoutMs: number; wakeConcurrency: number };
+    assert.equal(status.runningReplicas, 1);
+    assert.equal(status.minReplicas, 1);
+    assert.equal(status.maxReplicas, 4);
+    assert.equal(status.wakeTimeoutMs, 4_000);
+    assert.equal(status.wakeConcurrency, 2);
+  } finally {
+    if (priorProject === undefined) delete process.env.KNOTPLANE_COMPOSE_PROJECT;
+    else process.env.KNOTPLANE_COMPOSE_PROJECT = priorProject;
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("a shared Agent writer serializes an idle tick with wake, sync, and removal", async () => {
@@ -314,4 +343,29 @@ test("the authenticated Hono route accepts a UUID service and sends one scoped s
     store.close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("an RPC receiver cannot be placed behind the public scale-to-zero wake proxy", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-scale-rpc-"));
+  const store = new Store(directory);
+  try {
+    const project = store.createProject("Scale RPC boundary");
+    const environment = store.createEnvironment(project.id, "Development");
+    const receiver = store.createService(environment.id, "receiver", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3000,
+      domains: ["receiver.scale.test"], variables: {}, bindings: {}, limits: {},
+      rpc: { port: 3001, versions: { v1: { getStats: { input: [], output: "null" } } } },
+    }, null);
+    const context = {
+      store,
+      agent: { platform: async () => ({}) } as unknown as AgentClient,
+      backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, groupId: environment.id, owner: true,
+    };
+    await assert.rejects(
+      () => executeScaleControl(context, "scale", "configure", { serviceId: receiver.serviceId, replicas: 0, idleMs: 30_000 }),
+      /RPC provider cannot use the scale policy/,
+    );
+    assert.equal(store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id = ?").get(receiver.serviceId), undefined);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });

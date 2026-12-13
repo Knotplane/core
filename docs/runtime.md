@@ -60,6 +60,68 @@ no-script/frame CSP, and has a 1–4 request concurrency cap with a maximum
 five-second execution time. Closing/expiry of the session or worker revokes
 the endpoint immediately.
 
+## Trusted Linux Sandbox sessions
+
+An owner can run one approved command in a Session workspace with
+`sessions/sandbox`. It accepts an optional `artifacts` list of new,
+workspace-relative output paths. This is intended for a small trusted project
+that needs a build or test step before its static preview is published. It is
+not a public code-execution endpoint.
+
+The current trusted Node image accepts only these argv forms:
+
+```json
+{ "command": ["npm", "run", "test"] }
+```
+
+```json
+{ "command": ["node", "--test", "test.mjs"] }
+```
+
+The command is passed as an argv array. Knotplane rejects shell commands,
+absolute paths, parent-directory traversal, arbitrary executables, and command
+strings. Session files are restored under `/tmp/work` in a new container for
+each invocation. A result includes the bounded combined stdout/stderr, exit
+code, duration, and terminal state. Requested build outputs are copied back
+only when the command created regular files at their declared paths. The
+combined output is limited to 64 KiB. Its first 8 KiB is also stored as a
+`sandbox-results/<run-id>.log` Session file for ordinary file reads and the
+existing explicit static preview flow. It is recorded as a `sandbox` runtime
+run, so Group usage includes it. A Session can hold at most 64 files and a
+128 KiB Sandbox workspace, including results.
+
+After a Sandbox execution, `sessions/preview` requires an explicit `paths`
+list. Only these selected files are published. Build sources, `package.json`,
+and Sandbox logs are never included unless an owner explicitly names them.
+For example, a build that writes `index.html` can publish only that output:
+
+```json
+{ "artifacts": ["index.html"] }
+```
+
+```json
+{ "paths": ["index.html"] }
+```
+
+Session files retain exact bytes. Text files continue to use `content`; write
+or read a non-text file with canonical unpadded base64url in `contentBase64`.
+Sandbox outputs and Preview assets use that same byte-preserving representation,
+so generated images and other non-UTF-8 files can be safely used by a later
+Sandbox invocation or explicitly selected for Preview. The 64 KiB per-file and
+workspace limits are measured in decoded bytes, not base64 characters.
+
+Sandbox containers have no network, host mounts, service credentials, Docker
+socket, inherited environment, Linux capabilities, or restart policy. They run
+as UID 1000 with a read-only root filesystem, a bounded tmpfs workspace,
+CPU, memory, PID, output, and wall-time limits. The container is deleted after
+the command completes, times out, or fails. Files are retained only as the
+encrypted Session artifacts and can be published using the existing static
+`sessions/preview` action.
+
+The first image is the operator-selected trusted Node image used by Workers.
+It is not a general image selector. Package installation requires a separately
+approved image or artifact flow because Sandbox networking is disabled.
+
 When Control starts, it marks work that was still `running` under the prior
 Control process as failed and clears Dynamic Site in-flight reservations once.
 This releases capacity after a process restart while leaving current-process

@@ -1,0 +1,28 @@
+.passkey-login { display:grid; gap:12px; margin:0; max-width:420px; }
+.passkey-separator { align-items:center; color:#777786; display:flex; font-size:10px; gap:10px; letter-spacing:.08em; text-transform:uppercase; }
+.passkey-separator::before,.passkey-separator::after { background:#373743; content:""; height:1px; flex:1; }
+.passkey-primary,.passkey-danger { align-items:center; border:1px solid transparent; border-radius:8px; display:inline-flex; font-weight:750; justify-content:center; min-height:39px; padding:0 13px; }
+.passkey-primary { background:linear-gradient(135deg,#958bfd,#7469ed); color:#fff; }.passkey-primary:hover { background:linear-gradient(135deg,#a39bff,#7e74fa); }.passkey-primary:disabled { cursor:not-allowed; opacity:.5; }
+.passkey-danger { background:#49252d; border-color:#713440; color:#ffd9df; }.passkey-danger:hover { background:#5c2b36; }
+.passkey-help,.passkey-login output,.passkey-dialog output { color:#b8b8c6; font-size:11px; line-height:1.55; margin:0; min-height:17px; }.passkey-login output.is-error,.passkey-dialog output.is-error { color:#ff9ba8; }
+.passkey-settings { background:#1b1b23; border:1px solid #343440; border-radius:11px; display:grid; gap:15px; margin:18px 0; padding:16px; }.passkey-settings>div:first-child { display:grid; gap:4px; }.passkey-eyebrow { color:#a69dff!important; font-size:9px!important; font-weight:800; letter-spacing:.12em; margin:0!important; }.passkey-settings h2 { color:#f4f4f8; font-size:15px; margin:0; }.passkey-settings p { color:#b4b4c0; font-size:11px; line-height:1.55; margin:0; }.passkey-settings>.passkey-primary { justify-self:start; }
+.passkey-list { display:grid; gap:7px; }.passkey-loading,.passkey-empty { color:#a7a7b3; font-size:11px; }.passkey-row { align-items:center; background:#22222c; border:1px solid #363642; border-radius:8px; display:flex; gap:10px; justify-content:space-between; padding:10px; }.passkey-row>div { display:grid; gap:3px; min-width:0; }.passkey-row strong { color:#f2f2f7; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.passkey-row small { color:#a9a9b7; font-size:10px; line-height:1.45; }.passkey-remove { background:transparent; border:0; color:#e9a2af; font-size:11px; padding:6px; }.passkey-remove:hover { color:#ffc5ce; }
+.passkey-dialog-backdrop { align-items:center; background:rgba(0,0,0,.66); display:flex; inset:0; justify-content:center; padding:18px; position:fixed; z-index:40; }.passkey-dialog { background:#1c1c25; border:1px solid #41414d; border-radius:12px; box-shadow:0 24px 76px rgba(0,0,0,.52); color:#f5f5f8; max-width:430px; padding:24px; position:relative; width:100%; }.passkey-dialog h2 { font-size:19px; letter-spacing:-.035em; margin:0 24px 8px 0; }.passkey-dialog>p { color:#b8b8c5; font-size:12px; line-height:1.65; margin:0 0 18px; }.passkey-dialog form { display:grid; gap:13px; }.passkey-dialog label { color:#c7c7d2; display:grid; font-size:11px; font-weight:700; gap:6px; }.passkey-dialog input { background:#121218; border:1px solid #3b3b47; border-radius:7px; color:#f3f3f7; min-height:39px; padding:9px 10px; }.passkey-dialog-close { background:transparent; border:0; color:#a9a9b7; font-size:23px; line-height:1; position:absolute; right:11px; top:10px; }
+.passkey-key-icon { fill:none; flex:0 0 auto; height:18px; stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; stroke-width:1.7; width:18px; }
+
+/* Login stays deliberately smaller and calmer than the deployment canvas. */
+#login-view.auth-view { align-content:center; background:radial-gradient(90% 70% at 50% 0%,rgba(112,98,237,.13),transparent 58%),#101016; display:grid; justify-items:center; max-width:none; min-height:100vh; padding:48px 20px; text-align:center; }
+#login-view .kicker { color:#9d9bad; font-size:10px; letter-spacing:.16em; margin:0 0 11px; }
+#login-view h1 { color:#f5f5f8; font-size:clamp(28px,4.2vw,42px); font-weight:760; letter-spacing:-.055em; line-height:1.1; margin:0; }
+#login-view>p:not(.kicker) { color:#aaa9b6; font-size:13px; line-height:1.65; margin:12px auto 22px; max-width:380px; }
+#login-form.auth-card { background:linear-gradient(145deg,rgba(31,31,42,.98),rgba(23,23,31,.98)); border:1px solid #383845; border-radius:13px; box-shadow:0 24px 70px rgba(0,0,0,.38); color:#eeeef5; gap:13px; margin:0; max-width:390px; padding:22px; text-align:left; width:100%; }
+#login-form.auth-card h2 { color:#f4f4f7; font-size:16px; letter-spacing:-.02em; margin:0; }
+#login-form.auth-card label { color:#c7c6d0; font-size:11px; }
+#login-form.auth-card input { background:#111118; border-color:#3c3c49; color:#f6f6fa; }
+#login-form.auth-card .button.primary { background:#282735; border:1px solid #494858; color:#f4f4f8; font-size:12px; min-height:40px; }
+#login-form.auth-card .button.primary:hover { background:#323141; }
+#login-form.auth-card output { color:#ff9caa; font-size:11px; min-height:0; }
+#login-form .passkey-login-button { font-size:12px; gap:8px; min-height:43px; width:100%; }
+#login-form .passkey-separator { margin:1px 0 0; }
+#login-form .passkey-help { text-align:center; }
+@media (max-width:680px) { .passkey-dialog { padding:21px 17px; }.passkey-settings { border-radius:9px; }.passkey-row { align-items:flex-start; }.passkey-remove { padding:3px; } }

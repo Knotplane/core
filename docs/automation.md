@@ -31,21 +31,32 @@ a body to 256 KiB. A control-plane restart returns expired leases to ready.
 
 ## Cron, actors, and workflows
 
-`cron/create` has `name`, `queueId`, `body`, and a UTC minute interval such as
-`*/5 * * * *`. The scheduler records the UTC slot before it emits the queue
-message, preventing duplicate delivery during a control-plane restart.
+`cron/create` has `name`, `queueId`, `body`, a five-field cron expression, and
+an IANA `timezone`, which defaults to `UTC`. It accepts numbers, ranges, comma
+lists, and steps in each field. For example, `0 9 * * 1-5` with
+`Asia/Tokyo` creates one weekday morning queue message in that timezone. The
+scheduler records each UTC minute slot before it emits the queue message,
+preventing duplicate delivery during a control-plane restart. Day-of-month and
+weekday use the usual cron rule. When both are specific, either match runs the
+schedule.
 `cron/run` is the explicit manual trigger and `cron/list` gives run state.
 
 `actors/call` stores state by `name` and `key`. A write may include `revision`.
 It rejects a stale revision, which gives callers optimistic concurrency instead
-of silently overwriting actor state.
+of silently overwriting actor state. `actors/scheduleAlarm` persists a due time
+and payload for one Actor. `actors/receiveAlarms` leases due alarms, and
+`actors/ackAlarm` completes that exact lease. Expired leases return to the
+scheduled state after a Control restart. This is a durable pull alarm for an
+Actor consumer. It does not run application code inside the Control Plane.
 
 `workflows/start` accepts a bounded `steps` list. Queue steps send with a
 workflow-step idempotency key, sleep steps persist a wake time, and complete is
 terminal. The scheduler resumes elapsed waits after a restart and advances one
 step at a time. A failed step has bounded retries before the workflow becomes
 failed. `resume`, `wait`, `complete`, and `cancel` remain available for an
-operator-controlled workflow.
+operator-controlled workflow. `workflows/events` returns the durable lifecycle
+events for that scoped workflow. Event details contain scheduling metadata and
+failure classes. They do not contain queue or workflow bodies.
 
 ## Templates
 
@@ -88,8 +99,29 @@ Provider failure changes a message to `failed`; `mail/retry` places it back into
 `accepted` after operator configuration is present. Deleted or expired Groups
 cancel queued outbound mail before a provider request is started.
 
+Providers that offer delivery webhooks can be integrated through the normal
+authenticated Platform route with `mail/providerEvent`. Set
+`KNOTPLANE_MAIL_EVENT_SIGNING_KEY` to a dedicated value of at least 32
+characters. The event adapter passes a provider event ID, Knotplane mail ID,
+one of `delivered`, `bounced`, or `complained`, and an HMAC-SHA256 over
+`eventId.mailId.kind`. The event ID is idempotent. Bounces and complaints add a
+hashed recipient to the scoped suppression list, so later sends are rejected
+until an operator calls `mail/unsuppress`. This route intentionally requires
+both the Platform authentication boundary and the provider signature. An
+internet-facing provider callback needs a separately configured ingress adapter
+that preserves both checks.
+
 `mail/backup` exports mailbox settings and messages without its inbound token or
 provider credentials. `mail/restore` always requires a new inbound token and
 restores into the target group. `npm run test:e2e:mail-provider` is an opt-in,
 local HTTPS integration test. It generates a temporary certificate, trusts it
 only in its child process, and never contacts a public provider or recipient.
+
+`npm run test:e2e:ethereal` is a separate opt-in smoke test. It requires
+`KNOTPLANE_ETHEREAL_E2E=1` and an absolute
+`KNOTPLANE_ETHEREAL_HELPER_DIR` containing test-only `nodemailer` and
+`imapflow`. It creates one Ethereal test account, accepts one exact synthetic
+message through a loopback HTTPS adapter, confirms the provider receipt and
+IMAP visibility, then proves Knotplane's authenticated inbound Mail API. It
+does not send to a real recipient or log credentials, addresses, or preview
+URLs.

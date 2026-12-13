@@ -16,6 +16,8 @@ const scaleLabel = `${labelPrefix}scale-replica`;
 const proxyLabel = `${labelPrefix}scale-proxy`;
 const maxReplicas = 16;
 const maxIdleMs = 30 * 24 * 60 * 60 * 1_000;
+const defaultWakeTimeoutMs = 30_000;
+const defaultWakeConcurrency = 16;
 
 type DockerContainer = {
   Id: string;
@@ -27,7 +29,11 @@ type DockerContainer = {
 type StoredPolicy = {
   request: Omit<ReconcileRequest, "env">;
   replicas: number;
+  minReplicas: number;
+  maxReplicas: number;
   idleMs: number | null;
+  wakeTimeoutMs: number;
+  wakeConcurrency: number;
   lastAccessAt: number;
   token: string;
 };
@@ -81,6 +87,13 @@ function validIdle(value: unknown): number | null {
   if (value === undefined || value === null) return null;
   if (!Number.isInteger(value) || (value as number) < 30_000 || (value as number) > maxIdleMs)
     throw new Error("idleMs must be from 30000 to 2592000000");
+  return value as number;
+}
+
+function boundedInteger(value: unknown, name: string, minimum: number, maximum: number, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || (value as number) < minimum || (value as number) > maximum)
+    throw new Error(`${name} must be an integer from ${minimum} to ${maximum}`);
   return value as number;
 }
 
@@ -173,7 +186,15 @@ export class ScalingAgent {
       const value = JSON.parse(readFileSync(this.statePath, "utf8")) as Partial<State>;
       if (value.version !== 1 || !value.policies || typeof value.policies !== "object")
         throw new Error("invalid");
-      return { version: 1, policies: value.policies };
+      const policies = value.policies as Record<string, Partial<StoredPolicy>>;
+      for (const policy of Object.values(policies)) {
+        if (!Number.isInteger(policy.replicas) || !policy.request || typeof policy.token !== "string") throw new Error("invalid");
+        policy.minReplicas ??= policy.replicas;
+        policy.maxReplicas ??= policy.replicas;
+        policy.wakeTimeoutMs ??= defaultWakeTimeoutMs;
+        policy.wakeConcurrency ??= defaultWakeConcurrency;
+      }
+      return { version: 1, policies: policies as Record<string, StoredPolicy> };
     } catch {
       throw new Error("Scaling policy state is invalid");
     }
@@ -200,12 +221,18 @@ export class ScalingAgent {
     const request = this.inputRequest(input);
     const replicas = validReplicas(input.replicas);
     const idleMs = validIdle(input.idleMs);
-    if (replicas === 0 && idleMs === null)
+    const minReplicas = boundedInteger(input.minReplicas, "minReplicas", 0, maxReplicas, idleMs === null ? replicas : 0);
+    const maxReplicaCount = boundedInteger(input.maxReplicas, "maxReplicas", 0, maxReplicas, replicas);
+    if (minReplicas > maxReplicaCount || replicas < minReplicas || replicas > maxReplicaCount)
+      throw new Error("replicas must be within minReplicas and maxReplicas");
+    if (minReplicas === 0 && idleMs === null)
       throw new Error("Scale-to-zero requires an idle timeout");
+    const wakeTimeoutMs = boundedInteger(input.wakeTimeoutMs, "wakeTimeoutMs", 1_000, 120_000, defaultWakeTimeoutMs);
+    const wakeConcurrency = boundedInteger(input.wakeConcurrency, "wakeConcurrency", 1, 64, defaultWakeConcurrency);
     const state = this.readState();
     const prior = state.policies[request.serviceId];
     const policy: StoredPolicy = {
-      request: containsSecretEnvironment(request), replicas, idleMs,
+      request: containsSecretEnvironment(request), replicas, minReplicas, maxReplicas: maxReplicaCount, idleMs, wakeTimeoutMs, wakeConcurrency,
       lastAccessAt: prior?.lastAccessAt ?? Date.now(),
       token: prior?.token ?? randomBytes(32).toString("base64url"),
     };
@@ -217,7 +244,7 @@ export class ScalingAgent {
     // route exist. A failed candidate therefore cannot be reported as scaled.
     state.policies[request.serviceId] = policy;
     this.writeState(state);
-    return this.statusFor(request, replicas);
+    return this.statusFor(request, policy);
   }
 
   private async wake(input: Record<string, unknown>): Promise<unknown> {
@@ -232,7 +259,7 @@ export class ScalingAgent {
     const request = policy.request as ReconcileRequest;
     const replicaCount = Math.max(1, policy.replicas);
     await this.reconcileFromStored(request, replicaCount);
-    return { serviceId, replicas: replicaCount };
+    return { serviceId, replicas: replicaCount, wakeTimeoutMs: policy.wakeTimeoutMs, wakeConcurrency: policy.wakeConcurrency };
   }
 
   private async tick(): Promise<unknown> {
@@ -240,9 +267,9 @@ export class ScalingAgent {
     const now = Date.now();
     const asleep: string[] = [];
     for (const [serviceId, policy] of Object.entries(state.policies)) {
-      if (policy.idleMs === null || now - policy.lastAccessAt < policy.idleMs) continue;
+      if (policy.idleMs === null || policy.minReplicas >= policy.replicas || now - policy.lastAccessAt < policy.idleMs) continue;
       const request = policy.request as ReconcileRequest;
-      await this.reconcileFromStored(request, 0);
+      await this.reconcileFromStored(request, policy.minReplicas);
       asleep.push(serviceId);
     }
     return { asleep };
@@ -253,7 +280,7 @@ export class ScalingAgent {
     const state = this.readState();
     const policy = state.policies[serviceId];
     if (!policy) return null;
-    return this.statusFor(policy.request as ReconcileRequest, policy.replicas);
+    return this.statusFor(policy.request as ReconcileRequest, policy);
   }
 
   private async remove(input: Record<string, unknown>): Promise<unknown> {
@@ -270,7 +297,7 @@ export class ScalingAgent {
     return { serviceId: request.serviceId, removed: true };
   }
 
-  private async statusFor(request: ReconcileRequest, desired: number): Promise<unknown> {
+  private async statusFor(request: ReconcileRequest, policy: Pick<StoredPolicy, "replicas" | "minReplicas" | "maxReplicas" | "idleMs" | "wakeTimeoutMs" | "wakeConcurrency" | "lastAccessAt">): Promise<unknown> {
     const containers = await this.findContainers(request);
     const indexes = containers
       .map((container) => ({ container, index: replicaIndex(container, request) }))
@@ -278,15 +305,18 @@ export class ScalingAgent {
       .filter((item) => item.container.State === "running")
       .map((item) => item.index)
       .sort((left, right) => left - right);
-    const policy = this.readState().policies[request.serviceId];
     return {
       serviceId: request.serviceId,
       revisionId: request.revisionId,
-      desiredReplicas: desired,
+      desiredReplicas: policy.replicas,
+      minReplicas: policy.minReplicas,
+      maxReplicas: policy.maxReplicas,
       runningReplicas: indexes.length,
       indexes,
-      ...(policy?.idleMs !== null && policy?.idleMs !== undefined ? { idleMs: policy.idleMs } : {}),
-      ...(policy ? { lastAccessAt: policy.lastAccessAt } : {}),
+      ...(policy.idleMs !== null ? { idleMs: policy.idleMs } : {}),
+      wakeTimeoutMs: policy.wakeTimeoutMs,
+      wakeConcurrency: policy.wakeConcurrency,
+      lastAccessAt: policy.lastAccessAt,
     };
   }
 
@@ -417,7 +447,9 @@ export class ScalingAgent {
     let existing = await this.findProxy(request);
     const proxyImage = process.env.KNOTPLANE_CONTROL_IMAGE ?? "knotplane/control:local";
     if (existing && (existing.Labels?.[`${labelPrefix}revision-id`] !== request.revisionId ||
-      existing.Labels?.[`${labelPrefix}control-image`] !== proxyImage)) {
+      existing.Labels?.[`${labelPrefix}control-image`] !== proxyImage ||
+      existing.Labels?.[`${labelPrefix}wake-timeout-ms`] !== String(policy.wakeTimeoutMs) ||
+      existing.Labels?.[`${labelPrefix}wake-concurrency`] !== String(policy.wakeConcurrency))) {
       await this.removeContainer(existing.Id);
       existing = null;
     }
@@ -425,7 +457,11 @@ export class ScalingAgent {
       await this.startAndReady(existing.Id);
     } else {
       const network = environmentNetworkName(request.environmentId);
-      const labels = { ...serviceLabel(request), [proxyLabel]: "true", [`${labelPrefix}control-image`]: proxyImage };
+      const labels = {
+        ...serviceLabel(request), [proxyLabel]: "true", [`${labelPrefix}control-image`]: proxyImage,
+        [`${labelPrefix}wake-timeout-ms`]: String(policy.wakeTimeoutMs),
+        [`${labelPrefix}wake-concurrency`]: String(policy.wakeConcurrency),
+      };
       const created = await dockerRequest(this.docker, "POST", `/containers/create?name=${encodeURIComponent(proxyName(request.serviceId))}`, {
         Image: proxyImage,
         Entrypoint: ["node", "src/agent/wake-proxy.ts"],
@@ -435,6 +471,8 @@ export class ScalingAgent {
           `KNOTPLANE_WAKE_TOKEN=${policy.token}`,
           `KNOTPLANE_WAKE_BACKEND_HOST=${target(request)}`,
           `KNOTPLANE_WAKE_BACKEND_PORT=${request.port}`,
+          `KNOTPLANE_WAKE_TIMEOUT_MS=${policy.wakeTimeoutMs}`,
+          `KNOTPLANE_WAKE_CONCURRENCY=${policy.wakeConcurrency}`,
         ],
         Labels: labels,
         HostConfig: {

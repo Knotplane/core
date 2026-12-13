@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/canvas.css" />
     <link rel="stylesheet" href="/platform.css" />
+    <link rel="stylesheet" href="/passkey.css" />
   </head>
   <body>
     <header class="topbar">
@@ -20,19 +21,22 @@
         <form id="setup-form" class="auth-card"><h2>管理者を登録</h2><label>セットアップトークン<input name="token" type="password" autocomplete="one-time-code" required></label><label>管理者パスワード<input name="password" type="password" minlength="12" autocomplete="new-password" required></label><button class="button primary">はじめる</button><output id="setup-message"></output></form>
       </section>
       <section id="login-view" class="auth-view" hidden>
-        <p class="kicker">KNOTPLANE CONTROL</p><h1>おかえりなさい。</h1><p>管理者パスワードでローカルのコントロールプレーンに接続します。</p>
-        <form id="login-form" class="auth-card"><h2>ログイン</h2><label>パスワード<input id="login-password" name="password" type="password" autocomplete="current-password" required></label><button class="button primary">コントロールを開く</button><output id="login-message"></output></form>
+        <p class="kicker">KNOTPLANE CONTROL</p><h1>Knotplane にログイン</h1><p>パスキーまたはパスワードで、安全にControlを開きます。</p>
+        <form id="login-form" class="auth-card"><h2>ログイン</h2><div id="passkey-login"></div><label>パスワード<input id="login-password" name="password" type="password" autocomplete="current-password" required></label><button class="button primary">パスワードでログイン</button><output id="login-message"></output></form>
       </section>
       <section id="dashboard-view" class="dashboard" hidden>
+        <aside class="app-rail" aria-label="Knotplane navigation"><a class="rail-brand" href="/" aria-label="Knotplane home">K</a><div class="rail-actions"><button id="rail-canvas" class="rail-action active" title="Canvas" aria-label="Canvas"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="5" cy="5" r="1.5"/><circle cx="15" cy="5" r="1.5"/><circle cx="5" cy="15" r="1.5"/><circle cx="15" cy="15" r="1.5"/><path d="M6.5 5h7M5 6.5v7M15 6.5v7M6.5 15h7"/></svg></button><button id="rail-network" class="rail-action" title="Private network" aria-label="Private network"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="2"/><circle cx="16" cy="5" r="2"/><circle cx="16" cy="15" r="2"/><path d="m5.8 9.2 8.3-3.4M5.8 10.8l8.3 3.4"/></svg></button><button id="rail-operations" class="rail-action" title="運用" aria-label="運用"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="3.5" width="12" height="13" rx="2"/><path d="M7 7h6M7 10h6M7 13h3"/></svg></button></div><button id="rail-activity" class="rail-action rail-activity" title="Activity" aria-label="Activity"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v7l4 2.3"/><circle cx="10" cy="10" r="6.5"/></svg></button></aside>
         <div class="workspace">
           <header class="workspace-head">
             <div class="workspace-identity"><a class="rail-brand" href="/" aria-label="Knotplane home">K</a><div class="project-picker"><select id="project-select" aria-label="プロジェクト"></select><button id="new-project-button" class="icon-button" title="プロジェクトを追加">＋</button></div><span class="header-divider" aria-hidden="true"></span><nav id="environment-tabs" class="environment-tabs" aria-label="環境"></nav></div>
-            <div class="head-actions"><button id="new-preview-button" class="quiet">Preview</button><button id="new-service-button" class="button primary">＋ 作成 <kbd>⌘K</kbd></button></div><div class="workspace-account"><button id="alerts-button" class="alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="alerts-count" hidden>0</span></button><span id="connection-status" class="connection">接続確認中</span><button id="logout-button" class="quiet" hidden>ログアウト</button></div><button id="mobile-alerts-button" class="mobile-alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="mobile-alerts-count" hidden>0</span></button><button id="mobile-menu" class="mobile-menu" aria-label="メニュー">•••</button>
+            <div class="head-actions"><button id="new-preview-button" class="quiet">Preview</button><button id="new-service-button" class="button primary">＋ 作成 <kbd>⌘K</kbd></button></div><div class="workspace-account"><button id="activity-reopen" class="quiet" hidden>Activity</button><button id="alerts-button" class="alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="alerts-count" hidden>0</span></button><span id="connection-status" class="connection">接続確認中</span><button id="passkey-open" class="quiet account-icon" aria-label="パスキーの管理" title="パスキーの管理"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="9" r="4"/><path d="M11 12l5 5M13 14l2-2M14.5 15.5l1.7-1.7"/></svg></button><button id="logout-button" class="quiet" hidden>ログアウト</button></div><button id="mobile-alerts-button" class="mobile-alerts-button" aria-expanded="false" aria-controls="alerts-popover">通知<span id="mobile-alerts-count" hidden>0</span></button><button id="mobile-menu" class="mobile-menu" aria-label="メニュー">•••</button>
           </header>
           <section class="environment-strip"><div><strong id="environment-title">環境を選択</strong><span id="environment-note"></span></div><div id="environment-actions"></div></section>
           <section class="canvas-wrap"><div id="canvas-empty" class="canvas-empty" hidden><p class="kicker">EMPTY PROJECT</p><h2>最初のサービスを置こう</h2><p>同じ環境のサービスは、すべて名前で到達できます。線はBindingsを渡した記録です。</p><button id="empty-deploy" class="button primary">＋ 作成</button></div><div id="graph-canvas" class="graph-canvas" aria-label="サービスとリソースの接続図"><svg id="graph-lines" aria-hidden="true"></svg><div id="graph-nodes"></div></div></section>
           <section id="changes-drawer" class="changes-drawer" hidden><div class="changes-title"><span id="change-count" class="count">0</span><strong>未適用の変更</strong></div><div id="changes-list" class="changes-list"></div></section>
         </div>
+        <aside id="activity-panel" class="activity-panel" aria-label="Activity"><header><div><h2>Activity</h2></div><button id="activity-close" class="quiet" aria-label="Activityを閉じる">×</button></header><div class="activity-filters"><select id="activity-kind" aria-label="種類"><option value="all">すべて</option><option value="deployment">デプロイ</option><option value="failure">失敗</option><option value="change">変更</option></select><select id="activity-service" aria-label="サービス"><option value="all">すべてのサービス</option></select></div><div id="activity-list" class="activity-list"></div><div id="activity-detail" class="activity-detail" hidden></div></aside>
+        <aside id="passkey-panel" class="passkey-panel" aria-label="パスキーの管理" hidden><header><div><p class="kicker">ACCOUNT</p><h2>パスキー</h2></div><button id="passkey-close" class="quiet" aria-label="パスキー管理を閉じる">×</button></header><div id="passkey-settings"></div></aside>
         <aside id="inspector" class="inspector" aria-live="polite" hidden><button id="close-inspector" class="inspector-close" aria-label="詳細を閉じる">×</button><div id="inspector-content" class="inspector-empty"></div></aside>
       </section>
     </main>
@@ -42,5 +46,6 @@
     <script src="/canvas.js" defer></script>
     <script src="/app.js" defer></script>
     <script src="/platform.js" defer></script>
+    <script src="/passkey.js" defer></script>
   </body>
 </html>

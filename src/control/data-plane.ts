@@ -16,6 +16,8 @@ const objectKey =
   /^(?!\/)(?!.*(?:^|\/)\.\.?\/)[A-Za-z0-9][A-Za-z0-9._/-]{0,767}$/;
 const MAX_VALUE_BYTES = 1_048_576;
 const MAX_ITEMS = 1_000;
+const MAX_SCHEMA_FIELDS = 64;
+const MAX_BATCH_ITEMS = 100;
 const maxTtl = 30 * 24 * 60 * 60 * 1_000;
 
 type RecordRow = {
@@ -114,7 +116,7 @@ function removeMicroArtifacts(dataDir: string, resourceId: string): void {
 function micro(context: PlatformContext, resourceId: string): DatabaseSync {
   const database = new DatabaseSync(microPath(context, resourceId));
   database.exec(
-    "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS rows (id TEXT PRIMARY KEY, kind TEXT NOT NULL, value_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rows_kind_id ON rows(kind,id);",
+    "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS rows (id TEXT PRIMARY KEY, kind TEXT NOT NULL, value_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rows_kind_id ON rows(kind,id); CREATE TABLE IF NOT EXISTS logical_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL, indexes_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS logical_table_rows (table_name TEXT NOT NULL REFERENCES logical_tables(name) ON DELETE CASCADE, id TEXT NOT NULL, value_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(table_name,id)); CREATE TABLE IF NOT EXISTS logical_table_indexes (table_name TEXT NOT NULL, field TEXT NOT NULL, value_json TEXT NOT NULL, row_id TEXT NOT NULL, PRIMARY KEY(table_name,field,value_json,row_id)); CREATE INDEX IF NOT EXISTS logical_table_index_lookup ON logical_table_indexes(table_name,field,value_json,row_id);",
   );
   return database;
 }
@@ -143,6 +145,24 @@ export function install(store: { db: DatabaseSync }): void {
     );
     CREATE INDEX IF NOT EXISTS platform_data_scope ON platform_data_resources(environment_id, group_id, domain);
     CREATE INDEX IF NOT EXISTS platform_data_expiry ON platform_data_resources(expires_at);
+    CREATE TABLE IF NOT EXISTS platform_document_collections (
+      resource_id TEXT NOT NULL REFERENCES platform_data_resources(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, schema_json TEXT NOT NULL, indexes_json TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      PRIMARY KEY(resource_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS platform_document_collection_records (
+      resource_id TEXT NOT NULL, collection TEXT NOT NULL, key TEXT NOT NULL,
+      value_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
+      PRIMARY KEY(resource_id, collection, key),
+      FOREIGN KEY(resource_id, collection) REFERENCES platform_document_collections(resource_id, name) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS platform_document_collection_indexes (
+      resource_id TEXT NOT NULL, collection TEXT NOT NULL, field TEXT NOT NULL,
+      value_json TEXT NOT NULL, record_key TEXT NOT NULL,
+      PRIMARY KEY(resource_id, collection, field, value_json, record_key)
+    );
+    CREATE INDEX IF NOT EXISTS platform_document_index_lookup ON platform_document_collection_indexes(resource_id, collection, field, value_json, record_key);
   `);
   try {
     store.db.exec(
@@ -151,6 +171,9 @@ export function install(store: { db: DatabaseSync }): void {
   } catch {
     // Existing local control databases already have the migration.
   }
+  const now = Date.now();
+  store.db.prepare("INSERT OR IGNORE INTO platform_document_collections(resource_id,name,schema_json,indexes_json,created_at,updated_at) SELECT id,'default','{}','[]',?,? FROM platform_data_resources WHERE domain='documents'").run(now, now);
+  store.db.exec("INSERT OR IGNORE INTO platform_document_collection_records(resource_id,collection,key,value_json,revision,updated_at) SELECT r.resource_id,'default',r.key,r.value_json,r.revision,r.updated_at FROM platform_data_records r JOIN platform_data_resources d ON d.id=r.resource_id AND d.domain='documents'");
 }
 
 function activeResource(
@@ -171,7 +194,7 @@ function activeResource(
   if (!result) throw new Error("Resource is unavailable in this group");
   if (result.group_id !== ctx.groupId) {
     const action = typeof input.action === "string" ? input.action : "";
-    const read = new Set(["get", "list", "listRecords", "select", "getRow", "export"]);
+    const read = new Set(["get", "list", "listRecords", "select", "getRow", "export", "listTables", "queryRows", "listCollections", "query"]);
     if (!read.has(action) || !new Groups(ctx.store).authorizeSharedResource(ctx.groupId, domain, result.id, domain + "." + action))
       throw new Error("Resource is unavailable in this group");
   }
@@ -243,6 +266,8 @@ function create(
       const isolated = micro(ctx, id);
       isolated.close();
     }
+    if (domain === "documents")
+      ctx.store.db.prepare("INSERT INTO platform_document_collections(resource_id,name,schema_json,indexes_json,created_at,updated_at) VALUES(?,?,?,?,?,?)").run(id, "default", "{}", "[]", now, now);
     ctx.store.db.exec("RELEASE SAVEPOINT platform_data_resource_create");
   } catch (error) {
     ctx.store.db.exec(
@@ -319,6 +344,104 @@ function forgetResourceOwnership(db: DatabaseSync, domain: string, resourceId: s
     "DELETE FROM platform_group_members WHERE resource_kind = ? AND resource_id = ?",
   ).run(domain, resourceId);
 }
+
+type FieldType = "string" | "number" | "boolean" | "object" | "array" | "null";
+type LogicalSchema = Record<string, FieldType>;
+const fieldName = /^[a-z][a-z0-9_]{0,62}$/;
+const recordKey = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const collectionName = /^[a-z][a-z0-9-]{0,62}$/;
+
+function logicalSchema(value: unknown, label = "schema"): LogicalSchema {
+  const input = object(value, label);
+  const fields = Object.entries(input);
+  if (!fields.length || fields.length > MAX_SCHEMA_FIELDS)
+    throw new Error(`${label} must have 1 to ${MAX_SCHEMA_FIELDS} fields`);
+  const allowed = new Set<FieldType>(["string", "number", "boolean", "object", "array", "null"]);
+  const result: LogicalSchema = {};
+  for (const [name, type] of fields) {
+    if (!fieldName.test(name) || typeof type !== "string" || !allowed.has(type as FieldType))
+      throw new Error(`${label} is invalid`);
+    result[name] = type as FieldType;
+  }
+  return result;
+}
+function logicalIndexes(value: unknown, schema: LogicalSchema): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 16 || value.some((field) => typeof field !== "string" || !(field in schema)))
+    throw new Error("indexes is invalid");
+  return [...new Set(value as string[])].sort();
+}
+function scalarIndexValue(value: unknown): string | null {
+  if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean")
+    return JSON.stringify(value);
+  return null;
+}
+function validValue(schema: LogicalSchema, value: unknown): Record<string, unknown> {
+  const item = object(value, "value");
+  for (const [name, type] of Object.entries(schema)) {
+    const current = item[name];
+    if (current === undefined) throw new Error(`value.${name} is required`);
+    const actual = current === null ? "null" : Array.isArray(current) ? "array" : typeof current;
+    if (actual !== type) throw new Error(`value.${name} must be ${type}`);
+  }
+  if (Object.keys(item).some((name) => !(name in schema))) throw new Error("value has undeclared fields");
+  return item;
+}
+function validateWhere(value: unknown, schema: LogicalSchema): Record<string, string> {
+  if (value === undefined) return {};
+  const where = object(value, "where");
+  if (Object.keys(where).length > 8) throw new Error("where has too many fields");
+  const result: Record<string, string> = {};
+  for (const [field, target] of Object.entries(where)) {
+    if ((Object.keys(schema).length > 0 && !(field in schema)) || scalarIndexValue(target) === null) throw new Error("where is invalid");
+    result[field] = scalarIndexValue(target)!;
+  }
+  return result;
+}
+function limit(value: unknown): number {
+  if (value === undefined) return 100;
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > MAX_ITEMS)
+    throw new Error(`limit must be between 1 and ${MAX_ITEMS}`);
+  return value as number;
+}
+function updateLogicalIndexes(db: DatabaseSync, table: string, id: string, value: Record<string, unknown>, indexes: string[]): void {
+  db.prepare("DELETE FROM logical_table_indexes WHERE table_name=? AND row_id=?").run(table, id);
+  const insert = db.prepare("INSERT INTO logical_table_indexes(table_name,field,value_json,row_id) VALUES(?,?,?,?)");
+  for (const field of indexes) {
+    const encoded = scalarIndexValue(value[field]);
+    if (encoded !== null) insert.run(table, field, encoded, id);
+  }
+}
+function logicalTable(database: DatabaseSync, table: string): { schema: LogicalSchema; indexes: string[] } {
+  const found = row<{ schema_json: string; indexes_json: string }>(database, "SELECT schema_json,indexes_json FROM logical_tables WHERE name=?", table);
+  if (!found) throw new Error("Table not found");
+  try { return { schema: logicalSchema(JSON.parse(found.schema_json)), indexes: logicalIndexes(JSON.parse(found.indexes_json), logicalSchema(JSON.parse(found.schema_json))) }; }
+  catch { throw new Error("Table schema is invalid"); }
+}
+function tablePut(database: DatabaseSync, table: string, id: string, value: unknown, revision: unknown): unknown {
+  const spec = logicalTable(database, table);
+  const item = validValue(spec.schema, value);
+  const encoded = jsonValue(item), now = Date.now();
+  const current = row<{ revision: number }>(database, "SELECT revision FROM logical_table_rows WHERE table_name=? AND id=?", table, id);
+  if (current) {
+    if (expected(revision) !== current.revision) throw new Error("Row revision conflict");
+    database.prepare("UPDATE logical_table_rows SET value_json=?,revision=revision+1,updated_at=? WHERE table_name=? AND id=?").run(encoded, now, table, id);
+  } else {
+    if (revision !== undefined && revision !== 0) throw new Error("Row does not exist");
+    const count = row<{ count: number }>(database, "SELECT count(*) AS count FROM logical_table_rows WHERE table_name=?", table)!;
+    if (count.count >= MAX_ITEMS) throw new Error("Table row quota exceeded");
+    database.prepare("INSERT INTO logical_table_rows(table_name,id,value_json,revision,created_at,updated_at) VALUES(?,?,?,1,?,?)").run(table, id, encoded, now, now);
+  }
+  updateLogicalIndexes(database, table, id, item, spec.indexes);
+  const output = row<{ id: string; value_json: string; revision: number; created_at: number; updated_at: number }>(database, "SELECT id,value_json,revision,created_at,updated_at FROM logical_table_rows WHERE table_name=? AND id=?", table, id)!;
+  return { id: output.id, value: JSON.parse(output.value_json), revision: output.revision, createdAt: output.created_at, updatedAt: output.updated_at };
+}
+function tableDelete(database: DatabaseSync, table: string, id: string, revision: unknown): { deleted: true; id: string } {
+  if (database.prepare("DELETE FROM logical_table_rows WHERE table_name=? AND id=? AND revision=?").run(table, id, expected(revision)).changes !== 1)
+    throw new Error("Row revision conflict");
+  database.prepare("DELETE FROM logical_table_indexes WHERE table_name=? AND row_id=?").run(table, id);
+  return { deleted: true, id };
+}
 function microDatabaseAction(
   ctx: PlatformContext,
   action: string,
@@ -327,6 +450,75 @@ function microDatabaseAction(
   const resource = activeResource(ctx, "databases", input);
   const database = micro(ctx, resource.id);
   try {
+    if (action === "createTable") {
+      const name = text(input.table, "table", collectionName);
+      const schema = logicalSchema(input.schema);
+      const indexes = logicalIndexes(input.indexes, schema);
+      const now = Date.now();
+      try {
+        database.prepare("INSERT INTO logical_tables(name,schema_json,indexes_json,created_at,updated_at) VALUES(?,?,?,?,?)").run(name, JSON.stringify(schema), JSON.stringify(indexes), now, now);
+      } catch { throw new Error("Table already exists"); }
+      audit(ctx.store.db, "platform.databases.table_created", resource.id, name);
+      return { name, schema, indexes, revision: 1, createdAt: now, updatedAt: now };
+    }
+    if (action === "listTables")
+      return rows<{ name: string; schema_json: string; indexes_json: string; revision: number; created_at: number; updated_at: number }>(database, "SELECT name,schema_json,indexes_json,revision,created_at,updated_at FROM logical_tables ORDER BY name").map((item) => ({ name: item.name, schema: JSON.parse(item.schema_json), indexes: JSON.parse(item.indexes_json), revision: item.revision, createdAt: item.created_at, updatedAt: item.updated_at }));
+    if (action === "putRow") {
+      const table = text(input.table, "table", collectionName);
+      const id = text(input.id, "id", recordKey);
+      const output = tablePut(database, table, id, input.value, input.expectedRevision);
+      audit(ctx.store.db, "platform.databases.table_row_written", resource.id, `${table}/${id}`);
+      return output;
+    }
+    if (action === "queryRows") {
+      const table = text(input.table, "table", collectionName);
+      const spec = logicalTable(database, table);
+      const where = validateWhere(input.where, spec.schema);
+      const requested = limit(input.limit);
+      let candidates: string[] | null = null;
+      for (const [field, value] of Object.entries(where)) {
+        if (!spec.indexes.includes(field)) continue;
+        const matches = rows<{ row_id: string }>(database, "SELECT row_id FROM logical_table_indexes WHERE table_name=? AND field=? AND value_json=? ORDER BY row_id LIMIT ?", table, field, value, requested).map((item) => item.row_id);
+        candidates = candidates === null ? matches : candidates.filter((id) => matches.includes(id));
+      }
+      const values = candidates === null
+        ? rows<{ id: string; value_json: string; revision: number; created_at: number; updated_at: number }>(database, "SELECT id,value_json,revision,created_at,updated_at FROM logical_table_rows WHERE table_name=? ORDER BY id LIMIT ?", table, MAX_ITEMS)
+        : candidates.map((id) => row<{ id: string; value_json: string; revision: number; created_at: number; updated_at: number }>(database, "SELECT id,value_json,revision,created_at,updated_at FROM logical_table_rows WHERE table_name=? AND id=?", table, id)).filter((item): item is NonNullable<typeof item> => item !== null);
+      const field = input.orderBy === undefined ? undefined : text(object(input.orderBy, "orderBy").field, "orderBy.field", fieldName);
+      if (field !== undefined && !(field in spec.schema)) throw new Error("orderBy.field is invalid");
+      const descending = input.orderBy !== undefined && object(input.orderBy, "orderBy").direction === "desc";
+      return values.filter((item) => {
+        const value = JSON.parse(item.value_json) as Record<string, unknown>;
+        return Object.entries(where).every(([key, expectedValue]) => scalarIndexValue(value[key]) === expectedValue);
+      }).sort((left, right) => {
+        if (!field) return left.id.localeCompare(right.id);
+        const a = JSON.stringify((JSON.parse(left.value_json) as Record<string, unknown>)[field]);
+        const b = JSON.stringify((JSON.parse(right.value_json) as Record<string, unknown>)[field]);
+        return (descending ? -1 : 1) * a.localeCompare(b);
+      }).slice(0, requested).map((item) => ({ id: item.id, value: JSON.parse(item.value_json), revision: item.revision, createdAt: item.created_at, updatedAt: item.updated_at }));
+    }
+    if (action === "deleteTableRow") {
+      const table = text(input.table, "table", collectionName), id = text(input.id, "id", recordKey);
+      const output = tableDelete(database, table, id, input.expectedRevision);
+      audit(ctx.store.db, "platform.databases.table_row_deleted", resource.id, `${table}/${id}`);
+      return output;
+    }
+    if (action === "transaction") {
+      if (!Array.isArray(input.operations) || input.operations.length < 1 || input.operations.length > MAX_BATCH_ITEMS) throw new Error("operations must contain 1 to 100 items");
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const output = input.operations.map((raw) => {
+          const operation = object(raw, "operation");
+          const table = text(operation.table, "table", collectionName), id = text(operation.id, "id", recordKey);
+          if (operation.type === "put") return tablePut(database, table, id, operation.value, operation.expectedRevision);
+          if (operation.type === "delete") return tableDelete(database, table, id, operation.expectedRevision);
+          throw new Error("operation.type is invalid");
+        });
+        database.exec("COMMIT");
+        audit(ctx.store.db, "platform.databases.transaction", resource.id, String(output.length));
+        return { operations: output };
+      } catch (error) { database.exec("ROLLBACK"); throw error; }
+    }
     if (action === "insert") {
       const id = text(input.id, "id", /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
       const kind = text(input.kind, "kind", /^[a-z][a-z0-9_-]{0,62}$/);
@@ -501,6 +693,126 @@ function microRow(value: {
     createdAt: value.created_at,
     updatedAt: value.updated_at,
   };
+}
+
+function documentCollection(ctx: PlatformContext, resourceId: string, name: string): { schema: LogicalSchema; indexes: string[] } {
+  const item = row<{ schema_json: string; indexes_json: string }>(ctx.store.db, "SELECT schema_json,indexes_json FROM platform_document_collections WHERE resource_id=? AND name=?", resourceId, name);
+  if (!item) throw new Error("Collection not found");
+  try {
+    const rawSchema = JSON.parse(item.schema_json) as unknown;
+    const schema = rawSchema && typeof rawSchema === "object" && !Array.isArray(rawSchema) && Object.keys(rawSchema as object).length === 0 ? {} : logicalSchema(rawSchema);
+    return { schema, indexes: logicalIndexes(JSON.parse(item.indexes_json), schema) };
+  } catch { throw new Error("Collection schema is invalid"); }
+}
+function updateDocumentIndexes(ctx: PlatformContext, resourceId: string, collection: string, key: string, value: Record<string, unknown>, indexes: string[]): void {
+  ctx.store.db.prepare("DELETE FROM platform_document_collection_indexes WHERE resource_id=? AND collection=? AND record_key=?").run(resourceId, collection, key);
+  const insert = ctx.store.db.prepare("INSERT INTO platform_document_collection_indexes(resource_id,collection,field,value_json,record_key) VALUES(?,?,?,?,?)");
+  for (const field of indexes) { const encoded = scalarIndexValue(value[field]); if (encoded !== null) insert.run(resourceId, collection, field, encoded, key); }
+}
+function documentPut(ctx: PlatformContext, resourceId: string, collection: string, key: string, value: unknown, revision: unknown): unknown {
+  const spec = documentCollection(ctx, resourceId, collection);
+  const item = Object.keys(spec.schema).length ? validValue(spec.schema, value) : object(value, "value");
+  const encoded = jsonValue(item), now = Date.now();
+  const current = row<{ revision: number }>(ctx.store.db, "SELECT revision FROM platform_document_collection_records WHERE resource_id=? AND collection=? AND key=?", resourceId, collection, key);
+  if (current) {
+    if (expected(revision) !== current.revision) throw new Error("Record revision conflict");
+    ctx.store.db.prepare("UPDATE platform_document_collection_records SET value_json=?,revision=revision+1,updated_at=? WHERE resource_id=? AND collection=? AND key=?").run(encoded, now, resourceId, collection, key);
+  } else {
+    if (revision !== undefined && revision !== 0) throw new Error("Record does not exist");
+    const count = row<{ count: number }>(ctx.store.db, "SELECT count(*) AS count FROM platform_document_collection_records WHERE resource_id=? AND collection=?", resourceId, collection)!;
+    if (count.count >= MAX_ITEMS) throw new Error("Collection record quota exceeded");
+    ctx.store.db.prepare("INSERT INTO platform_document_collection_records(resource_id,collection,key,value_json,revision,updated_at) VALUES(?,?,?,?,1,?)").run(resourceId, collection, key, encoded, now);
+  }
+  updateDocumentIndexes(ctx, resourceId, collection, key, item, spec.indexes);
+  if (collection === "default") {
+    const legacy = row<{ revision: number }>(ctx.store.db, "SELECT revision FROM platform_data_records WHERE resource_id=? AND key=?", resourceId, key);
+    if (legacy) ctx.store.db.prepare("UPDATE platform_data_records SET value_json=?,revision=?,updated_at=? WHERE resource_id=? AND key=?").run(encoded, current ? current.revision + 1 : 1, now, resourceId, key);
+    else ctx.store.db.prepare("INSERT INTO platform_data_records(resource_id,key,value_json,revision,updated_at) VALUES(?,?,?,?,?)").run(resourceId, key, encoded, current ? current.revision + 1 : 1, now);
+  }
+  const output = row<RecordRow>(ctx.store.db, "SELECT key,value_json,revision,updated_at FROM platform_document_collection_records WHERE resource_id=? AND collection=? AND key=?", resourceId, collection, key)!;
+  return { ...decoded(output), collection };
+}
+function documentAction(ctx: PlatformContext, action: string, input: Record<string, unknown>): unknown {
+  if (action === "create" || action === "list" || action === "update" || action === "deleteResource") {
+    if (action === "create") return create(ctx, "documents", input);
+    if (action === "list") return resources(ctx, "documents");
+    return action === "update" ? summary(updateResource(ctx, "documents", input)) : removeResource(ctx, "documents", input);
+  }
+  const resource = activeResource(ctx, "documents", input);
+  if (action === "createCollection") {
+    const name = text(input.collection, "collection", collectionName), schema = logicalSchema(input.schema), indexes = logicalIndexes(input.indexes, schema), now = Date.now();
+    try { ctx.store.db.prepare("INSERT INTO platform_document_collections(resource_id,name,schema_json,indexes_json,created_at,updated_at) VALUES(?,?,?,?,?,?)").run(resource.id, name, JSON.stringify(schema), JSON.stringify(indexes), now, now); }
+    catch { throw new Error("Collection already exists"); }
+    audit(ctx.store.db, "platform.documents.collection_created", resource.id, name);
+    return { name, schema, indexes, revision: 1, createdAt: now, updatedAt: now };
+  }
+  if (action === "listCollections") return rows<{ name: string; schema_json: string; indexes_json: string; revision: number; created_at: number; updated_at: number }>(ctx.store.db, "SELECT name,schema_json,indexes_json,revision,created_at,updated_at FROM platform_document_collections WHERE resource_id=? ORDER BY name", resource.id).map((item) => ({ name: item.name, schema: JSON.parse(item.schema_json), indexes: JSON.parse(item.indexes_json), revision: item.revision, createdAt: item.created_at, updatedAt: item.updated_at }));
+  const collection = input.collection === undefined ? "default" : text(input.collection, "collection", collectionName);
+  if (action === "put") {
+    const key = text(input.key, "key", /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/);
+    const output = documentPut(ctx, resource.id, collection, key, input.value, input.expectedRevision);
+    audit(ctx.store.db, "platform.documents.put", resource.id, `${collection}/${key}`);
+    return output;
+  }
+  if (action === "get") {
+    documentCollection(ctx, resource.id, collection);
+    const key = text(input.key, "key", /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/);
+    const found = row<RecordRow>(ctx.store.db, "SELECT key,value_json,revision,updated_at FROM platform_document_collection_records WHERE resource_id=? AND collection=? AND key=?", resource.id, collection, key);
+    if (!found) throw new Error("Key not found");
+    return { ...decoded(found), collection };
+  }
+  if (action === "delete") {
+    const key = text(input.key, "key", /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/);
+    if (ctx.store.db.prepare("DELETE FROM platform_document_collection_records WHERE resource_id=? AND collection=? AND key=? AND revision=?").run(resource.id, collection, key, expected(input.expectedRevision)).changes !== 1) throw new Error("Record revision conflict");
+    ctx.store.db.prepare("DELETE FROM platform_document_collection_indexes WHERE resource_id=? AND collection=? AND record_key=?").run(resource.id, collection, key);
+    if (collection === "default") ctx.store.db.prepare("DELETE FROM platform_data_records WHERE resource_id=? AND key=?").run(resource.id, key);
+    audit(ctx.store.db, "platform.documents.deleted", resource.id, `${collection}/${key}`);
+    return { deleted: true, key, collection };
+  }
+  if (action === "listRecords" || action === "query") {
+    const spec = documentCollection(ctx, resource.id, collection), where = validateWhere(input.where, spec.schema), requested = limit(input.limit);
+    let candidates: string[] | null = null;
+    for (const [field, value] of Object.entries(where)) if (spec.indexes.includes(field)) {
+      const matches = rows<{ record_key: string }>(ctx.store.db, "SELECT record_key FROM platform_document_collection_indexes WHERE resource_id=? AND collection=? AND field=? AND value_json=? ORDER BY record_key LIMIT ?", resource.id, collection, field, value, requested).map((item) => item.record_key);
+      candidates = candidates === null ? matches : candidates.filter((key) => matches.includes(key));
+    }
+    const all = candidates === null ? rows<RecordRow>(ctx.store.db, "SELECT key,value_json,revision,updated_at FROM platform_document_collection_records WHERE resource_id=? AND collection=? ORDER BY key LIMIT ?", resource.id, collection, MAX_ITEMS) : candidates.map((key) => row<RecordRow>(ctx.store.db, "SELECT key,value_json,revision,updated_at FROM platform_document_collection_records WHERE resource_id=? AND collection=? AND key=?", resource.id, collection, key)).filter((item): item is RecordRow => item !== null);
+    return all.filter((item) => { const value = JSON.parse(item.value_json) as Record<string, unknown>; return Object.entries(where).every(([field, expectedValue]) => scalarIndexValue(value[field]) === expectedValue); }).slice(0, requested).map((item) => ({ ...decoded(item), collection }));
+  }
+  if (action === "batch") {
+    if (!Array.isArray(input.operations) || input.operations.length < 1 || input.operations.length > MAX_BATCH_ITEMS) throw new Error("operations must contain 1 to 100 items");
+    ctx.store.db.exec("SAVEPOINT platform_document_batch");
+    try {
+      const operations = input.operations.map((raw) => { const operation = object(raw, "operation"), target = operation.collection === undefined ? "default" : text(operation.collection, "collection", collectionName), key = text(operation.key, "key", /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/); if (operation.type === "put") return documentPut(ctx, resource.id, target, key, operation.value, operation.expectedRevision); if (operation.type === "delete") { const result = ctx.store.db.prepare("DELETE FROM platform_document_collection_records WHERE resource_id=? AND collection=? AND key=? AND revision=?").run(resource.id, target, key, expected(operation.expectedRevision)); if (result.changes !== 1) throw new Error("Record revision conflict"); ctx.store.db.prepare("DELETE FROM platform_document_collection_indexes WHERE resource_id=? AND collection=? AND record_key=?").run(resource.id, target, key); if (target === "default") ctx.store.db.prepare("DELETE FROM platform_data_records WHERE resource_id=? AND key=?").run(resource.id, key); return { deleted: true, key, collection: target }; } throw new Error("operation.type is invalid"); });
+      ctx.store.db.exec("RELEASE SAVEPOINT platform_document_batch");
+      audit(ctx.store.db, "platform.documents.batch", resource.id, String(operations.length));
+      return { operations };
+    } catch (error) { ctx.store.db.exec("ROLLBACK TO SAVEPOINT platform_document_batch; RELEASE SAVEPOINT platform_document_batch"); throw error; }
+  }
+  if (action === "export") {
+    const collections = rows<{ name: string; schema_json: string; indexes_json: string }>(ctx.store.db, "SELECT name,schema_json,indexes_json FROM platform_document_collections WHERE resource_id=? ORDER BY name", resource.id).map((item) => ({ name: item.name, schema: JSON.parse(item.schema_json), indexes: JSON.parse(item.indexes_json) }));
+    const records = rows<{ collection: string; key: string; value_json: string }>(ctx.store.db, "SELECT collection,key,value_json FROM platform_document_collection_records WHERE resource_id=? ORDER BY collection,key", resource.id).map((item) => ({ collection: item.collection, key: item.key, value: JSON.parse(item.value_json) }));
+    return { resource: summary(resource), collections, records };
+  }
+  if (action === "import") {
+    const data = object(input.data, "data"), collections = Array.isArray(data.collections) ? data.collections : [], records = Array.isArray(data.records) ? data.records : [];
+    if (collections.length > 64 || records.length > MAX_ITEMS) throw new Error("document import is invalid");
+    if (ctx.store.db.prepare("UPDATE platform_data_resources SET revision=revision+1,updated_at=? WHERE id=? AND revision=?").run(Date.now(), resource.id, expected(input.expectedRevision)).changes !== 1) throw new Error("Resource revision conflict");
+    ctx.store.db.exec("SAVEPOINT platform_document_import");
+    try {
+      ctx.store.db.prepare("DELETE FROM platform_document_collection_records WHERE resource_id=?").run(resource.id);
+      ctx.store.db.prepare("DELETE FROM platform_document_collection_indexes WHERE resource_id=?").run(resource.id);
+      ctx.store.db.prepare("DELETE FROM platform_data_records WHERE resource_id=?").run(resource.id);
+      ctx.store.db.prepare("DELETE FROM platform_document_collections WHERE resource_id=?").run(resource.id);
+      const definitions = collections.length ? collections : [{ name: "default", schema: {}, indexes: [] }];
+      for (const raw of definitions) { const definition = object(raw, "collection"), name = text(definition.name, "collection", collectionName), rawSchema = object(definition.schema, "schema"), schema = Object.keys(rawSchema).length ? logicalSchema(rawSchema) : {}, indexes = logicalIndexes(definition.indexes, schema); ctx.store.db.prepare("INSERT INTO platform_document_collections(resource_id,name,schema_json,indexes_json,created_at,updated_at) VALUES(?,?,?,?,?,?)").run(resource.id, name, JSON.stringify(schema), JSON.stringify(indexes), Date.now(), Date.now()); }
+      for (const raw of records) { const item = object(raw, "record"), collection = item.collection === undefined ? "default" : text(item.collection, "collection", collectionName), key = text(item.key, "key", /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/); documentPut(ctx, resource.id, collection, key, item.value, 0); }
+      ctx.store.db.exec("RELEASE SAVEPOINT platform_document_import");
+    } catch (error) { ctx.store.db.exec("ROLLBACK TO SAVEPOINT platform_document_import; RELEASE SAVEPOINT platform_document_import"); throw error; }
+    audit(ctx.store.db, "platform.documents.imported", resource.id);
+    return documentAction(ctx, "export", { resourceId: resource.id });
+  }
+  throw new Error("Unsupported document action");
 }
 function recordAction(
   ctx: PlatformContext,
@@ -847,6 +1159,9 @@ function snapshot(
       expiresAt: number | null;
       records: Array<{ key: string; value: unknown }>;
       rows?: Array<{ id: string; kind: string; value: unknown }>;
+      tables?: Array<{ name: string; schema: Record<string, unknown>; indexes: string[]; rows: Array<{ id: string; value: unknown }> }>;
+      collections?: Array<{ name: string; schema: Record<string, unknown>; indexes: string[] }>;
+      documentRecords?: Array<{ collection: string; key: string; value: unknown }>;
     }>;
     const runtime = snapshot.runtime as RuntimeSnapshot | undefined;
     const now = Date.now();
@@ -871,6 +1186,8 @@ function snapshot(
             now,
             now,
           );
+        if (source.domain === "documents" && !source.collections)
+          ctx.store.db.prepare("INSERT INTO platform_document_collections(resource_id,name,schema_json,indexes_json,created_at,updated_at) VALUES(?,?,?,?,?,?)").run(id, "default", "{}", "[]", now, now);
         if (source.domain === "databases") {
           const isolated = micro(ctx, id);
           try {
@@ -880,9 +1197,20 @@ function snapshot(
                   "INSERT INTO rows(id,kind,value_json,revision,created_at,updated_at) VALUES(?,?,?,1,?,?)",
                 )
                 .run(value.id, value.kind, jsonValue(value.value), now, now);
+            for (const table of source.tables ?? []) {
+              const schema = logicalSchema(table.schema), indexes = logicalIndexes(table.indexes, schema);
+              isolated.prepare("INSERT INTO logical_tables(name,schema_json,indexes_json,created_at,updated_at) VALUES(?,?,?,?,?)").run(text(table.name, "table", collectionName), JSON.stringify(schema), JSON.stringify(indexes), now, now);
+              for (const value of table.rows) tablePut(isolated, table.name, text(value.id, "id", recordKey), value.value, 0);
+            }
           } finally {
             isolated.close();
           }
+        } else if (source.domain === "documents" && source.collections) {
+          for (const collection of source.collections) {
+            const schema = Object.keys(collection.schema).length ? logicalSchema(collection.schema) : {};
+            ctx.store.db.prepare("INSERT INTO platform_document_collections(resource_id,name,schema_json,indexes_json,created_at,updated_at) VALUES(?,?,?,?,?,?)").run(id, text(collection.name, "collection", collectionName), JSON.stringify(schema), JSON.stringify(logicalIndexes(collection.indexes, schema)), now, now);
+          }
+          for (const record of source.documentRecords ?? []) documentPut(ctx, id, text(record.collection, "collection", collectionName), text(record.key, "key", /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/), record.value, 0);
         } else
           for (const record of source.records)
             ctx.store.db
@@ -936,10 +1264,18 @@ function resourcesForSnapshot(ctx: PlatformContext) {
             kind: value.kind,
             value: JSON.parse(value.value_json),
           })),
+          tables: rows<{ name: string; schema_json: string; indexes_json: string }>(isolated, "SELECT name,schema_json,indexes_json FROM logical_tables ORDER BY name").map((table) => ({ name: table.name, schema: JSON.parse(table.schema_json), indexes: JSON.parse(table.indexes_json), rows: rows<{ id: string; value_json: string }>(isolated, "SELECT id,value_json FROM logical_table_rows WHERE table_name=? ORDER BY id", table.name).map((value) => ({ id: value.id, value: JSON.parse(value.value_json) })) })),
         };
       } finally {
         isolated.close();
       }
+    }
+    if (resource.domain === "documents") {
+      return {
+        domain: resource.domain, name: resource.name, expiresAt: resource.expires_at, rows: [], records: [],
+        collections: rows<{ name: string; schema_json: string; indexes_json: string }>(ctx.store.db, "SELECT name,schema_json,indexes_json FROM platform_document_collections WHERE resource_id=? ORDER BY name", resource.id).map((item) => ({ name: item.name, schema: JSON.parse(item.schema_json), indexes: JSON.parse(item.indexes_json) })),
+        documentRecords: rows<{ collection: string; key: string; value_json: string }>(ctx.store.db, "SELECT collection,key,value_json FROM platform_document_collection_records WHERE resource_id=? ORDER BY collection,key", resource.id).map((item) => ({ collection: item.collection, key: item.key, value: JSON.parse(item.value_json) })),
+      };
     }
     return {
       domain: resource.domain,
@@ -1069,9 +1405,10 @@ export async function execute(
   if (domain === "snapshots") return snapshot(ctx, input);
   if (!["databases", "documents", "buckets"].includes(domain))
     throw new Error("Unsupported data-plane domain");
+  if (domain === "documents") return documentAction(ctx, action, input);
   if (
     domain === "databases" &&
-    ["insert", "select", "getRow", "deleteRow", "export", "import"].includes(
+    ["insert", "select", "getRow", "deleteRow", "export", "import", "createTable", "listTables", "putRow", "queryRows", "deleteTableRow", "transaction"].includes(
       action,
     )
   )

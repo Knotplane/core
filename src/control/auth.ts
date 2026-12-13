@@ -54,6 +54,19 @@ export function sessionCookie(sessionId: string, secure: boolean): string {
   return `kp_session=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200${secure ? "; Secure" : ""}`;
 }
 
-export function expireSessionCookie(): string {
-  return "kp_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
+export function expireSessionCookie(secure = false): string {
+  return `kp_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`;
+}
+
+/** A short-lived, HttpOnly binding for a discoverable WebAuthn ceremony. */
+export function passkeyChallengeCookie(
+  challengeId: string,
+  browserToken: string,
+  secure: boolean,
+): string {
+  return `kp_passkey_challenge=${encodeURIComponent(`${challengeId}.${browserToken}`)}; Path=/api/v1/passkeys/authentication; HttpOnly; SameSite=Strict; Max-Age=300${secure ? "; Secure" : ""}`;
+}
+
+export function expirePasskeyChallengeCookie(secure = false): string {
+  return `kp_passkey_challenge=; Path=/api/v1/passkeys/authentication; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`;
 }

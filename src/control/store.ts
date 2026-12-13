@@ -20,6 +20,8 @@ import type {
 } from "./types.ts";
 import { ResourceStore, type SecretVault } from "./resources.ts";
 import { preDeployCommand } from "./service-spec.ts";
+import { rpcBindings, rpcContract, validateRpcEnvironment, type RpcServiceDeclaration } from "./rpc-contract.ts";
+import { rpcEnvironment, rpcSecrets } from "./rpc-runtime.ts";
 
 const internalServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const runtimeAliasPattern = /^[A-Z][A-Z0-9_]{0,62}$/;
@@ -66,6 +68,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), name TEXT NOT NULL, image TEXT NOT NULL, desired TEXT NOT NULL CHECK(desired IN ('running','stopped')), state TEXT NOT NULL, container_id TEXT, revision_id TEXT NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(environment_id, name));
       CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(id), spec_json TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(id), revision_id TEXT, desired TEXT, state TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, idempotency_key TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(service_id, idempotency_key));
+      CREATE TABLE IF NOT EXISTS operation_dependencies (
+        operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+        depends_on_operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+        PRIMARY KEY(operation_id, depends_on_operation_id),
+        CHECK(operation_id <> depends_on_operation_id)
+      );
+      CREATE INDEX IF NOT EXISTS operation_dependencies_target ON operation_dependencies(depends_on_operation_id);
       CREATE TABLE IF NOT EXISTS audit_events (id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT, detail TEXT, created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS operations_ready ON operations(state, next_attempt_at);
     `);
@@ -237,6 +246,8 @@ export class Store {
     spec: ServiceSpec,
     idempotencyKey: string | null,
     plannedLinkTargets: ReadonlySet<string> = new Set(),
+    plannedRpcDeclarations: RpcServiceDeclaration[] = [],
+    initiallyBlocked = false,
   ): { serviceId: string; operationId: string } {
     const normalizedSpec = normalizePreDeploy(spec);
     const replay = this.operationForAnyKey(idempotencyKey);
@@ -246,6 +257,7 @@ export class Store {
       .get(environmentId);
     if (!environment) throw new Error("Environment not found");
     this.validateLinks(environmentId, name, normalizedSpec, plannedLinkTargets);
+    this.validateRpcConfiguration(environmentId, name, normalizedSpec, plannedRpcDeclarations);
     this.ensureDomainsAvailable(normalizedSpec.domains, null);
     const serviceId = randomUUID();
     const revisionId = randomUUID();
@@ -284,6 +296,8 @@ export class Store {
         "running",
         now,
         idempotencyKey,
+        "reconcile",
+        initiallyBlocked ? "blocked" : "queued",
       );
       this.audit("owner", "service.created", serviceId, normalizedSpec.source.kind);
       this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
@@ -370,7 +384,11 @@ export class Store {
     preserveBindings = false,
     preserveLinks = false,
     preservePreDeploy = false,
+    preserveRpc = false,
+    preserveRpcBindings = false,
     plannedLinkTargets: ReadonlySet<string> = new Set(),
+    plannedRpcDeclarations: RpcServiceDeclaration[] = [],
+    initiallyBlocked = false,
   ): { serviceId: string; operationId: string } {
     const normalizedSpec = normalizePreDeploy(spec);
     const existing = this.operationForKey(serviceId, idempotencyKey);
@@ -381,8 +399,11 @@ export class Store {
       ...normalizedSpec,
       ...(preserveLinks ? { links: current.spec.links } : {}),
       ...(preservePreDeploy ? { preDeploy: current.spec.preDeploy } : {}),
+      ...(preserveRpc ? { rpc: current.spec.rpc } : {}),
+      ...(preserveRpcBindings ? { rpcBindings: current.spec.rpcBindings } : {}),
     };
     this.validateLinks(current.environmentId, current.name, deploymentSpec, plannedLinkTargets);
+    this.validateRpcConfiguration(current.environmentId, current.name, deploymentSpec, plannedRpcDeclarations, current.id);
     this.validateLinkedDependants(current, deploymentSpec);
     this.ensureDomainsAvailable(deploymentSpec.domains, serviceId);
     const revisionId = randomUUID();
@@ -422,6 +443,8 @@ export class Store {
         "running",
         now,
         idempotencyKey,
+        "reconcile",
+        initiallyBlocked ? "blocked" : "queued",
       );
       this.audit("owner", "service.deployed", serviceId, revisionId);
       this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");
@@ -449,6 +472,7 @@ export class Store {
     if (!revision) throw new Error("No earlier revision is available");
     const spec = parseSpec(revision.spec_json);
     this.ensureDomainsAvailable(spec.domains, serviceId);
+    this.validateRpcConfiguration(current.environmentId, current.name, spec, [], current.id);
     const operationId = randomUUID();
     const now = Date.now();
     this.db.exec("SAVEPOINT knotplane_store_mutation");
@@ -506,10 +530,39 @@ export class Store {
       .get(id) as Record<string, unknown> | undefined;
     return row ? this.mapOperation(row) : null;
   }
+  setOperationDependencies(operationId: string, dependencies: readonly string[]): void {
+    const unique = [...new Set(dependencies)].filter((id) => id !== operationId);
+    if (unique.length !== dependencies.length) throw new Error("Operation dependency is invalid");
+    if (!this.getOperation(operationId) || unique.some((id) => !this.getOperation(id))) throw new Error("Operation dependency is unavailable");
+    for (const dependency of unique)
+      this.db.prepare("INSERT OR IGNORE INTO operation_dependencies(operation_id, depends_on_operation_id) VALUES (?, ?)").run(operationId, dependency);
+  }
+  activateOperations(operationIds: readonly string[]): void {
+    const now = Date.now();
+    for (const id of new Set(operationIds))
+      this.db.prepare("UPDATE operations SET state = 'queued', updated_at = ? WHERE id = ? AND state = 'blocked'").run(now, id);
+  }
+  operationDependencyFailed(operationId: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM operation_dependencies d JOIN operations prerequisite ON prerequisite.id = d.depends_on_operation_id
+      WHERE d.operation_id = ? AND prerequisite.state IN ('failed', 'cancelled') LIMIT 1
+    `).get(operationId));
+  }
+  failBlockedOperation(operationId: string): boolean {
+    const result = this.db.prepare(
+      "UPDATE operations SET state = 'failed', error = 'A required RPC provider update failed', updated_at = ? WHERE id = ? AND state IN ('blocked', 'queued')",
+    ).run(Date.now(), operationId);
+    return Number(result.changes) === 1;
+  }
   nextOperation(): OperationRow | null {
     const row = this.db
       .prepare(
-        "SELECT id, service_id, revision_id, desired, kind, state, error, attempts, next_attempt_at, created_at, updated_at FROM operations WHERE state = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at, created_at, id LIMIT 1",
+        `SELECT o.id, o.service_id, o.revision_id, o.desired, o.kind, o.state, o.error, o.attempts, o.next_attempt_at, o.created_at, o.updated_at
+         FROM operations o WHERE o.state = 'queued' AND o.next_attempt_at <= ?
+         AND NOT EXISTS (
+           SELECT 1 FROM operation_dependencies d JOIN operations prerequisite ON prerequisite.id = d.depends_on_operation_id
+           WHERE d.operation_id = o.id AND prerequisite.state <> 'succeeded'
+         ) ORDER BY o.next_attempt_at, o.created_at, o.id LIMIT 1`,
       )
       .get(Date.now()) as Record<string, unknown> | undefined;
     return row ? this.mapOperation(row) : null;
@@ -647,7 +700,7 @@ export class Store {
       service.revisionId,
       service.environmentId,
     ).environment;
-    return { ...environment, ...this.linkRuntime(service) };
+    return { ...environment, ...this.linkRuntime(service), ...rpcEnvironment(this, service) };
   }
   sensitiveValuesFor(serviceId: string): string[] {
     const row = this.db
@@ -671,6 +724,7 @@ export class Store {
       .flatMap((revisionId) =>
         this.resources.redactionValues(revisionId, row.environment_id),
       )
+      .concat(rpcSecrets(this, serviceId))
       .sort((left, right) => right.length - left.length);
   }
   redactSecretsForService(serviceId: string, value: string): string {
@@ -730,7 +784,10 @@ export class Store {
     }
     const active = this.db
       .prepare(
-        "SELECT DISTINCT service_id FROM operations WHERE state IN ('queued', 'running')",
+      // Blocked RPC operations are intentionally durable work. Treat them as
+      // active during recovery so a generic reconciliation operation cannot
+      // bypass their provider prerequisite.
+      "SELECT DISTINCT service_id FROM operations WHERE state IN ('queued', 'running', 'blocked')",
       )
       .all() as Array<{ service_id: string }>;
     const activeIds = new Set(active.map((item) => item.service_id));
@@ -767,6 +824,17 @@ export class Store {
     projects: Array<{ id: string; name: string }>;
     environments: EnvironmentSummary[];
     services: ServiceSummary[];
+    activityEvents: Array<{
+      id: string;
+      environmentId: string;
+      serviceId: string;
+      name: string;
+      kind: "reconcile" | "restart" | "rollback";
+      desired: "running" | "stopped";
+      state: "succeeded" | "failed" | "cancelled" | "queued" | "running";
+      createdAt: number;
+      updatedAt: number;
+    }>;
   } {
     const projects = this.db
       .prepare("SELECT id, name FROM projects ORDER BY name")
@@ -780,12 +848,33 @@ export class Store {
       (SELECT id FROM operations o WHERE o.service_id = s.id AND o.state IN ('queued','running') ORDER BY o.created_at DESC LIMIT 1) AS operation_id FROM services s JOIN environments e ON e.id = s.environment_id JOIN revisions r ON r.id = s.revision_id ORDER BY s.name`,
       )
       .all() as Record<string, unknown>[];
+    // Activity is intentionally metadata-only: no operation error, service
+    // variables, request payload, container ID, or log line is selected. The
+    // window keeps a bounded history for every Environment independently.
+    const activityRows = this.db.prepare(`
+      SELECT id, environment_id, service_id, name, kind, desired, state, created_at, updated_at FROM (
+        SELECT o.id, s.environment_id, o.service_id, s.name, o.kind, o.desired, o.state, o.created_at, o.updated_at,
+          ROW_NUMBER() OVER (PARTITION BY s.environment_id ORDER BY o.updated_at DESC, o.created_at DESC, o.id DESC) AS activity_rank
+        FROM operations o JOIN services s ON s.id = o.service_id
+        WHERE o.kind IN ('reconcile', 'restart', 'rollback')
+          AND o.desired IN ('running', 'stopped')
+          AND o.state IN ('succeeded', 'failed', 'cancelled', 'queued', 'running')
+      ) WHERE activity_rank <= 50
+      ORDER BY environment_id, updated_at DESC, created_at DESC, id DESC
+    `).all() as Array<Record<string, unknown>>;
     return {
       projects,
       environments,
       services: rows.map((row) =>
         this.mapService(row, (row.operation_id as string | null) ?? null),
       ),
+      activityEvents: activityRows.map((row) => ({
+        id: String(row.id), environmentId: String(row.environment_id), serviceId: String(row.service_id), name: String(row.name),
+        kind: row.kind as "reconcile" | "restart" | "rollback",
+        desired: row.desired as "running" | "stopped",
+        state: row.state as "succeeded" | "failed" | "cancelled" | "queued" | "running",
+        createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
+      })),
     };
   }
   private mapService(
@@ -823,6 +912,8 @@ export class Store {
       bindings: runtime.bindings,
       links: spec.links ?? {},
       ...(spec.preDeploy ? { preDeploy: [...spec.preDeploy] } : {}),
+      ...(spec.rpc ? { rpc: spec.rpc } : {}),
+      rpcBindings: spec.rpcBindings ?? {},
       limits: spec.limits,
       variableNames: runtime.variableNames,
     };
@@ -873,6 +964,47 @@ export class Store {
         throw new Error("A service link target must be a web service");
       if (!internalServiceNamePattern.test(target.name))
         throw new Error("A service link target name cannot be exposed privately");
+    }
+  }
+  private validateRpcConfiguration(
+    environmentId: string,
+    serviceName: string,
+    candidate: ServiceSpec,
+    planned: RpcServiceDeclaration[] = [],
+    existingServiceId?: string,
+  ): void {
+    if (candidate.rpc && existingServiceId && this.hasScalePolicy(existingServiceId))
+      throw new Error("An RPC provider cannot be added to a service with a scale policy");
+    const prior = this.rpcDeclarations(environmentId);
+    const desired = new Map(prior.map((service) => [service.name, service]));
+    for (const declaration of planned) desired.set(declaration.name, declaration);
+    desired.set(serviceName, { name: serviceName, kind: candidate.kind, port: candidate.port, rpc: candidate.rpc, rpcBindings: candidate.rpcBindings });
+    validateRpcEnvironment([...desired.values()], prior);
+    const beforeBindings = prior.find((service) => service.name === serviceName)?.rpcBindings ?? {};
+    const afterBindings = candidate.rpcBindings ?? {};
+    if (planned.length === 0 && JSON.stringify(beforeBindings) !== JSON.stringify(afterBindings)) {
+      const providers = new Set([...Object.values(beforeBindings), ...Object.values(afterBindings)].map((binding) => binding.service));
+      for (const provider of providers) {
+        const row = this.db.prepare("SELECT state FROM services WHERE environment_id = ? AND name = ?").get(environmentId, provider) as { state: ServiceState } | undefined;
+        if (row?.state === "running") throw new Error("RPC binding changes require a Change plan while the provider is running");
+      }
+    }
+  }
+  private rpcDeclarations(environmentId: string): RpcServiceDeclaration[] {
+    const rows = this.db.prepare(
+      "SELECT s.name, r.spec_json FROM services s JOIN revisions r ON r.id = s.revision_id WHERE s.environment_id = ?",
+    ).all(environmentId) as Array<{ name: string; spec_json: string }>;
+    return rows.map((row) => {
+      const spec = parseSpec(row.spec_json);
+      return { name: row.name, kind: spec.kind, port: spec.port, rpc: spec.rpc, rpcBindings: spec.rpcBindings };
+    });
+  }
+  private hasScalePolicy(serviceId: string): boolean {
+    try {
+      return Boolean(this.db.prepare("SELECT 1 FROM scale_policies WHERE service_id = ? LIMIT 1").get(serviceId));
+    } catch {
+      // Scaling is installed lazily; absence means no policy exists yet.
+      return false;
     }
   }
   private linkRuntime(service: ServiceRow): Record<string, string> {
@@ -962,12 +1094,13 @@ export class Store {
     now: number,
     idempotencyKey: string | null,
     kind: OperationKind = "reconcile",
+    state: "queued" | "blocked" = "queued",
   ): void {
     this.db
       .prepare(
-        "INSERT INTO operations(id, service_id, revision_id, desired, kind, state, error, attempts, next_attempt_at, idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?, ?)",
+        "INSERT INTO operations(id, service_id, revision_id, desired, kind, state, error, attempts, next_attempt_at, idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)",
       )
-      .run(id, serviceId, revisionId, desired, kind, now, idempotencyKey, now, now);
+      .run(id, serviceId, revisionId, desired, kind, state, now, idempotencyKey, now, now);
   }
   private ensureColumn(
     table: string,
@@ -1029,15 +1162,23 @@ function parseSpec(serialized: string): ServiceSpec {
     : preDeployCommand(value.preDeploy);
   if (preDeploy === null)
     throw new Error("Stored pre-deploy command is invalid");
+  const kind = value.kind === "web" ? "web" : "bot";
+  const port = typeof value.port === "number" ? value.port : undefined;
+  const rpc = value.rpc === undefined ? undefined : rpcContract(value.rpc, kind, port);
+  const configuredRpcBindings = value.rpcBindings === undefined ? undefined : rpcBindings(value.rpcBindings);
+  if ((value.rpc !== undefined && !rpc) || (value.rpcBindings !== undefined && !configuredRpcBindings))
+    throw new Error("Stored RPC service configuration is invalid");
   return {
     source: value.source,
-    kind: value.kind === "web" ? "web" : "bot",
-    ...(value.port ? { port: value.port } : {}),
+    kind,
+    ...(port === undefined ? {} : { port }),
     domains: value.domains ?? [],
     variables: value.variables ?? {},
     bindings: value.bindings ?? {},
     links: value.links ?? {},
     ...(preDeploy?.length ? { preDeploy } : {}),
+    ...(rpc ? { rpc } : {}),
+    ...(configuredRpcBindings && Object.keys(configuredRpcBindings).length ? { rpcBindings: configuredRpcBindings } : {}),
     limits: value.limits ?? {},
   };
 }

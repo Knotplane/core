@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import http from "node:http";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -17,6 +18,7 @@ const command = promisify(execFile);
 const coreDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const composeProject = process.env.KNOTPLANE_E2E_COMPOSE_PROJECT ?? "knotplane-check";
 const controlUrl = new URL(process.env.KNOTPLANE_E2E_URL ?? "http://127.0.0.1:4310/api/v1/");
+const sitesUrl = new URL(process.env.KNOTPLANE_E2E_SITES_URL ?? "http://sites.localhost:4311/");
 const timeoutMs = Number.parseInt(process.env.KNOTPLANE_E2E_TIMEOUT_MS ?? "300000", 10);
 const runId = `${Date.now().toString(36)}${randomUUID().slice(0, 8).replaceAll("-", "")}`;
 let cookie = "";
@@ -25,6 +27,7 @@ let stage = "preflight";
 function requireOptIn() {
   if (process.env.KNOTPLANE_E2E !== "1") throw new Error("Refusing to run. Set KNOTPLANE_E2E=1.");
   if (!/^(?:127\.0\.0\.1|localhost|::1)$/.test(controlUrl.hostname)) throw new Error("KNOTPLANE_E2E_URL must use loopback");
+  if (sitesUrl.protocol !== "http:" || !/^(?:sites\.localhost|localhost|127\.0\.0\.1|::1)$/.test(sitesUrl.hostname)) throw new Error("KNOTPLANE_E2E_SITES_URL must use a loopback site origin");
   if (!/^knotplane-(?:check|e2e)[a-z0-9_-]*$/.test(composeProject)) throw new Error("KNOTPLANE_E2E_COMPOSE_PROJECT must be dedicated");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 600_000) throw new Error("KNOTPLANE_E2E_TIMEOUT_MS must be between 10000 and 600000");
 }
@@ -70,6 +73,18 @@ async function failure(path, body, status, token) {
   const payload = await response.json();
   assert.equal(response.status, status, `${path} should return ${status}`);
   assert.equal(typeof payload.error, "string", `${path} should return a structured error`);
+}
+
+async function siteGet(path) {
+  const port = Number(sitesUrl.port || 80);
+  return new Promise((resolve, reject) => {
+    const request = http.request({ hostname: "127.0.0.1", port, path, method: "GET", headers: { host: sitesUrl.host } }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      response.on("end", () => resolve({ status: response.statusCode ?? 500, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    request.on("error", reject); request.end();
+  });
 }
 
 async function waitFor(label, task) {
@@ -139,6 +154,19 @@ async function main() {
   assert.equal(firstRun.output.value, 49);
   const replay = await platform("workers", "run", runInput);
   assert.equal(replay.id, firstRun.id, "worker idempotency must return the original run");
+
+  stage = "running an isolated trusted sandbox and publishing its session preview";
+  const sandbox = await platform("sessions", "create", { ...scope, groupId: source.id, name: `sandbox-${runId}` });
+  await platform("sessions", "files", { ...scope, groupId: source.id, sessionId: sandbox.id, fileAction: "write", path: "package.json", content: JSON.stringify({ scripts: { build: "node build.mjs" } }) });
+  await platform("sessions", "files", { ...scope, groupId: source.id, sessionId: sandbox.id, fileAction: "write", path: "build.mjs", content: 'import { writeFileSync } from "node:fs"; writeFileSync("index.html", "<main>Sandbox preview</main>"); process.stdout.write("built static preview")' });
+  const sandboxRun = await platform("sessions", "sandbox", { ...scope, groupId: source.id, sessionId: sandbox.id, command: ["npm", "run", "build"], artifacts: ["index.html"], timeoutMs: 15_000 });
+  assert.equal(sandboxRun.status, "succeeded"); assert.equal(sandboxRun.output.exitCode, 0); assert.match(sandboxRun.output.stdout, /built static preview/);
+  const artifact = await platform("sessions", "files", { ...scope, groupId: source.id, sessionId: sandbox.id, fileAction: "read", path: sandboxRun.output.artifactPath });
+  assert.match(artifact.content, /built static preview/);
+  const preview = await platform("sessions", "preview", { ...scope, groupId: source.id, sessionId: sandbox.id, paths: ["index.html"] });
+  const previewResponse = await siteGet(preview.urlPath);
+  assert.equal(previewResponse.status, 200); assert.match(previewResponse.body, /Sandbox preview/);
+  await failure("platform/sessions/sandbox", { ...scope, groupId: source.id, sessionId: sandbox.id, command: ["sh", "-c", "id"], artifacts: ["index.html"] }, 409);
 
   stage = "sending, receiving and acknowledging a queue message";
   const queue = await platform("queues", "create", { ...scope, groupId: source.id, name: `events-${runId}` });

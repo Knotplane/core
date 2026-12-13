@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Changes } from "./changes.ts";
 import { Groups } from "./groups.ts";
 import type { PlatformContext, PlatformDeps } from "./platform-contract.ts";
@@ -87,7 +87,7 @@ export function install(store: Store): void {
     CREATE TABLE IF NOT EXISTS automation_crons (
       id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
       name TEXT NOT NULL, queue_id TEXT REFERENCES automation_queues(id), expression TEXT NOT NULL,
-      payload_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, overlap TEXT NOT NULL,
+      timezone TEXT NOT NULL DEFAULT 'UTC', payload_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, overlap TEXT NOT NULL,
       last_slot INTEGER, created_at INTEGER NOT NULL, UNIQUE(group_id, name)
     );
     CREATE TABLE IF NOT EXISTS automation_cron_runs (
@@ -100,6 +100,14 @@ export function install(store: Store): void {
       name TEXT NOT NULL, actor_key TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
       state_json TEXT NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(group_id, name, actor_key)
     );
+    CREATE TABLE IF NOT EXISTS automation_actor_alarms (
+      id TEXT PRIMARY KEY, actor_id TEXT NOT NULL REFERENCES automation_actors(id) ON DELETE CASCADE,
+      environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
+      dedupe_key TEXT, payload_json TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('scheduled','leased','acked')),
+      due_at INTEGER NOT NULL, lease_until INTEGER, lease_token TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      UNIQUE(actor_id, dedupe_key)
+    );
+    CREATE INDEX IF NOT EXISTS automation_actor_alarms_due ON automation_actor_alarms(state, due_at);
     CREATE TABLE IF NOT EXISTS automation_workflows (
       id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
       name TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('running','waiting','completed','failed','cancelled')),
@@ -107,6 +115,11 @@ export function install(store: Store): void {
       error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS automation_workflows_wake ON automation_workflows(status, wake_at);
+    CREATE TABLE IF NOT EXISTS automation_workflow_events (
+      id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES automation_workflows(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL, detail_json TEXT NOT NULL, created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS automation_workflow_events_workflow ON automation_workflow_events(workflow_id, created_at);
     CREATE TABLE IF NOT EXISTS automation_templates (
       id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
       name TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(group_id, name)
@@ -122,6 +135,16 @@ export function install(store: Store): void {
       sender TEXT, recipient TEXT, subject TEXT, body_json TEXT NOT NULL, state TEXT NOT NULL,
       provider_id TEXT, delivery_token TEXT, delivery_started_at INTEGER, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
       UNIQUE(mailbox_id, idempotency_key)
+    );
+    CREATE TABLE IF NOT EXISTS automation_mail_events (
+      id TEXT PRIMARY KEY, mailbox_id TEXT NOT NULL REFERENCES automation_mailboxes(id) ON DELETE CASCADE,
+      mail_id TEXT NOT NULL REFERENCES automation_mail(id) ON DELETE CASCADE, event_key TEXT NOT NULL,
+      kind TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(mailbox_id, event_key)
+    );
+    CREATE TABLE IF NOT EXISTS automation_mail_suppressions (
+      environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
+      recipient_hash TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL,
+      PRIMARY KEY(environment_id, group_id, recipient_hash)
     );
   `);
   const columns = store.db
@@ -140,6 +163,11 @@ export function install(store: Store): void {
     store.db.exec(
       "ALTER TABLE automation_mail ADD COLUMN delivery_started_at INTEGER",
     );
+  } catch {
+    // Existing stores may already have this column.
+  }
+  try {
+    store.db.exec("ALTER TABLE automation_crons ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'");
   } catch {
     // Existing stores may already have this column.
   }
@@ -176,7 +204,15 @@ export function removeGroup(store: Store, groupId: string): void {
       .prepare("DELETE FROM automation_queues WHERE group_id = ?")
       .run(groupId);
     store.db
+      .prepare("DELETE FROM automation_actor_alarms WHERE group_id = ?")
+      .run(groupId);
+    store.db
       .prepare("DELETE FROM automation_actors WHERE group_id = ?")
+      .run(groupId);
+    store.db
+      .prepare(
+        "DELETE FROM automation_workflow_events WHERE workflow_id IN (SELECT id FROM automation_workflows WHERE group_id = ?)",
+      )
       .run(groupId);
     store.db
       .prepare("DELETE FROM automation_workflows WHERE group_id = ?")
@@ -186,6 +222,9 @@ export function removeGroup(store: Store, groupId: string): void {
       .run(groupId);
     store.db
       .prepare("DELETE FROM automation_mailboxes WHERE group_id = ?")
+      .run(groupId);
+    store.db
+      .prepare("DELETE FROM automation_mail_suppressions WHERE group_id = ?")
       .run(groupId);
     store.db.exec("RELEASE SAVEPOINT automation_group_delete");
   } catch (error) {
@@ -419,20 +458,110 @@ function messageAct(
   };
 }
 
+type CronField = { any: boolean; matches: (value: number) => boolean };
+
+function cronField(source: string, minimum: number, maximum: number, label: string): CronField {
+  const allowed = new Set<number>();
+  const pieces = source.split(",");
+  if (!pieces.length || pieces.some((piece) => !piece))
+    throw new Error(`${label} cron field is invalid`);
+  for (const piece of pieces) {
+    const matched = piece.match(/^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/);
+    if (!matched) throw new Error(`${label} cron field is invalid`);
+    const [, base, stepText] = matched;
+    const step = stepText === undefined ? 1 : Number(stepText);
+    if (!Number.isInteger(step) || step < 1 || step > maximum - minimum + 1)
+      throw new Error(`${label} cron field is invalid`);
+    let first = minimum;
+    let last = maximum;
+    if (base !== "*") {
+      const range = base!.split("-").map(Number);
+      first = range[0]!;
+      last = range.length === 2 ? range[1]! : first;
+      if (first < minimum || last > maximum || first > last)
+        throw new Error(`${label} cron field is invalid`);
+    }
+    for (let value = first; value <= last; value += step) allowed.add(value);
+  }
+  return {
+    any: allowed.size === maximum - minimum + 1,
+    matches: (value) => allowed.has(value),
+  };
+}
+
+type CronSchedule = {
+  minute: CronField;
+  hour: CronField;
+  day: CronField;
+  month: CronField;
+  weekDay: CronField;
+};
+
+function cronSchedule(expression: string): CronSchedule {
+  const fields = expression.trim().split(/\s+/);
+  if (fields.length !== 5) throw new Error("cron expression must contain five fields");
+  return {
+    minute: cronField(fields[0]!, 0, 59, "minute"),
+    hour: cronField(fields[1]!, 0, 23, "hour"),
+    day: cronField(fields[2]!, 1, 31, "day"),
+    month: cronField(fields[3]!, 1, 12, "month"),
+    weekDay: cronField(fields[4]!, 0, 6, "weekday"),
+  };
+}
+
+function cronTimezone(value: unknown): string {
+  const timezone = value === undefined ? "UTC" : text(value, "timezone", 64);
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format();
+  } catch {
+    throw new Error("timezone is invalid");
+  }
+  return timezone;
+}
+
+function cronParts(stamp: number, timezone: string): Record<string, number> {
+  const values = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    hourCycle: "h23",
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).formatToParts(new Date(stamp));
+  const item = (name: string): string => values.find((part) => part.type === name)?.value ?? "";
+  const weekdays: Record<string, number> = {
+    Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
+  };
+  return {
+    minute: Number(item("minute")), hour: Number(item("hour")), day: Number(item("day")),
+    month: Number(item("month")), weekDay: weekdays[item("weekday")]!,
+  };
+}
+
+function cronMatches(expression: string, timezone: string, stamp: number): boolean {
+  const schedule = cronSchedule(expression);
+  const parts = cronParts(stamp, timezone);
+  if (!schedule.minute.matches(parts.minute) || !schedule.hour.matches(parts.hour) || !schedule.month.matches(parts.month))
+    return false;
+  const day = schedule.day.matches(parts.day);
+  const weekDay = schedule.weekDay.matches(parts.weekDay);
+  return schedule.day.any || schedule.weekDay.any ? day && weekDay : day || weekDay;
+}
+
 function cronCreate(context: PlatformContext, input: RecordValue): RecordValue {
   const store = automationStore(context);
   const name = named(input.name);
   const queue = queueRow(context, { queueId: input.queueId });
   const expression = text(input.expression, "expression", 64);
-  if (!/^\*\/(?:[1-9]|[1-5][0-9]) \* \* \* \*$/.test(expression))
-    throw new Error(
-      "Only UTC minute interval cron expressions such as */5 * * * * are supported",
-    );
-  const row = { id: id(), name, expression, createdAt: now() };
+  cronSchedule(expression);
+  const timezone = cronTimezone(input.timezone);
+  const row = { id: id(), name, expression, timezone, createdAt: now() };
   trackOwned(context, "cron", row.id, () =>
     store.db
       .prepare(
-        "INSERT INTO automation_crons(id, environment_id, group_id, name, queue_id, expression, payload_json, enabled, overlap, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'skip', ?)",
+        "INSERT INTO automation_crons(id, environment_id, group_id, name, queue_id, expression, timezone, payload_json, enabled, overlap, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'skip', ?)",
       )
       .run(
         row.id,
@@ -441,6 +570,7 @@ function cronCreate(context: PlatformContext, input: RecordValue): RecordValue {
         name,
         queue.id,
         expression,
+        timezone,
         json(input.body ?? {}, "body"),
         row.createdAt,
       ),
@@ -462,8 +592,7 @@ function cronRun(context: PlatformContext, input: RecordValue): RecordValue {
     messageId: run.message_id ?? null,
   };
 }
-function enqueueCron(store: Store, cron: Row): Row {
-  const slot = Math.floor(now() / 60_000) * 60_000;
+function enqueueCron(store: Store, cron: Row, slot = Math.floor(now() / 60_000) * 60_000): Row {
   const present = store.db
     .prepare(
       "SELECT * FROM automation_cron_runs WHERE cron_id = ? AND slot_at = ?",
@@ -543,6 +672,89 @@ function actorCall(context: PlatformContext, input: RecordValue): RecordValue {
   return row;
 }
 
+function actorAlarmRow(context: PlatformContext, input: RecordValue): Row {
+  const store = automationStore(context);
+  return scoped(store, "automation_actors", context, text(input.actorId, "actorId", 64));
+}
+
+function actorAlarmSchedule(context: PlatformContext, input: RecordValue): RecordValue {
+  const store = automationStore(context);
+  const actor = actorAlarmRow(context, input);
+  const dueAt = input.dueAt === undefined
+    ? now() + integer(input.delaySeconds, "delaySeconds", 1, 31 * 86_400) * 1000
+    : integer(input.dueAt, "dueAt", now(), now() + 365 * 86_400_000);
+  const dedupeKey = optionalText(input.idempotencyKey, "idempotencyKey", 160);
+  if (dedupeKey) {
+    const replay = store.db
+      .prepare("SELECT * FROM automation_actor_alarms WHERE actor_id = ? AND dedupe_key = ?")
+      .get(actor.id, dedupeKey) as Row | undefined;
+    if (replay) return publicActorAlarm(replay);
+  }
+  const item = { id: id(), actorId: String(actor.id), dueAt, state: "scheduled", createdAt: now() };
+  store.db
+    .prepare(
+      "INSERT INTO automation_actor_alarms(id, actor_id, environment_id, group_id, dedupe_key, payload_json, state, due_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)",
+    )
+    .run(
+      item.id, actor.id, context.environmentId, context.groupId, dedupeKey,
+      json(input.payload ?? {}, "payload"), dueAt, item.createdAt, item.createdAt,
+    );
+  return item;
+}
+
+function publicActorAlarm(row: Row): RecordValue {
+  return {
+    id: String(row.id), actorId: String(row.actor_id), state: String(row.state),
+    dueAt: Number(row.due_at), createdAt: Number(row.created_at),
+  };
+}
+
+function actorReceiveAlarms(context: PlatformContext, input: RecordValue): RecordValue[] {
+  const store = automationStore(context);
+  const actor = actorAlarmRow(context, input);
+  const limit = integer(input.limit ?? 1, "limit", 1, 100);
+  const visibility = integer(input.visibilitySeconds ?? 30, "visibilitySeconds", 1, 3600);
+  const stamp = now();
+  const rows = store.db
+    .prepare(
+      "SELECT * FROM automation_actor_alarms WHERE actor_id = ? AND state = 'scheduled' AND due_at <= ? ORDER BY due_at LIMIT ?",
+    )
+    .all(actor.id, stamp, limit) as Row[];
+  return rows.flatMap((row) => {
+    const leaseToken = id();
+    const leaseUntil = stamp + visibility * 1000;
+    const claimed = store.db
+      .prepare(
+        "UPDATE automation_actor_alarms SET state = 'leased', lease_token = ?, lease_until = ?, updated_at = ? WHERE id = ? AND state = 'scheduled' AND due_at <= ?",
+      )
+      .run(leaseToken, leaseUntil, stamp, row.id, stamp);
+    if (claimed.changes !== 1) return [];
+    return [{ ...publicActorAlarm({ ...row, state: "leased", lease_token: leaseToken, lease_until: leaseUntil }), payload: parse(String(row.payload_json)), leaseToken, leaseUntil }];
+  });
+}
+
+function actorAckAlarm(context: PlatformContext, input: RecordValue): RecordValue {
+  const store = automationStore(context);
+  const actor = actorAlarmRow(context, input);
+  const alarmId = text(input.alarmId, "alarmId", 64);
+  const leaseToken = text(input.leaseToken, "leaseToken", 128);
+  const result = store.db
+    .prepare(
+      "UPDATE automation_actor_alarms SET state = 'acked', lease_token = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND actor_id = ? AND state = 'leased' AND lease_token = ?",
+    )
+    .run(now(), alarmId, actor.id, leaseToken);
+  if (result.changes !== 1) throw new Error("Actor alarm is not leased by this actor");
+  return { id: alarmId, state: "acked" };
+}
+
+function workflowEvent(store: Store, workflowId: string, kind: string, detail: unknown = {}): void {
+  store.db
+    .prepare(
+      "INSERT INTO automation_workflow_events(id, workflow_id, kind, detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .run(id(), workflowId, kind, json(detail, "workflow event", 16 * 1024), now());
+}
+
 function workflowStart(
   context: PlatformContext,
   input: RecordValue,
@@ -561,20 +773,23 @@ function workflowStart(
     createdAt: now(),
   };
   trackOwned(context, "workflow", row.id, () =>
-    store.db
-      .prepare(
-        "INSERT INTO automation_workflows(id, environment_id, group_id, name, status, input_json, state_json, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?, 0, ?, ?)",
-      )
-      .run(
-        row.id,
-        context.environmentId,
-        context.groupId,
-        row.name,
-        json(input.input ?? {}, "input"),
-        json(row.state, "state"),
-        row.createdAt,
-        row.createdAt,
-      ),
+    {
+      store.db
+        .prepare(
+          "INSERT INTO automation_workflows(id, environment_id, group_id, name, status, input_json, state_json, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?, 0, ?, ?)",
+        )
+        .run(
+          row.id,
+          context.environmentId,
+          context.groupId,
+          row.name,
+          json(input.input ?? {}, "input"),
+          json(row.state, "state"),
+          row.createdAt,
+          row.createdAt,
+        );
+      workflowEvent(store, row.id, "started", { index: 0 });
+    },
   );
   return row;
 }
@@ -616,6 +831,7 @@ async function advanceWorkflow(deps: PlatformDeps, row: Row): Promise<void> {
         "UPDATE automation_workflows SET status = 'completed', updated_at = ? WHERE id = ?",
       )
       .run(now(), row.id);
+    workflowEvent(deps.store, String(row.id), "completed", { index });
     return;
   }
   const step = steps[index]!;
@@ -646,6 +862,7 @@ async function advanceWorkflow(deps: PlatformDeps, row: Row): Promise<void> {
           "UPDATE automation_workflows SET state_json = ?, attempts = 0, updated_at = ? WHERE id = ?",
         )
         .run(json(next, "state"), now(), row.id);
+      workflowEvent(deps.store, String(row.id), "queue_enqueued", { index, queueId: step.queueId });
       return;
     }
     if (step.kind === "sleep") {
@@ -655,6 +872,7 @@ async function advanceWorkflow(deps: PlatformDeps, row: Row): Promise<void> {
           "UPDATE automation_workflows SET status = 'waiting', state_json = ?, wake_at = ?, attempts = 0, updated_at = ? WHERE id = ?",
         )
         .run(json(next, "state"), now() + step.seconds * 1000, now(), row.id);
+      workflowEvent(deps.store, String(row.id), "sleeping", { index, seconds: step.seconds });
       return;
     }
     deps.store.db
@@ -662,6 +880,7 @@ async function advanceWorkflow(deps: PlatformDeps, row: Row): Promise<void> {
         "UPDATE automation_workflows SET status = 'completed', state_json = ?, updated_at = ? WHERE id = ?",
       )
       .run(json({ ...state, index: index + 1 }, "state"), now(), row.id);
+    workflowEvent(deps.store, String(row.id), "completed", { index: index + 1 });
   } catch (error) {
     const attempts = Number(row.attempts) + 1;
     const failed = attempts >= 3;
@@ -679,6 +898,11 @@ async function advanceWorkflow(deps: PlatformDeps, row: Row): Promise<void> {
         now(),
         row.id,
       );
+    workflowEvent(deps.store, String(row.id), failed ? "failed" : "retrying", {
+      index,
+      attempts,
+      error: error instanceof Error ? error.message.slice(0, 300) : "Workflow step failed",
+    });
   }
 }
 function workflowAct(
@@ -717,6 +941,7 @@ function workflowAct(
       "UPDATE automation_workflows SET status = ?, state_json = ?, wake_at = ?, updated_at = ? WHERE id = ?",
     )
     .run(status, json(state, "state"), wake, now(), row.id);
+  workflowEvent(store, String(row.id), `operator_${action}`, { status, wakeAt: wake });
   return {
     ...publicWorkflow({
       ...row,
@@ -819,6 +1044,13 @@ function mailSend(context: PlatformContext, input: RecordValue): RecordValue {
   const sender = text(input.from, "from", 254);
   const allowed = parse(String(mailbox.allowed_from_json)) as string[];
   if (!allowed.includes(sender)) throw new Error("Sender is not allowed");
+  const recipient = text(input.to, "to", 254);
+  const suppression = store.db
+    .prepare(
+      "SELECT reason FROM automation_mail_suppressions WHERE environment_id = ? AND group_id = ? AND recipient_hash = ?",
+    )
+    .get(context.environmentId, context.groupId, hash(recipient)) as Row | undefined;
+  if (suppression) throw new Error("Recipient is suppressed after a provider event");
   const key = optionalText(input.idempotencyKey, "idempotencyKey", 160);
   if (key) {
     const replay = store.db
@@ -842,7 +1074,7 @@ function mailSend(context: PlatformContext, input: RecordValue): RecordValue {
       mailbox.id,
       key,
       sender,
-      text(input.to, "to", 254),
+      recipient,
       optionalText(input.subject, "subject", 998),
       json(input.body ?? {}, "body"),
       item.state,
@@ -922,6 +1154,79 @@ function mailRetry(context: PlatformContext, input: RecordValue): RecordValue {
     )
     .run(now(), item.id);
   return { id: String(item.id), state: "accepted" };
+}
+
+function mailEventSecret(): string {
+  const secret = process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY;
+  if (!secret || secret.length < 32)
+    throw new Error("KNOTPLANE_MAIL_EVENT_SIGNING_KEY must contain at least 32 characters");
+  return secret;
+}
+
+function eventSignature(secret: string, eventKey: string, mailId: string, kind: string): string {
+  return createHmac("sha256", secret).update(`${eventKey}.${mailId}.${kind}`).digest("hex");
+}
+
+function mailProviderEvent(context: PlatformContext, input: RecordValue): RecordValue {
+  const store = automationStore(context);
+  const eventKey = text(input.eventId, "eventId", 160);
+  const mailId = text(input.mailId, "mailId", 64);
+  const kind = text(input.kind, "kind", 32);
+  if (!["delivered", "bounced", "complained"].includes(kind))
+    throw new Error("Mail provider event kind is invalid");
+  const signature = text(input.signature, "signature", 128);
+  const expected = Buffer.from(eventSignature(mailEventSecret(), eventKey, mailId, kind));
+  const actual = Buffer.from(signature);
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
+    throw new Error("Mail provider event signature is invalid");
+  const item = store.db
+    .prepare(
+      "SELECT m.*, b.id AS mailbox_id FROM automation_mail m JOIN automation_mailboxes b ON b.id = m.mailbox_id WHERE m.id = ? AND b.environment_id = ? AND b.group_id = ? AND m.direction = 'outbound'",
+    )
+    .get(mailId, context.environmentId, context.groupId) as Row | undefined;
+  if (!item) throw new Error("Outbound mail was not found");
+  const replay = store.db
+    .prepare("SELECT kind FROM automation_mail_events WHERE mailbox_id = ? AND event_key = ?")
+    .get(item.mailbox_id, eventKey) as Row | undefined;
+  if (replay) return { id: mailId, state: String(item.state), event: String(replay.kind), replayed: true };
+  if (["cancelled", "failed", "disabled", "restored"].includes(String(item.state)))
+    throw new Error("Mail cannot accept a provider event in its current state");
+  const stamp = now();
+  const state = kind === "delivered" ? "delivered" : kind === "bounced" ? "bounced" : "complained";
+  store.db.exec("SAVEPOINT automation_mail_event");
+  try {
+    store.db
+      .prepare(
+        "INSERT INTO automation_mail_events(id, mailbox_id, mail_id, event_key, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(id(), item.mailbox_id, item.id, eventKey, kind, stamp);
+    store.db
+      .prepare("UPDATE automation_mail SET state = ?, error = NULL, updated_at = ? WHERE id = ?")
+      .run(state, stamp, item.id);
+    if (kind !== "delivered") {
+      store.db
+        .prepare(
+          "INSERT INTO automation_mail_suppressions(environment_id, group_id, recipient_hash, reason, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(environment_id, group_id, recipient_hash) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at",
+        )
+        .run(context.environmentId, context.groupId, hash(String(item.recipient)), kind, stamp);
+    }
+    store.db.exec("RELEASE SAVEPOINT automation_mail_event");
+  } catch (error) {
+    store.db.exec("ROLLBACK TO SAVEPOINT automation_mail_event; RELEASE SAVEPOINT automation_mail_event");
+    throw error;
+  }
+  return { id: mailId, state, event: kind, suppressed: kind !== "delivered" };
+}
+
+function mailUnsuppress(context: PlatformContext, input: RecordValue): RecordValue {
+  const store = automationStore(context);
+  const recipient = text(input.recipient, "recipient", 254);
+  const result = store.db
+    .prepare(
+      "DELETE FROM automation_mail_suppressions WHERE environment_id = ? AND group_id = ? AND recipient_hash = ?",
+    )
+    .run(context.environmentId, context.groupId, hash(recipient));
+  return { recipient, removed: result.changes === 1 };
 }
 function mailboxBackup(
   context: PlatformContext,
@@ -1032,13 +1337,16 @@ export async function execute(
       const store = automationStore(context);
       return store.db
         .prepare(
-          "SELECT id, name, expression, enabled, last_slot FROM automation_crons WHERE environment_id = ? AND group_id = ? ORDER BY name",
+          "SELECT id, name, expression, timezone, enabled, last_slot FROM automation_crons WHERE environment_id = ? AND group_id = ? ORDER BY name",
         )
         .all(context.environmentId, context.groupId);
     }
   }
   if (domain === "actors") {
     if (action === "call") return actorCall(context, input);
+    if (action === "scheduleAlarm") return actorAlarmSchedule(context, input);
+    if (action === "receiveAlarms") return actorReceiveAlarms(context, input);
+    if (action === "ackAlarm") return actorAckAlarm(context, input);
     if (action === "list") {
       const store = automationStore(context);
       return (
@@ -1070,6 +1378,22 @@ export async function execute(
           .all(context.environmentId, context.groupId) as Row[]
       ).map(publicWorkflow);
     }
+    if (action === "events") {
+      const store = automationStore(context);
+      const workflow = scoped(
+        store,
+        "automation_workflows",
+        context,
+        text(input.workflowId, "workflowId", 64),
+      );
+      return (store.db
+        .prepare(
+          "SELECT kind, detail_json, created_at FROM automation_workflow_events WHERE workflow_id = ? ORDER BY rowid",
+        )
+        .all(workflow.id) as Row[]).map((event) => ({
+        kind: String(event.kind), detail: parse(String(event.detail_json)), createdAt: Number(event.created_at),
+      }));
+    }
   }
   if (domain === "templates") {
     if (action === "create") return templateCreate(context, input);
@@ -1088,6 +1412,8 @@ export async function execute(
     if (action === "send") return mailSend(context, input);
     if (action === "inbound") return mailInbound(context, input);
     if (action === "retry") return mailRetry(context, input);
+    if (action === "providerEvent") return mailProviderEvent(context, input);
+    if (action === "unsuppress") return mailUnsuppress(context, input);
     if (action === "backup") return mailboxBackup(context, input);
     if (action === "restore") return mailboxRestore(context, input);
     if (action === "list") {
@@ -1213,17 +1539,18 @@ export async function tick(deps: PlatformDeps): Promise<void> {
     .prepare("SELECT * FROM automation_crons WHERE enabled = 1")
     .all() as Row[];
   for (const cron of crons) {
-    const interval = Number(
-      String(cron.expression).match(/^\*\/(\d+)/)?.[1] ?? 0,
-    );
     const slot = Math.floor(current / 60_000) * 60_000;
     if (
-      interval &&
-      Math.floor(slot / 60_000) % interval === 0 &&
+      cronMatches(String(cron.expression), String(cron.timezone ?? "UTC"), slot) &&
       Number(cron.last_slot ?? -1) !== slot
     )
-      enqueueCron(deps.store, cron);
+      enqueueCron(deps.store, cron, slot);
   }
+  deps.store.db
+    .prepare(
+      "UPDATE automation_actor_alarms SET state = 'scheduled', lease_until = NULL, lease_token = NULL, updated_at = ? WHERE state = 'leased' AND lease_until <= ?",
+    )
+    .run(current, current);
   deps.store.db
     .prepare(
       "UPDATE automation_workflows SET status = 'running', wake_at = NULL, attempts = attempts + 1, updated_at = ? WHERE status = 'waiting' AND wake_at <= ?",

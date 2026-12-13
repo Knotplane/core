@@ -8,6 +8,8 @@ export type WakeProxyConfig = {
   token: string;
   backendHost: string;
   backendPort: number;
+  wakeTimeoutMs?: number;
+  wakeConcurrency?: number;
 };
 
 type Headers = http.IncomingHttpHeaders;
@@ -23,6 +25,12 @@ function withoutHopByHopHeaders(headers: Headers): Headers {
 
 export function createWakeProxyServer(config: WakeProxyConfig): http.Server {
   let waking: Promise<void> | null = null;
+  const wakeTimeoutMs = config.wakeTimeoutMs ?? 30_000;
+  const wakeConcurrency = config.wakeConcurrency ?? 16;
+  if (!Number.isInteger(wakeTimeoutMs) || wakeTimeoutMs < 1_000 || wakeTimeoutMs > 120_000 ||
+    !Number.isInteger(wakeConcurrency) || wakeConcurrency < 1 || wakeConcurrency > 64)
+    throw new Error("Wake proxy limits are invalid");
+  let active = 0;
 
   function ensureAwake(): Promise<void> {
     if (waking) return waking;
@@ -31,7 +39,7 @@ export function createWakeProxyServer(config: WakeProxyConfig): http.Server {
       const request = http.request(`${config.agentUrl}/wake`, {
       method: "POST",
       headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)) },
-      timeout: 30_000,
+      timeout: wakeTimeoutMs,
     }, (response) => {
       response.resume();
       response.on("end", () => {
@@ -60,7 +68,7 @@ export function createWakeProxyServer(config: WakeProxyConfig): http.Server {
   }
 
   async function forward(request: http.IncomingMessage, response: http.ServerResponse, payload: Buffer): Promise<void> {
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + wakeTimeoutMs;
     let lastError: unknown;
   while (Date.now() < deadline && !response.headersSent) {
     try {
@@ -96,6 +104,13 @@ export function createWakeProxyServer(config: WakeProxyConfig): http.Server {
   }
 
   return http.createServer(async (request, response) => {
+  if (active >= wakeConcurrency) {
+    response.writeHead(503, { "content-type": "text/plain; charset=utf-8", "retry-after": "1" });
+    response.end("Knotplane service is waking at capacity");
+    request.resume();
+    return;
+  }
+  active += 1;
   try {
     const payload = await body(request);
     await ensureAwake();
@@ -105,6 +120,8 @@ export function createWakeProxyServer(config: WakeProxyConfig): http.Server {
     const status = error instanceof Error && error.message === "Request body is too large" ? 413 : 503;
     response.writeHead(status, { "content-type": "text/plain; charset=utf-8", ...(status === 503 ? { "retry-after": "1" } : {}) });
     response.end(status === 413 ? "Request body is too large" : "Knotplane service did not become ready");
+  } finally {
+    active -= 1;
   }
   });
 }
@@ -115,13 +132,16 @@ function configurationFromEnvironment(): WakeProxyConfig & { port: number } {
   const token = process.env.KNOTPLANE_WAKE_TOKEN ?? "";
   const backendHost = process.env.KNOTPLANE_WAKE_BACKEND_HOST ?? "";
   const backendPort = Number.parseInt(process.env.KNOTPLANE_WAKE_BACKEND_PORT ?? "", 10);
+  const wakeTimeoutMs = Number.parseInt(process.env.KNOTPLANE_WAKE_TIMEOUT_MS ?? "30000", 10);
+  const wakeConcurrency = Number.parseInt(process.env.KNOTPLANE_WAKE_CONCURRENCY ?? "16", 10);
   const port = Number.parseInt(process.env.PORT ?? "8080", 10);
   if (!/^http:\/\/agent:4321$/.test(agentUrl) || !/^[0-9a-f-]{36}$/i.test(serviceId) || token.length < 32 ||
     !/^[a-z0-9-]{1,63}$/i.test(backendHost) || !Number.isInteger(backendPort) || backendPort < 1 || backendPort > 65535 ||
-    !Number.isInteger(port) || port < 1 || port > 65535) {
+    !Number.isInteger(port) || port < 1 || port > 65535 || !Number.isInteger(wakeTimeoutMs) || wakeTimeoutMs < 1_000 || wakeTimeoutMs > 120_000 ||
+    !Number.isInteger(wakeConcurrency) || wakeConcurrency < 1 || wakeConcurrency > 64) {
     throw new Error("Wake proxy configuration is invalid");
   }
-  return { agentUrl, serviceId, token, backendHost, backendPort, port };
+  return { agentUrl, serviceId, token, backendHost, backendPort, wakeTimeoutMs, wakeConcurrency, port };
 }
 
 if (process.argv[1]?.endsWith("/wake-proxy.ts")) {

@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ResourceType } from "./resources.ts";
-import type { ServiceSpec } from "./types.ts";
+import type { RpcBinding, RpcContract, ServiceSpec } from "./types.ts";
 import { Store } from "./store.ts";
 import { serviceSpec } from "./service-spec.ts";
 import { validateReferences } from "./references.ts";
+import { validateRpcEnvironment, type RpcServiceDeclaration } from "./rpc-contract.ts";
 
 export type ChangeStatus =
   | "awaiting_approval"
@@ -40,7 +41,7 @@ export interface Change {
 }
 
 type ResourceInput = { name: string; type: ResourceType };
-type ServiceInput = Omit<ServiceSpec, "source" | "bindings" | "variables" | "domains"> & {
+type ServiceInput = Omit<ServiceSpec, "source" | "bindings" | "variables" | "domains" | "rpc" | "rpcBindings"> & {
   name: string;
   image?: string;
   git?: { url: string; ref?: string; subdirectory?: string };
@@ -49,6 +50,10 @@ type ServiceInput = Omit<ServiceSpec, "source" | "bindings" | "variables" | "dom
   domains?: string[];
   /** Alias to a logical web service in the same environment. */
   links?: Record<string, string>;
+  /** Omission retains current config; null explicitly removes it. */
+  rpc?: RpcContract | null;
+  /** Omission retains current config; null explicitly removes all clients. */
+  rpcBindings?: Record<string, RpcBinding> | null;
 };
 type ActionInput = { serviceId: string; action: "start" | "stop" | "restart" | "rollback" };
 type ChangePayload = {
@@ -125,7 +130,9 @@ export class Changes {
       if (sourceOnly)
         payload = this.syncPayload(payload.sourceEnvironmentId, environment.id, environment.preview);
     }
+    payload = this.expandRpcProviders(payload, environment.id);
     this.validateLinkGraph(payload, environment.id);
+    this.validateRpcGraph(payload, environment.id);
     const items = this.diff(payload, environment.id);
     const now = Date.now();
     const status: ChangeStatus = environment.protected ? "awaiting_approval" : "validated";
@@ -148,6 +155,19 @@ export class Changes {
     change.specHash = revision(encryptedPayload);
     this.insert(change, encryptedPayload);
     return change;
+  }
+
+  /** Plans only RPC configuration while retaining every unrelated service field.
+   * This is the narrow mutation path used by the RPC settings endpoint. */
+  planServiceRpc(serviceId: string, patch: { rpc?: unknown; rpcBindings?: unknown }): Change {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch) || Object.keys(patch).some((key) => key !== "rpc" && key !== "rpcBindings"))
+      throw new Error("RPC plan patch is invalid");
+    const current = this.servicesForId(serviceId);
+    if (!current) throw new Error("Service was not found");
+    const service = this.serviceInputFromCurrent(current);
+    if (Object.hasOwn(patch, "rpc")) service.rpc = patch.rpc === null ? null : patch.rpc as RpcContract;
+    if (Object.hasOwn(patch, "rpcBindings")) service.rpcBindings = patch.rpcBindings === null ? null : patch.rpcBindings as Record<string, RpcBinding>;
+    return this.plan({ environmentId: current.environmentId, services: [service] });
   }
 
   act(id: string, action: string, specHash: string): Change {
@@ -191,8 +211,13 @@ export class Changes {
         this.update(change.id, "discarded", change.items);
         continue;
       }
-      let dirty = false;
       const items = copy(change.items);
+      // An interruption can happen after the operations and their dependency
+      // rows have been committed, but before blocked RPC operations are
+      // released. Reconstructing this solely from the encrypted Change keeps
+      // the startup order durable without ever starting a caller early.
+      const payload = this.payload(this.store.vault.decrypt<unknown>(this.encryptedPayload(change.id)));
+      let dirty = this.resumeRpcOperations(change, items, payload);
       for (const item of items) {
         if ((item.status !== "queued" && item.status !== "running") || !item.operationId) continue;
         const operation = item.kind === "service"
@@ -209,6 +234,17 @@ export class Changes {
           dirty = true;
         } else if (operation.state === "running") {
           item.status = "running";
+          dirty = true;
+        }
+      }
+      // A caller operation is deliberately held behind its provider revision.
+      // Once the provider reaches a terminal failure, fail the held caller as
+      // part of this Change rather than leaving an unstartable queue entry.
+      for (const item of items) {
+        if (item.status !== "queued" || !item.operationId || !this.store.operationDependencyFailed(item.operationId)) continue;
+        if (this.store.failBlockedOperation(item.operationId)) {
+          item.status = "failed";
+          item.error = "A required RPC provider update failed";
           dirty = true;
         }
       }
@@ -304,13 +340,15 @@ export class Changes {
     }
     const payload = givenPayload ?? this.payload(this.store.vault.decrypt<unknown>(this.encryptedPayload(change.id)));
     const resourcesReady = items.filter((item) => item.kind === "resource").every((item) => item.status === "applied" || item.action === "noop" || item.action === "retain");
+    const rpcDependencies = this.rpcOperationDependencies(payload, change.environmentId, items);
+    const rpcParticipants = new Set([...rpcDependencies.entries()].flatMap(([caller, providers]) => [caller, ...providers]));
     let dirty = false;
     for (const item of this.orderedPending(items, payload, change.environmentId)) {
       if (item.status !== "pending") continue;
       if (item.kind === "service" && !resourcesReady) continue;
       try {
         item.attempt = (item.attempt ?? 0) + 1;
-        const operationId = this.enqueue(item, payload, change.environmentId, change.id);
+        const operationId = this.enqueue(item, payload, change.environmentId, change.id, item.kind === "service" && rpcParticipants.has(item.name));
         item.operationId = operationId;
         item.status = "queued";
         dirty = true;
@@ -320,10 +358,15 @@ export class Changes {
         dirty = true;
       }
     }
+    // Persist every declaration and its operation id before releasing even a
+    // provider. This means a receiver always sees the complete grant set, and
+    // a process restart can safely resume the blocked group below.
     this.updateWithBase(change.id, "applying", items, this.baseRevision(change.environmentId));
+    if (rpcParticipants.size && this.resumeRpcOperations(change, items, payload, rpcDependencies)) dirty = true;
+    if (dirty) this.updateWithBase(change.id, "applying", items, this.baseRevision(change.environmentId));
   }
 
-  private enqueue(item: ChangeItem, payload: ChangePayload, environmentId: string, changeId: string): string {
+  private enqueue(item: ChangeItem, payload: ChangePayload, environmentId: string, changeId: string, initiallyBlocked = false): string {
     if (item.kind === "resource") {
       if (item.action === "create") {
         const resource = payload.resources.find((entry) => entry.name === item.name)!;
@@ -347,14 +390,16 @@ export class Changes {
     const spec = this.resolveSpec(service, environmentId, true);
     const id = this.serviceId(environmentId, item.name);
     const plannedLinkTargets = new Set(payload.services.map((entry) => entry.name));
+    const plannedRpcDeclarations = this.rpcDeclarations(payload, environmentId);
     return id
-      ? this.store.deploy(id, spec, `change:${changeId}:${item.name}:deploy:${item.attempt}`, false, false, false, false, plannedLinkTargets).operationId
-      : this.store.createService(environmentId, item.name, spec, `change:${changeId}:${item.name}:create:${item.attempt}`, plannedLinkTargets).operationId;
+      ? this.store.deploy(id, spec, `change:${changeId}:${item.name}:deploy:${item.attempt}`, false, false, false, false, false, false, plannedLinkTargets, plannedRpcDeclarations, initiallyBlocked).operationId
+      : this.store.createService(environmentId, item.name, spec, `change:${changeId}:${item.name}:create:${item.attempt}`, plannedLinkTargets, plannedRpcDeclarations, initiallyBlocked).operationId;
   }
 
   private diff(payload: ChangePayload, environmentId: string): ChangeItem[] {
     const existingResources = new Map(this.resources(environmentId).map((item) => [item.name, item]));
     const existingServices = new Map(this.services(environmentId).map((item) => [item.name, item]));
+    const rpcRefreshProviders = this.rpcRefreshProviders(payload, environmentId);
     const items: ChangeItem[] = [];
     for (const resource of payload.resources) {
       const current = existingResources.get(resource.name);
@@ -378,8 +423,9 @@ export class Changes {
           items.push({ kind: "service", name: service.name, action: "update", status: "pending", fields: ["bindings"] });
         } else {
           const desired = this.resolveSpec(service, environmentId, true);
-          const same = JSON.stringify(desired) === JSON.stringify(currentSpec);
-          items.push({ kind: "service", name: service.name, action: same ? "noop" : "update", status: same ? "applied" : "pending", ...(same ? {} : { fields: this.changedFields(desired, currentSpec) }) });
+          const same = JSON.stringify(this.normalizeSpec(desired)) === JSON.stringify(this.normalizeSpec(currentSpec));
+          const forced = same && rpcRefreshProviders.has(service.name);
+          items.push({ kind: "service", name: service.name, action: same && !forced ? "noop" : "update", status: same && !forced ? "applied" : "pending", ...(same && !forced ? {} : { fields: forced ? ["rpcGrants"] : this.changedFields(desired, currentSpec) }) });
         }
       }
     }
@@ -410,6 +456,8 @@ export class Changes {
         bindings: Object.fromEntries(Object.entries(service.bindings).map(([alias, id]) => [alias, sourceResources.find((item) => item.id === id)?.name ?? ""])),
         ...(service.links ? { links: copy(service.links) } : {}),
         ...(service.spec.preDeploy ? { preDeploy: copy(service.spec.preDeploy) } : {}),
+        ...(service.spec.rpc ? { rpc: copy(service.spec.rpc) } : {}),
+        ...(service.spec.rpcBindings && Object.keys(service.spec.rpcBindings).length ? { rpcBindings: copy(service.spec.rpcBindings) } : {}),
         limits: copy(service.limits),
       })),
       actions: [],
@@ -433,6 +481,8 @@ export class Changes {
       const map = (value: unknown) => isRecord(value) && Object.values(value).every((entry) => typeof entry === "string") ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, String(entry)])) : {};
       const limits = isRecord(item.limits) ? item.limits as ServiceSpec["limits"] : {};
       const submitted = { ...item, name: undefined } as Record<string, unknown>;
+      if (submitted.rpc === null) delete submitted.rpc;
+      if (submitted.rpcBindings === null) delete submitted.rpcBindings;
       // Stored normal form contains an empty domains array for a bot. The
       // public validator correctly forbids callers from supplying that field.
       if (item.kind === "bot") delete submitted.domains;
@@ -441,7 +491,15 @@ export class Changes {
       const bindings = map(item.bindings);
       const variables = Object.hasOwn(item, "variables") ? map(item.variables) : undefined;
       if (variables) validateReferences(variables, bindings);
-      return { name: item.name, kind: validated.kind, ...(image ? { image } : { git: git! }), ...(validated.port === undefined ? {} : { port: validated.port }), ...(Object.hasOwn(item, "domains") ? { domains: validated.domains } : {}), ...(Object.hasOwn(item, "bindings") ? { bindings } : {}), ...(variables === undefined ? {} : { variables }), ...(Object.hasOwn(item, "links") ? { links: map(item.links) } : {}), ...(Object.hasOwn(item, "preDeploy") && validated.preDeploy !== undefined ? { preDeploy: validated.preDeploy } : {}), limits: validated.limits };
+      return {
+        name: item.name, kind: validated.kind, ...(image ? { image } : { git: git! }), ...(validated.port === undefined ? {} : { port: validated.port }),
+        ...(Object.hasOwn(item, "domains") ? { domains: validated.domains } : {}), ...(Object.hasOwn(item, "bindings") ? { bindings } : {}),
+        ...(variables === undefined ? {} : { variables }), ...(Object.hasOwn(item, "links") ? { links: map(item.links) } : {}),
+        ...(Object.hasOwn(item, "preDeploy") && validated.preDeploy !== undefined ? { preDeploy: validated.preDeploy } : {}),
+        ...(Object.hasOwn(item, "rpc") ? { rpc: item.rpc === null ? null : validated.rpc } : {}),
+        ...(Object.hasOwn(item, "rpcBindings") ? { rpcBindings: item.rpcBindings === null ? null : validated.rpcBindings } : {}),
+        limits: validated.limits,
+      };
     });
     const actions = asActions.map((item) => {
       if (!isRecord(item) || typeof item.serviceId !== "string" || !["start", "stop", "restart", "rollback"].includes(String(item.action))) throw new Error("A service action is invalid");
@@ -467,12 +525,146 @@ export class Changes {
     }));
     const links = service.links === undefined && current ? current.spec.links : service.links;
     const preDeploy = service.preDeploy === undefined && current ? current.spec.preDeploy : service.preDeploy;
+    const rpc = service.rpc === undefined && current ? current.spec.rpc : service.rpc ?? undefined;
+    const rpcBindings = service.rpcBindings === undefined && current ? current.spec.rpcBindings : service.rpcBindings ?? undefined;
     const domains = service.domains === undefined && current ? current.spec.domains : service.domains ?? [];
-    return { source: service.image ? { kind: "image", image: service.image } : { kind: "git", ...service.git! }, kind: service.kind, ...(service.port ? { port: service.port } : {}), domains, variables, bindings, ...(links && Object.keys(links).length ? { links } : {}), ...(preDeploy && preDeploy.length ? { preDeploy: [...preDeploy] } : {}), limits: service.limits } as ServiceSpec;
+    return { source: service.image ? { kind: "image", image: service.image } : { kind: "git", ...service.git! }, kind: service.kind, ...(service.port ? { port: service.port } : {}), domains, variables, bindings, ...(links && Object.keys(links).length ? { links } : {}), ...(preDeploy && preDeploy.length ? { preDeploy: [...preDeploy] } : {}), ...(rpc ? { rpc } : {}), ...(rpcBindings && Object.keys(rpcBindings).length ? { rpcBindings } : {}), limits: service.limits } as ServiceSpec;
   }
 
   private changedFields(left: ServiceSpec, right: ServiceSpec): string[] {
-    return ["source", "kind", "port", "domains", "variables", "bindings", "links", "preDeploy", "limits"].filter((field) => JSON.stringify(left[field as keyof ServiceSpec]) !== JSON.stringify(right[field as keyof ServiceSpec]));
+    const normalizedLeft = this.normalizeSpec(left), normalizedRight = this.normalizeSpec(right);
+    return ["source", "kind", "port", "domains", "variables", "bindings", "links", "preDeploy", "rpc", "rpcBindings", "limits"].filter((field) => JSON.stringify(normalizedLeft[field as keyof ServiceSpec]) !== JSON.stringify(normalizedRight[field as keyof ServiceSpec]));
+  }
+  private normalizeSpec(spec: ServiceSpec): ServiceSpec {
+    const normalized = copy(spec);
+    if (!normalized.links || Object.keys(normalized.links).length === 0) delete normalized.links;
+    if (!normalized.rpcBindings || Object.keys(normalized.rpcBindings).length === 0) delete normalized.rpcBindings;
+    if (!normalized.rpc) delete normalized.rpc;
+    return normalized;
+  }
+  private serviceInputFromCurrent(service: ReturnType<Changes["services"]>[number]): ServiceInput {
+    const resources = this.resources(service.environmentId);
+    return {
+      name: service.name, kind: service.kind,
+      ...(service.git ? { git: copy(service.git) } : { image: service.image }),
+      ...(service.port ? { port: service.port } : {}), domains: copy(service.spec.domains),
+      bindings: Object.fromEntries(Object.entries(service.bindings).map(([alias, id]) => [alias, resources.find((resource) => resource.id === id)?.name ?? ""])),
+      ...(service.spec.links && Object.keys(service.spec.links).length ? { links: copy(service.spec.links) } : {}),
+      ...(service.spec.preDeploy ? { preDeploy: copy(service.spec.preDeploy) } : {}),
+      ...(service.spec.rpc ? { rpc: copy(service.spec.rpc) } : {}),
+      ...(service.spec.rpcBindings && Object.keys(service.spec.rpcBindings).length ? { rpcBindings: copy(service.spec.rpcBindings) } : {}),
+      limits: copy(service.limits),
+    };
+  }
+  private servicesForId(serviceId: string): ReturnType<Changes["services"]>[number] | null {
+    return this.store.state().services.find((service) => service.id === serviceId) as ReturnType<Changes["services"]>[number] | undefined ?? null;
+  }
+  private expandRpcProviders(payload: ChangePayload, environmentId: string): ChangePayload {
+    const existing = new Map(this.services(environmentId).map((service) => [service.name, service]));
+    const targets = new Set<string>();
+    for (const input of payload.services) {
+      const prior = existing.get(input.name)?.spec.rpcBindings ?? {};
+      const next = input.rpcBindings === undefined ? prior : input.rpcBindings ?? {};
+      if (JSON.stringify(prior) === JSON.stringify(next)) continue;
+      for (const binding of Object.values(prior)) targets.add(binding.service);
+      for (const binding of Object.values(next)) targets.add(binding.service);
+    }
+    const services = [...payload.services];
+    for (const target of targets) {
+      const provider = existing.get(target);
+      if (provider && !services.some((service) => service.name === target)) services.push(this.serviceInputFromCurrent(provider));
+    }
+    return { ...payload, services };
+  }
+  private rpcRefreshProviders(payload: ChangePayload, environmentId: string): Set<string> {
+    const existing = new Map(this.services(environmentId).map((service) => [service.name, service]));
+    const targets = new Set<string>();
+    for (const input of payload.services) {
+      const prior = existing.get(input.name)?.spec.rpcBindings ?? {};
+      const next = input.rpcBindings === undefined ? prior : input.rpcBindings ?? {};
+      if (JSON.stringify(prior) === JSON.stringify(next)) continue;
+      for (const binding of Object.values(prior)) targets.add(binding.service);
+      for (const binding of Object.values(next)) targets.add(binding.service);
+    }
+    return targets;
+  }
+  private rpcDeclarations(payload: ChangePayload, environmentId: string): RpcServiceDeclaration[] {
+    const existing = new Map(this.services(environmentId).map((service) => [service.name, service]));
+    const overrides = new Map(payload.services.map((service) => [service.name, service]));
+    const names = new Set([...existing.keys(), ...overrides.keys()]);
+    return [...names].map((name) => {
+      const current = existing.get(name);
+      const input = overrides.get(name);
+      return {
+        name, kind: input?.kind ?? current!.kind,
+        port: input?.port ?? current?.port,
+        rpc: input?.rpc === undefined ? current?.spec.rpc : input.rpc ?? undefined,
+        rpcBindings: input?.rpcBindings === undefined ? current?.spec.rpcBindings : input.rpcBindings ?? undefined,
+      };
+    });
+  }
+  private validateRpcGraph(payload: ChangePayload, environmentId: string): void {
+    const prior = this.services(environmentId).map((service) => ({ name: service.name, kind: service.kind, port: service.port, rpc: service.spec.rpc, rpcBindings: service.spec.rpcBindings }));
+    validateRpcEnvironment(this.rpcDeclarations(payload, environmentId), prior);
+  }
+  /** Returns only dependencies that need a newly queued provider revision.
+   * Existing, already-applied providers do not unnecessarily delay callers. */
+  private rpcOperationDependencies(payload: ChangePayload, environmentId: string, items: ChangeItem[]): Map<string, string[]> {
+    const changing = new Set(items.filter((item) => item.kind === "service" && ["pending", "queued", "running"].includes(item.status) && (item.action === "create" || item.action === "update")).map((item) => item.name));
+    const existing = new Map(this.services(environmentId).map((service) => [service.name, service]));
+    const graph = new Map<string, string[]>();
+    for (const caller of this.rpcDeclarations(payload, environmentId)) {
+      if (!changing.has(caller.name)) continue;
+      const priorBindings = existing.get(caller.name)?.spec.rpcBindings ?? {};
+      // A binding replacement must not start its caller between adding the
+      // new receiver grant and revoking the old one. Both receiver revisions
+      // are providers for ordering purposes, even though the final runtime
+      // declaration naturally contains only the new binding.
+      const providers = [...new Set([
+        ...Object.values(priorBindings).map((binding) => binding.service),
+        ...Object.values(caller.rpcBindings ?? {}).map((binding) => binding.service),
+      ].filter((provider) => changing.has(provider)))];
+      if (providers.length) graph.set(caller.name, providers);
+    }
+    return graph;
+  }
+  /** Adds durable prerequisite rows and releases only the complete RPC group.
+   * It is intentionally idempotent: tick() uses it to recover an interruption
+   * after the Change row was written but before operations were activated. */
+  private resumeRpcOperations(change: Change, items: ChangeItem[], payload: ChangePayload, dependencies = this.rpcOperationDependencies(payload, change.environmentId, items)): boolean {
+    const participants = new Set([...dependencies.entries()].flatMap(([caller, providers]) => [caller, ...providers]));
+    if (!participants.size) return false;
+    const operationByName = new Map(items.filter((item) => item.kind === "service" && item.operationId && item.status === "queued").map((item) => [item.name, item.operationId!]));
+    let changed = false;
+    for (const [caller, providers] of dependencies) {
+      const callerItem = items.find((item) => item.kind === "service" && item.name === caller);
+      if (!callerItem || callerItem.status !== "queued" || !callerItem.operationId) continue;
+      const failedProvider = providers.some((provider) => items.find((item) => item.kind === "service" && item.name === provider)?.status === "failed");
+      if (failedProvider) {
+        this.store.failBlockedOperation(callerItem.operationId);
+        callerItem.status = "failed";
+        callerItem.error = "A required RPC provider update could not be queued";
+        changed = true;
+        continue;
+      }
+      const prerequisites = providers
+        .filter((provider) => !this.rpcInSameCycle(caller, provider, dependencies))
+        .map((provider) => operationByName.get(provider))
+        .filter((operation): operation is string => Boolean(operation));
+      this.store.setOperationDependencies(callerItem.operationId, prerequisites);
+    }
+    this.store.activateOperations([...operationByName.entries()].filter(([name]) => participants.has(name)).map(([, operationId]) => operationId));
+    return changed;
+  }
+  private rpcInSameCycle(caller: string, provider: string, graph: ReadonlyMap<string, readonly string[]>): boolean {
+    const seen = new Set<string>();
+    const visit = (current: string): boolean => {
+      if (current === caller) return true;
+      if (seen.has(current)) return false;
+      seen.add(current);
+      return (graph.get(current) ?? []).some(visit);
+    };
+    return visit(provider);
   }
   private services(environmentId: string): Array<ReturnType<Store["state"]>["services"][number] & { spec: ServiceSpec }> { return this.store.state().services.filter((item) => item.environmentId === environmentId) as Array<ReturnType<Store["state"]>["services"][number] & { spec: ServiceSpec }>; }
   private resources(environmentId: string) { return this.store.resources.listResources().filter((item) => item.environmentId === environmentId); }

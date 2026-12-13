@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,6 +7,7 @@ import type { DockerResponse, DockerTransport } from "../src/agent/docker.ts";
 import {
   assertStreamSucceeded,
   ImageDelivery,
+  privateGitMirrorOptionsFromEnvironment,
   remoteGitContext,
   TraefikRoutePublisher,
   validateBuild,
@@ -14,6 +15,7 @@ import {
 
 class FakeDocker implements DockerTransport {
   readonly calls: Array<{ method: string; path: string }> = [];
+  readonly buffers: Array<{ method: string; path: string; body: Buffer; contentType?: string }> = [];
   async request(method: string, path: string): Promise<DockerResponse> {
     this.calls.push({ method, path });
     if (path.startsWith("/images/") && path.endsWith("/json")) {
@@ -30,6 +32,36 @@ class FakeDocker implements DockerTransport {
     }
     return { status: 500, body: { message: "unexpected" } };
   }
+  async requestBuffer(method: string, path: string, body?: unknown, contentType?: string) {
+    this.buffers.push({ method, path, body: Buffer.isBuffer(body) ? body : Buffer.alloc(0), contentType });
+    return { status: 200, body: Buffer.from("{\"stream\":\"done\"}\n") };
+  }
+}
+
+function octal(value: number, length: number): string {
+  return value.toString(8).padStart(length - 1, "0") + "\0";
+}
+
+function tar(entries: Array<{ name: string; body?: string; type?: string }>): Buffer {
+  const chunks: Buffer[] = [];
+  for (const entry of entries) {
+    const body = Buffer.from(entry.body ?? "");
+    const header = Buffer.alloc(512);
+    header.write(entry.name, 0, "utf8");
+    header.write(octal(0o644, 8), 100, "ascii");
+    header.write(octal(body.length, 12), 124, "ascii");
+    header.write(octal(Math.floor(Date.now() / 1000), 12), 136, "ascii");
+    header.fill(0x20, 148, 156);
+    header[156] = (entry.type ?? "0").charCodeAt(0);
+    header.write("ustar", 257, "ascii");
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    header.write(octal(checksum, 8), 148, "ascii");
+    chunks.push(header, body);
+    const padding = (512 - (body.length % 512)) % 512;
+    if (padding) chunks.push(Buffer.alloc(padding));
+  }
+  chunks.push(Buffer.alloc(1024));
+  return Buffer.concat(chunks);
 }
 
 test("builds a bounded public HTTPS Git context and returns the immutable image identity", async () => {
@@ -112,6 +144,95 @@ test("rejects unsupported build sources with the control-plane grammar", () => {
       image: "demo:1",
     }),
     "https://github.com/acme/demo.git#main",
+  );
+});
+
+test("builds an allowlisted private GitHub commit from an operator-prepared archive", async () => {
+  const root = await mkdtemp(join(tmpdir(), "knotplane-private-git-"));
+  const sha = "a".repeat(40);
+  const archive = tar([{ name: "Dockerfile", body: "FROM scratch\n" }]);
+  const archivePath = join(root, "acme", "private-demo", sha, "apps", "web.tar");
+  await mkdir(join(root, "acme", "private-demo", sha, "apps"), { recursive: true });
+  await writeFile(archivePath, archive, { mode: 0o640 });
+  const docker = new FakeDocker();
+  const delivery = new ImageDelivery(docker, {
+    directory: root,
+    repositories: ["acme/private-demo"],
+    maximumBytes: 4096,
+  });
+  const result = await delivery.buildFromApprovedPrivateGit({
+    repository: "https://github.com/acme/private-demo.git",
+    ref: sha,
+    subdirectory: "apps/web",
+    image: "knotplane/private:sha",
+  });
+  assert.equal(result.imageId, "sha256:test");
+  assert.equal(docker.buffers.length, 1);
+  assert.equal(docker.buffers[0]?.contentType, "application/x-tar");
+  assert.deepEqual(docker.buffers[0]?.body, archive);
+  assert.match(decodeURIComponent(docker.buffers[0]?.path ?? ""), /^\/build\?t=knotplane\/private:sha/);
+  assert.equal(docker.buffers[0]?.path.includes("remote="), false);
+  await assert.rejects(
+    () => delivery.buildFromApprovedPrivateGit({
+      repository: "https://github.com/acme/private-demo.git",
+      ref: "main",
+      image: "knotplane/private:main",
+    }),
+    /full immutable commit SHA/,
+  );
+});
+
+test("private Git archives reject unapproved repositories and symlink contexts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "knotplane-private-git-"));
+  const sha = "b".repeat(40);
+  const target = join(root, "acme", "private-demo", sha, "__root__.tar");
+  await mkdir(join(root, "acme", "private-demo", sha), { recursive: true });
+  await writeFile(target, tar([{ name: "link", type: "2" }]), { mode: 0o640 });
+  const delivery = new ImageDelivery(new FakeDocker(), {
+    directory: root,
+    repositories: ["acme/private-demo"],
+  });
+  await assert.rejects(
+    () => delivery.buildFromApprovedPrivateGit({
+      repository: "https://github.com/acme/private-demo.git",
+      ref: sha,
+      image: "private:test",
+    }),
+    /unsafe entry/,
+  );
+  await assert.rejects(
+    () => delivery.buildFromApprovedPrivateGit({
+      repository: "https://github.com/acme/other.git",
+      ref: sha,
+      image: "private:test",
+    }),
+    /not approved/,
+  );
+});
+
+test("private Git mirror configuration requires both an absolute archive directory and allowlist", () => {
+  assert.deepEqual(
+    privateGitMirrorOptionsFromEnvironment({
+      KNOTPLANE_PRIVATE_GIT_MIRROR_DIRECTORY: "/srv/knotplane/private-git",
+      KNOTPLANE_PRIVATE_GIT_REPOSITORIES: "acme/demo, Other/repo ",
+      KNOTPLANE_PRIVATE_GIT_MIRROR_MAX_BYTES: "1024",
+    }),
+    {
+      directory: "/srv/knotplane/private-git",
+      repositories: ["acme/demo", "other/repo"],
+      maximumBytes: 1024,
+    },
+  );
+  assert.throws(
+    () => privateGitMirrorOptionsFromEnvironment({ KNOTPLANE_PRIVATE_GIT_REPOSITORIES: "acme/demo" }),
+    /requires both/,
+  );
+  assert.throws(
+    () => privateGitMirrorOptionsFromEnvironment({
+      KNOTPLANE_PRIVATE_GIT_MIRROR_DIRECTORY: "relative/private-git",
+      KNOTPLANE_PRIVATE_GIT_REPOSITORIES: "acme/demo",
+    }),
+    /absolute path/,
   );
 });
 

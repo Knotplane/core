@@ -1,5 +1,6 @@
 import type { AgentClient } from "./agent-client.ts";
 import type { Store } from "./store.ts";
+import { collectRpcUsage } from "./rpc-runtime.ts";
 
 export class Reconciler {
   private active = false;
@@ -84,6 +85,9 @@ export class Reconciler {
       }
     } finally {
       this.active = false;
+      // Receiver logs are authenticated again by collectRpcUsage and ingested
+      // idempotently. Keep telemetry failure isolated from deployments.
+      void collectRpcUsage(this.store, this.agent);
     }
   }
   start(intervalMs = 750): () => void {

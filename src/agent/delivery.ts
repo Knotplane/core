@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { dockerRequest, type DockerTransport } from "./docker.ts";
 import {
   validateP0GitRef,
@@ -24,6 +24,16 @@ export type TrustedGitBuild = {
   subdirectory?: string;
   image: string;
 };
+
+export type PrivateGitMirrorOptions = {
+  directory: string;
+  repositories: readonly string[];
+  maximumBytes?: number;
+};
+
+const privateGitRepositoryPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
+const fullCommitSha = /^[a-f0-9]{40}$/;
+const defaultPrivateGitMirrorMaximumBytes = 64 * 1024 * 1024;
 
 export type Route = {
   serviceId: string;
@@ -77,9 +87,11 @@ export function validateBuild(build: TrustedGitBuild): TrustedGitBuild {
  */
 export class ImageDelivery {
   private readonly docker: DockerTransport;
+  private readonly privateGit: PrivateGitMirrorOptions | null;
 
-  constructor(docker: DockerTransport) {
+  constructor(docker: DockerTransport, privateGit?: PrivateGitMirrorOptions) {
     this.docker = docker;
+    this.privateGit = privateGit ? validatePrivateGitMirrorOptions(privateGit) : null;
   }
 
   async pull(image: string): Promise<BuiltImage> {
@@ -104,6 +116,39 @@ export class ImageDelivery {
     );
     assertStreamSucceeded(output);
     return this.inspect(build.image);
+  }
+
+  /**
+   * Builds a commit-pinned archive prepared by the host operator. The Docker
+   * daemon sees only a verified tar context. It receives neither a Git URL nor
+   * credentials that could fetch a private repository.
+   */
+  async buildFromApprovedPrivateGit(input: TrustedGitBuild): Promise<BuiltImage> {
+    if (!this.privateGit) throw new Error("Private Git mirror is not configured");
+    const build = validatePrivateGitBuild(input, this.privateGit);
+    const archive = await privateGitArchive(this.privateGit, build);
+    if (!this.docker.requestBuffer)
+      throw new Error("Docker transport does not support private Git archive builds");
+    const output = await this.docker.requestBuffer(
+      "POST",
+      `/build?${query({ t: build.image, pull: "true", rm: "true" })}`,
+      archive,
+      "application/x-tar",
+      8 * 1024 * 1024,
+    );
+    if (output.status < 200 || output.status >= 300)
+      throw new Error(`Docker build returned ${output.status}`);
+    assertStreamSucceeded(output.body.toString("utf8"));
+    return this.inspect(build.image);
+  }
+
+  usesApprovedPrivateGit(repository: string): boolean {
+    if (!this.privateGit) return false;
+    try {
+      return this.privateGit.repositories.includes(githubRepository(repository));
+    } catch {
+      return false;
+    }
   }
 
   async inspect(image: string): Promise<BuiltImage> {
@@ -175,6 +220,159 @@ export function remoteGitContext(build: TrustedGitBuild): string {
   return `${validated.repository}#${validated.ref}${
     validated.subdirectory ? `:${validated.subdirectory}` : ""
   }`;
+}
+
+export function privateGitMirrorOptionsFromEnvironment(
+  environment: NodeJS.ProcessEnv = process.env,
+): PrivateGitMirrorOptions | undefined {
+  const directory = environment.KNOTPLANE_PRIVATE_GIT_MIRROR_DIRECTORY;
+  const rawRepositories = environment.KNOTPLANE_PRIVATE_GIT_REPOSITORIES;
+  if (!directory && !rawRepositories) return undefined;
+  if (!directory || !rawRepositories)
+    throw new Error("Private Git mirror requires both directory and approved repositories");
+  const maximumRaw = environment.KNOTPLANE_PRIVATE_GIT_MIRROR_MAX_BYTES;
+  if (maximumRaw !== undefined && !/^[1-9][0-9]*$/.test(maximumRaw))
+    throw new Error("Private Git mirror maximum bytes is invalid");
+  const maximumBytes = maximumRaw === undefined
+    ? undefined
+    : Number.parseInt(maximumRaw, 10);
+  return validatePrivateGitMirrorOptions({
+    directory,
+    repositories: rawRepositories.split(",").map((item) => item.trim()).filter(Boolean),
+    ...(maximumBytes === undefined ? {} : { maximumBytes }),
+  });
+}
+
+function validatePrivateGitMirrorOptions(options: PrivateGitMirrorOptions): PrivateGitMirrorOptions {
+  if (typeof options.directory !== "string" || !options.directory || !isAbsolute(options.directory))
+    throw new Error("Private Git mirror directory must be an absolute path");
+  const repositories = [...new Set(options.repositories.map((item) => item.toLowerCase()))];
+  if (repositories.length === 0 || repositories.length > 100 || repositories.some((item) => !privateGitRepositoryPattern.test(item)))
+    throw new Error("Private Git approved repositories are invalid");
+  const maximumBytes = options.maximumBytes ?? defaultPrivateGitMirrorMaximumBytes;
+  if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1 || maximumBytes > 1024 * 1024 * 1024)
+    throw new Error("Private Git mirror maximum bytes is invalid");
+  return { directory: resolve(options.directory), repositories, maximumBytes };
+}
+
+function githubRepository(repository: string): string {
+  let url: URL;
+  try {
+    url = new URL(repository);
+  } catch {
+    throw new Error("Private Git repository must be a GitHub HTTPS URL");
+  }
+  const parts = url.pathname.replace(/^\/+/, "").split("/");
+  if (
+    url.protocol !== "https:" || url.hostname.toLowerCase() !== "github.com" ||
+    url.username || url.password || url.port || url.search || url.hash ||
+    parts.length !== 2 || !parts[1]?.endsWith(".git")
+  ) throw new Error("Private Git repository must be a GitHub HTTPS URL");
+  const name = parts[1].slice(0, -4);
+  const canonical = `${parts[0]}/${name}`.toLowerCase();
+  if (!privateGitRepositoryPattern.test(canonical))
+    throw new Error("Private Git repository must be a GitHub HTTPS URL");
+  return canonical;
+}
+
+function validatePrivateGitBuild(
+  input: TrustedGitBuild,
+  options: PrivateGitMirrorOptions,
+): TrustedGitBuild {
+  const build = validateBuild(input);
+  const repository = githubRepository(build.repository);
+  if (!options.repositories.includes(repository))
+    throw new Error("Private Git repository is not approved by the operator");
+  if (!fullCommitSha.test(build.ref))
+    throw new Error("Private Git builds require a full immutable commit SHA");
+  if (build.subdirectory?.includes("//"))
+    throw new Error("Private Git subdirectory must be canonical");
+  if (build.subdirectory === "__root__")
+    throw new Error("Private Git subdirectory is reserved");
+  return { ...build, ref: build.ref.toLowerCase() };
+}
+
+function archiveRelativePath(build: TrustedGitBuild): string {
+  const directory = build.subdirectory ? build.subdirectory.split("/") : ["__root__"];
+  return join(...directory) + ".tar";
+}
+
+async function privateGitArchive(
+  options: PrivateGitMirrorOptions,
+  build: TrustedGitBuild,
+): Promise<Buffer> {
+  const repository = githubRepository(build.repository);
+  const rootMetadata = await lstat(options.directory).catch(() => {
+    throw new Error("Private Git mirror directory is unavailable");
+  });
+  if (!rootMetadata.isDirectory() || rootMetadata.isSymbolicLink())
+    throw new Error("Private Git mirror directory must be a non-symlink directory");
+  const root = await realpath(options.directory);
+  const candidate = resolve(root, repository, build.ref, archiveRelativePath(build));
+  const fromRoot = relative(root, candidate);
+  if (!fromRoot || fromRoot.startsWith("..") || fromRoot.includes("/../"))
+    throw new Error("Private Git archive path is invalid");
+  const metadata = await lstat(candidate).catch(() => {
+    throw new Error("Private Git archive is unavailable for this commit");
+  });
+  if (!metadata.isFile() || metadata.isSymbolicLink())
+    throw new Error("Private Git archive must be a regular file");
+  if (metadata.size < 1 || metadata.size > options.maximumBytes!)
+    throw new Error("Private Git archive exceeds the configured size limit");
+  const actual = await realpath(candidate);
+  const actualRelative = relative(root, actual);
+  if (actualRelative.startsWith("..") || actualRelative === "")
+    throw new Error("Private Git archive escapes the mirror directory");
+  const archive = await readFile(actual);
+  if (archive.length !== metadata.size || archive.length > options.maximumBytes!)
+    throw new Error("Private Git archive changed or exceeds the configured size limit");
+  validateTarContext(archive);
+  return archive;
+}
+
+function tarField(header: Buffer, start: number, length: number): string {
+  return header.subarray(start, start + length).toString("utf8").replace(/\0.*$/, "").trim();
+}
+
+function tarSize(header: Buffer): number {
+  const raw = tarField(header, 124, 12);
+  if (!/^[0-7]*$/.test(raw)) throw new Error("Private Git archive has an invalid tar size");
+  const value = Number.parseInt(raw || "0", 8);
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error("Private Git archive has an invalid tar size");
+  return value;
+}
+
+function safeTarPath(value: string): boolean {
+  return value.length > 0 && !value.startsWith("/") && !value.split("/").some((part) => part === "" || part === "." || part === "..");
+}
+
+/** Reject links and non-USTAR extensions before forwarding a context to Docker. */
+export function validateTarContext(archive: Buffer): void {
+  if (archive.length < 1024 || archive.length % 512 !== 0)
+    throw new Error("Private Git archive is not a complete tar stream");
+  let offset = 0;
+  let entries = 0;
+  while (offset + 512 <= archive.length) {
+    const header = archive.subarray(offset, offset + 512);
+    if (header.every((value) => value === 0)) {
+      if (!archive.subarray(offset + 512).every((value) => value === 0))
+        throw new Error("Private Git archive has trailing data");
+      break;
+    }
+    const name = tarField(header, 0, 100);
+    const prefix = tarField(header, 345, 155);
+    const path = prefix ? `${prefix}/${name}` : name;
+    const type = String.fromCharCode(header[156]! || 0);
+    if (!safeTarPath(path) || !["\0", "0", "5"].includes(type))
+      throw new Error("Private Git archive contains an unsafe entry");
+    const size = tarSize(header);
+    const blocks = Math.ceil(size / 512);
+    const next = offset + 512 + blocks * 512;
+    if (next > archive.length) throw new Error("Private Git archive is truncated");
+    entries += 1;
+    offset = next;
+  }
+  if (entries === 0) throw new Error("Private Git archive is empty");
 }
 
 /**

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -516,5 +517,111 @@ test("mail claims one provider request, retries explicitly, and cancels an inact
     globalThis.fetch = priorFetch;
     if (priorUrl === undefined) delete process.env.KNOTPLANE_MAIL_PROVIDER_URL;
     else process.env.KNOTPLANE_MAIL_PROVIDER_URL = priorUrl;
+  }
+});
+
+test("cron supports a timezone-aware five-field schedule and emits one durable slot", async () => {
+  const f = fixture();
+  try {
+    const queue = (await run(f.context, "queues", "create", { name: "calendar" })) as Record<string, unknown>;
+    const cron = (await run(f.context, "cron", "create", {
+      name: "every-minute",
+      queueId: queue.id,
+      expression: "* * * * *",
+      timezone: "Asia/Tokyo",
+      body: { source: "calendar" },
+    })) as Record<string, unknown>;
+    assert.equal(cron.timezone, "Asia/Tokyo");
+    await tick(f.context);
+    await tick(f.context);
+    const received = (await run(f.context, "queues", "receive", { queueId: queue.id, limit: 10 })) as Array<Record<string, unknown>>;
+    assert.equal(received.filter((message) => (message.body as Record<string, unknown>).source === "calendar").length, 1);
+    await assert.rejects(
+      () => run(f.context, "cron", "create", { name: "invalid-zone", queueId: queue.id, expression: "* * * * *", timezone: "Mars/Olympus" }),
+      /timezone/,
+    );
+  } finally {
+    close(f);
+  }
+});
+
+test("actor alarms lease due work and workflow events survive durable state changes", async () => {
+  const f = fixture();
+  try {
+    const actor = (await run(f.context, "actors", "call", {
+      name: "reminder", key: "guild-1", state: { reminders: 1 },
+    })) as Record<string, unknown>;
+    const alarm = (await run(f.context, "actors", "scheduleAlarm", {
+      actorId: actor.id, delaySeconds: 1, payload: { kind: "reminder" }, idempotencyKey: "reminder-1",
+    })) as Record<string, unknown>;
+    assert.equal(
+      ((await run(f.context, "actors", "scheduleAlarm", {
+        actorId: actor.id, delaySeconds: 1, payload: {}, idempotencyKey: "reminder-1",
+      })) as Record<string, unknown>).id,
+      alarm.id,
+    );
+    f.store.db.prepare("UPDATE automation_actor_alarms SET due_at = 0 WHERE id = ?").run(String(alarm.id));
+    const due = (await run(f.context, "actors", "receiveAlarms", { actorId: actor.id })) as Array<Record<string, unknown>>;
+    assert.equal(due.length, 1);
+    assert.deepEqual(due[0]!.payload, { kind: "reminder" });
+    assert.equal(
+      ((await run(f.context, "actors", "ackAlarm", {
+        actorId: actor.id, alarmId: due[0]!.id, leaseToken: due[0]!.leaseToken,
+      })) as Record<string, unknown>).state,
+      "acked",
+    );
+
+    const workflow = (await run(f.context, "workflows", "start", {
+      name: "events", steps: [{ kind: "complete" }],
+    })) as Record<string, unknown>;
+    await tick(f.context);
+    const events = (await run(f.context, "workflows", "events", { workflowId: workflow.id })) as Array<Record<string, unknown>>;
+    assert.deepEqual(events.map((event) => event.kind), ["started", "completed"]);
+  } finally {
+    close(f);
+  }
+});
+
+test("signed provider delivery events suppress bounced recipients without exposing their address", async () => {
+  const previous = process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY;
+  const previousProvider = process.env.KNOTPLANE_MAIL_PROVIDER_URL;
+  process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY = "event-signing-key-that-is-longer-than-thirty-two-characters";
+  process.env.KNOTPLANE_MAIL_PROVIDER_URL = "https://mail.example.test/send";
+  const f = fixture();
+  try {
+    const mailbox = (await run(f.context, "mail", "create", {
+      name: "events", allowedFrom: ["noreply@example.test"], inboundToken: "inbound-events-token",
+    })) as Record<string, unknown>;
+    const mail = (await run(f.context, "mail", "send", {
+      mailboxId: mailbox.id, from: "noreply@example.test", to: "recipient@example.test", body: {},
+    })) as Record<string, unknown>;
+    const eventId = "provider-event-1";
+    const kind = "bounced";
+    const signature = createHmac("sha256", process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY)
+      .update(`${eventId}.${mail.id}.${kind}`).digest("hex");
+    const event = (await run(f.context, "mail", "providerEvent", {
+      mailId: mail.id, eventId, kind, signature,
+    })) as Record<string, unknown>;
+    assert.deepEqual(event, { id: mail.id, state: "bounced", event: "bounced", suppressed: true });
+    assert.equal(
+      ((await run(f.context, "mail", "providerEvent", { mailId: mail.id, eventId, kind, signature })) as Record<string, unknown>).replayed,
+      true,
+    );
+    await assert.rejects(
+      () => run(f.context, "mail", "send", {
+        mailboxId: mailbox.id, from: "noreply@example.test", to: "recipient@example.test", body: {},
+      }),
+      /suppressed/,
+    );
+    assert.equal(
+      ((await run(f.context, "mail", "unsuppress", { recipient: "recipient@example.test" })) as Record<string, unknown>).removed,
+      true,
+    );
+  } finally {
+    close(f);
+    if (previous === undefined) delete process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY;
+    else process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY = previous;
+    if (previousProvider === undefined) delete process.env.KNOTPLANE_MAIL_PROVIDER_URL;
+    else process.env.KNOTPLANE_MAIL_PROVIDER_URL = previousProvider;
   }
 });

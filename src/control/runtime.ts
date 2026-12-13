@@ -3,6 +3,7 @@ import type { AgentClient } from "./agent-client.ts";
 import type { PlatformContext, PlatformDeps } from "./platform-contract.ts";
 import { Groups } from "./groups.ts";
 import type { Store } from "./store.ts";
+import { runtimeUsage } from "./runtime-usage.ts";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const namePattern = /^[a-z][a-z0-9-]{0,62}$/;
@@ -102,6 +103,11 @@ export function install(store: Store): void {
     CREATE TABLE IF NOT EXISTS runtime_session_previews (
       session_id TEXT PRIMARY KEY REFERENCES runtime_sessions(id) ON DELETE CASCADE,
       site_id TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS runtime_sandbox_artifacts (
+      session_id TEXT NOT NULL REFERENCES runtime_sessions(id) ON DELETE CASCADE,
+      path TEXT NOT NULL, run_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL, PRIMARY KEY(session_id, path)
     );
     CREATE TABLE IF NOT EXISTS runtime_dynamic_sites (
       id TEXT PRIMARY KEY, public_id TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL, environment_id TEXT NOT NULL, group_id TEXT NOT NULL,
@@ -251,6 +257,7 @@ async function runWorker(context: PlatformContext, current: Row, input: Row, ses
   if (groupRuns.count >= 8) throw new Error("Runtime group concurrency limit exceeded");
   context.store.db.prepare("INSERT INTO runtime_runs(id,project_id,environment_id,group_id,worker_id,revision_id,session_id,kind,status,request_key,input_hash,started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)").run(runId, context.projectId, context.environmentId, context.groupId, String(current.id), revisionId, sessionId ?? null, kind, requestKey, inputHash, startedAt);
   let bindingIntent: BindingInvocation | null = null;
+  let toolIntent: AppToolIntent | null = null;
   try {
     const result = await context.agent.platform("runtime", "run", {
       runId, workerId: current.id, revisionId, groupId: context.groupId, instanceId: context.store.instanceId(), trusted: true,
@@ -262,12 +269,15 @@ async function runWorker(context: PlatformContext, current: Row, input: Row, ses
     const output = resultStatus === "succeeded" ? JSON.stringify(result.output ?? null) : null;
     const error = resultStatus === "succeeded" ? null : typeof result.output === "string" ? result.output.slice(0, 1024) : "Runtime execution failed";
     context.store.db.prepare("UPDATE runtime_runs SET status = ?, completed_at = ?, duration_ms = ?, output_json = ?, error = ? WHERE id = ?").run(resultStatus, completedAt, durationMs, output, error, runId);
-    if (resultStatus === "succeeded") bindingIntent = prepareWorkerBindingIntent(context, String(current.id), result.output);
+    if (resultStatus === "succeeded") {
+      bindingIntent = prepareWorkerBindingIntent(context, String(current.id), result.output);
+      toolIntent = prepareWorkerAppToolIntent(result.output);
+    }
   } catch (error) {
     context.store.db.prepare("UPDATE runtime_runs SET status = 'failed', completed_at = ?, duration_ms = ?, error = ? WHERE id = ?").run(Date.now(), Date.now() - startedAt, error instanceof Error ? error.message.slice(0, 1024) : "Runtime execution failed", runId);
   }
   const completed = runPresentation(context.store.db.prepare("SELECT * FROM runtime_runs WHERE id = ?").get(runId) as Row);
-  return { ...completed, idempotencyReplay: false, ...(bindingIntent ? { bindingIntent } : {}) };
+  return { ...completed, idempotencyReplay: false, ...(bindingIntent ? { bindingIntent } : {}), ...(toolIntent ? { toolIntent } : {}) };
 }
 
 async function sessions(context: PlatformContext, action: string, input: Row): Promise<unknown> {
@@ -293,12 +303,147 @@ async function sessions(context: PlatformContext, action: string, input: Row): P
   if (action === "files") return sessionFiles(context, session, input);
   if (action === "preview") return previewSession(context, session, input);
   if (action === "publishDynamic") return publishDynamicSession(context, session, input);
+  if (action === "sandbox") return runSandbox(context, session, input);
   if (action === "run") {
     if (status(session.status) !== "running") throw new Error("Runtime session is not running");
     const workerId = input.workerId === undefined ? session.worker_id : id(input.workerId, "workerId"); if (!workerId) throw new Error("Runtime session requires a worker");
     return runWorker(context, worker(context, String(workerId)), input, sessionId, "session");
   }
   throw new Error("Runtime session action is unsupported");
+}
+
+function sandboxCommand(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 8) throw new Error("Sandbox command is invalid");
+  const command = value.map((part) => string(part, "Sandbox command", 160));
+  if (!["node", "npm"].includes(command[0]!)) throw new Error("Sandbox command is not approved");
+  if (command[0] === "npm") {
+    if (command[1] !== "run" || !command[2] || !/^[A-Za-z0-9:_-]{1,80}$/.test(command[2]) || command.length !== 3)
+      throw new Error("Sandbox npm command is not approved");
+  } else {
+    const args = command.slice(1);
+    if (!args.length || (args[0]!.startsWith("-") && args[0] !== "--test") || args.some((part) => part.includes("\0") || part.startsWith("/") || part.includes("..")))
+      throw new Error("Sandbox node command is not approved");
+  }
+  return command;
+}
+
+async function runSandbox(context: PlatformContext, session: Row, input: Row): Promise<unknown> {
+  if (!context.owner) throw new Error("Only the environment owner can execute a sandbox session");
+  if (!["ready", "running", "paused"].includes(status(session.status))) throw new Error("Runtime session is unavailable");
+  const command = sandboxCommand(input.command);
+  const sessionId = String(session.id); const runId = randomUUID(); const startedAt = Date.now();
+  const artifacts = sandboxArtifactPaths(context, sessionId, input.artifacts);
+  const limits = {
+    timeoutMs: integer(input.timeoutMs, 30_000, 100, 60_000, "timeoutMs"),
+    memoryMB: integer(input.memoryMB, 192, 64, 512, "memoryMB"),
+    cpuMillis: integer(input.cpuMillis, 500, 25, 1_000, "cpuMillis"),
+    pids: integer(input.pids, 48, 8, 64, "pids"),
+    outputBytes: integer(input.outputBytes, 64 * 1024, 128, 256 * 1024, "outputBytes"),
+  };
+  const running = context.store.db.prepare("SELECT count(*) AS count FROM runtime_runs WHERE environment_id = ? AND group_id = ? AND status = 'running'").get(context.environmentId, context.groupId) as { count: number };
+  if (running.count >= 8) throw new Error("Runtime group concurrency limit exceeded");
+  const inputHash = createHash("sha256").update(JSON.stringify({ command, limits, files: sessionFileFingerprint(context, sessionId) })).digest("hex");
+  context.store.db.prepare("INSERT INTO runtime_runs(id,project_id,environment_id,group_id,worker_id,revision_id,session_id,kind,status,request_key,input_hash,started_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'sandbox', 'running', NULL, ?, ?)").run(runId, context.projectId, context.environmentId, context.groupId, sessionId, inputHash, startedAt);
+  try {
+    const result = await context.agent.platform("runtime", "sandbox", {
+      runId, sessionId, groupId: context.groupId, instanceId: context.store.instanceId(), trusted: true,
+      command, artifacts, files: sandboxFilePayload(context, sessionId), ...limits,
+    }) as Row;
+    const resultStatus = String(result.status) === "succeeded" ? "succeeded" : String(result.status) === "timed_out" ? "timed_out" : "failed";
+    const completedAt = Date.now(); const durationMs = Number.isSafeInteger(result.durationMs) ? Number(result.durationMs) : completedAt - startedAt;
+    const stdout = typeof result.stdout === "string" ? result.stdout.slice(0, limits.outputBytes) : "";
+    const exitCode = Number.isInteger(result.exitCode) ? Number(result.exitCode) : null;
+    const artifactPath = storeSandboxOutput(context, sessionId, runId, stdout);
+    const generated = resultStatus === "succeeded" ? storeSandboxArtifacts(context, sessionId, runId, artifacts, result.artifacts) : [];
+    context.store.db.prepare("UPDATE runtime_runs SET status = ?, completed_at = ?, duration_ms = ?, output_json = ?, error = ? WHERE id = ?").run(resultStatus, completedAt, durationMs, JSON.stringify({ command, stdout, exitCode, artifactPath, artifacts: generated }), resultStatus === "succeeded" ? null : stdout.slice(0, 1024) || "Sandbox command failed", runId);
+  } catch (error) {
+    context.store.db.prepare("UPDATE runtime_runs SET status = 'failed', completed_at = ?, duration_ms = ?, error = ? WHERE id = ?").run(Date.now(), Date.now() - startedAt, error instanceof Error ? error.message.slice(0, 1024) : "Sandbox execution failed", runId);
+  }
+  return runPresentation(context.store.db.prepare("SELECT * FROM runtime_runs WHERE id = ?").get(runId) as Row);
+}
+
+function sandboxArtifactPaths(context: PlatformContext, sessionId: string, value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 8) throw new Error("Sandbox artifacts are invalid");
+  const result = [...new Set(value.map((entry) => string(entry, "Sandbox artifact path", 160)))];
+  if (result.length !== value.length) throw new Error("Sandbox artifacts contain duplicate paths");
+  const current = context.store.db.prepare("SELECT count(*) AS count, coalesce(sum(bytes),0) AS bytes FROM runtime_session_files WHERE session_id = ?").get(sessionId) as { count: number; bytes: number };
+  // Output bytes are only known after the isolated command completes. Reserve
+  // its bounded log here; storeSandboxArtifacts applies the exact decoded-byte
+  // workspace limit before accepting any returned artifact.
+  if (Number(current.count) + result.length + 1 > 64 || Number(current.bytes) + 8 * 1024 > 128 * 1024) throw new Error("Sandbox session workspace limit exceeded");
+  for (const filePath of result) {
+    if (!/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,159}$/.test(filePath)) throw new Error("Sandbox artifact path is invalid");
+    if (context.store.db.prepare("SELECT 1 FROM runtime_session_files WHERE session_id = ? AND path = ?").get(sessionId, filePath))
+      throw new Error("Sandbox artifact path already exists in the session");
+  }
+  return result;
+}
+
+/** Preserve a bounded log as a Session artifact so it can be inspected with
+ * the ordinary file APIs and carried with an explicitly published Preview. */
+function storeSandboxOutput(context: PlatformContext, sessionId: string, runId: string, stdout: string): string {
+  const artifactPath = `sandbox-results/${runId}.log`;
+  const content = stdout.slice(0, 8_192); const now = Date.now();
+  context.store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, ?, ?, 1, ?)").run(sessionId, artifactPath, context.store.vault.encrypt({ content }), Buffer.byteLength(content), now);
+  return artifactPath;
+}
+
+function storeSandboxArtifacts(context: PlatformContext, sessionId: string, runId: string, expected: string[], value: unknown): string[] {
+  const files = record(value); const paths = Object.keys(files).sort(); if (paths.length > 8) throw new Error("Sandbox returned too many artifacts");
+  if (paths.length !== expected.length || paths.some((path, index) => path !== [...expected].sort()[index])) throw new Error("Sandbox returned an unexpected artifact set");
+  const existing = context.store.db.prepare("SELECT coalesce(sum(bytes),0) AS bytes FROM runtime_session_files WHERE session_id = ?").get(sessionId) as { bytes: number };
+  let total = Number(existing.bytes); const now = Date.now();
+  context.store.db.exec("SAVEPOINT knotplane_sandbox_artifacts");
+  try {
+    for (const filePath of paths) {
+      if (!/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,159}$/.test(filePath)) throw new Error("Sandbox artifact path is invalid");
+      const encoded = string(files[filePath], "Sandbox artifact", Math.ceil((64 * 1024) * 4 / 3) + 8);
+      const content = base64urlBytes(encoded, "Sandbox artifact", 64 * 1024);
+      total += content.length; if (content.length > 64 * 1024 || total > 128 * 1024) throw new Error("Sandbox artifacts exceed the workspace limit");
+      context.store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, ?, ?, 1, ?)").run(sessionId, filePath, context.store.vault.encrypt({ contentBase64: encoded }), content.length, now);
+      context.store.db.prepare("INSERT INTO runtime_sandbox_artifacts(session_id,path,run_id,created_at) VALUES (?, ?, ?, ?)").run(sessionId, filePath, runId, now);
+    }
+    context.store.db.exec("RELEASE SAVEPOINT knotplane_sandbox_artifacts");
+  } catch (error) { context.store.db.exec("ROLLBACK TO SAVEPOINT knotplane_sandbox_artifacts; RELEASE SAVEPOINT knotplane_sandbox_artifacts"); throw error; }
+  return paths;
+}
+
+type SessionStoredFile = { bytes: Buffer; content?: string; secret: { content: string } | { contentBase64: string } };
+
+function base64urlBytes(value: string, label: string, maximum: number): Buffer {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error(`${label} is invalid`);
+  const bytes = Buffer.from(value, "base64url");
+  if (bytes.length > maximum || bytes.toString("base64url") !== value) throw new Error(`${label} is invalid`);
+  return bytes;
+}
+
+function sessionInputFile(input: Row): SessionStoredFile {
+  const hasText = input.content !== undefined; const hasBinary = input.contentBase64 !== undefined;
+  if (hasText === hasBinary) throw new Error("Provide exactly one of content or contentBase64");
+  if (hasText) {
+    const content = string(input.content, "content", 64 * 1024); const bytes = Buffer.from(content);
+    if (bytes.length > 64 * 1024) throw new Error("content is invalid");
+    return { bytes, content, secret: { content } };
+  }
+  const contentBase64 = string(input.contentBase64, "contentBase64", Math.ceil((64 * 1024) * 4 / 3) + 8);
+  return { bytes: base64urlBytes(contentBase64, "contentBase64", 64 * 1024), secret: { contentBase64 } };
+}
+
+function sessionStoredValue(value: unknown, maximum: number): SessionStoredFile {
+  const stored = record(value);
+  if (stored.contentBase64 !== undefined) {
+    const contentBase64 = string(stored.contentBase64, "file content", Math.ceil(maximum * 4 / 3) + 8);
+    const bytes = base64urlBytes(contentBase64, "file content", maximum); const content = bytes.toString("utf8");
+    return { bytes, ...(Buffer.from(content).equals(bytes) ? { content } : {}), secret: { contentBase64 } };
+  }
+  const content = string(stored.content, "file content", maximum); const bytes = Buffer.from(content);
+  if (bytes.length > maximum) throw new Error("file content is invalid");
+  return { bytes, content, secret: { content } };
+}
+
+function sessionStoredFile(context: PlatformContext, file: Row, maximum: number): SessionStoredFile {
+  return sessionStoredValue(context.store.vault.decrypt<unknown>(String(file.content_secret)), maximum);
 }
 
 function sessionFiles(context: PlatformContext, session: Row, input: Row): unknown {
@@ -313,17 +458,17 @@ function sessionFiles(context: PlatformContext, session: Row, input: Row): unkno
   if (action === "read") {
     const file = context.store.db.prepare("SELECT * FROM runtime_session_files WHERE session_id = ? AND path = ?").get(sessionId, filePath) as Row | undefined;
     if (!file) throw new Error("Runtime session file was not found");
-    const stored = context.store.vault.decrypt<{ content?: unknown }>(String(file.content_secret));
-    return { path: filePath, content: string(stored.content, "content", 8_192), bytes: Number(file.bytes), revision: Number(file.revision) };
+    const stored = sessionStoredFile(context, file, 64 * 1024);
+    return { path: filePath, ...(stored.content === undefined ? { contentBase64: stored.bytes.toString("base64url") } : { content: stored.content }), bytes: Number(file.bytes), revision: Number(file.revision) };
   }
   if (action === "write") {
     if (status(session.status) === "closed" || status(session.status) === "expired") throw new Error("Runtime session is unavailable");
-    const content = string(input.content, "content", 8_192); const existing = context.store.db.prepare("SELECT revision FROM runtime_session_files WHERE session_id = ? AND path = ?").get(sessionId, filePath) as { revision?: unknown } | undefined;
+    const content = sessionInputFile(input); const existing = context.store.db.prepare("SELECT revision FROM runtime_session_files WHERE session_id = ? AND path = ?").get(sessionId, filePath) as { revision?: unknown } | undefined;
     const expected = input.expectedRevision === undefined ? undefined : integer(input.expectedRevision, 0, 0, Number.MAX_SAFE_INTEGER, "expectedRevision");
     if (expected !== undefined && expected !== Number(existing?.revision ?? 0)) throw new Error("Runtime session file revision conflicts");
     const revision = Number(existing?.revision ?? 0) + 1;
-    context.store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id,path) DO UPDATE SET content_secret = excluded.content_secret, bytes = excluded.bytes, revision = excluded.revision, updated_at = excluded.updated_at").run(sessionId, filePath, context.store.vault.encrypt({ content }), Buffer.byteLength(content), revision, Date.now());
-    return { path: filePath, bytes: Buffer.byteLength(content), revision };
+    context.store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id,path) DO UPDATE SET content_secret = excluded.content_secret, bytes = excluded.bytes, revision = excluded.revision, updated_at = excluded.updated_at").run(sessionId, filePath, context.store.vault.encrypt(content.secret), content.bytes.length, revision, Date.now());
+    return { path: filePath, bytes: content.bytes.length, revision };
   }
   if (action === "delete") {
     const result = context.store.db.prepare("DELETE FROM runtime_session_files WHERE session_id = ? AND path = ?").run(sessionId, filePath);
@@ -338,10 +483,24 @@ function sessionFilePayload(context: PlatformContext, sessionId: string): Record
   const output: Record<string, string> = {};
   let total = 0;
   for (const file of files) {
-    const content = string(context.store.vault.decrypt<{ content?: unknown }>(String(file.content_secret)).content, "content", 8_192);
-    total += Buffer.byteLength(content);
+    const stored = sessionStoredFile(context, file, 8_192);
+    total += stored.bytes.length;
     if (total > 12 * 1024) throw new Error("Runtime session files exceed the task input limit");
-    output[String(file.path)] = Buffer.from(content).toString("base64url");
+    output[String(file.path)] = stored.bytes.toString("base64url");
+  }
+  return output;
+}
+
+/** Sandboxes are allowed a larger trusted workspace than Dynamic Workers. */
+function sandboxFilePayload(context: PlatformContext, sessionId: string): Record<string, string> {
+  const files = context.store.db.prepare("SELECT path, content_secret FROM runtime_session_files WHERE session_id = ? ORDER BY path").all(sessionId) as Row[];
+  if (files.length > 64) throw new Error("Sandbox session has too many files");
+  const output: Record<string, string> = {}; let total = 0;
+  for (const file of files) {
+    const stored = sessionStoredFile(context, file, 64 * 1024);
+    total += stored.bytes.length;
+    if (total > 128 * 1024) throw new Error("Sandbox session files exceed the workspace limit");
+    output[String(file.path)] = stored.bytes.toString("base64url");
   }
   return output;
 }
@@ -389,10 +548,34 @@ function previewFiles(context: PlatformContext, sessionId: string, input: Row): 
     const html = string(input.html, "html", 1_048_576);
     return { "index.html": Buffer.from(html).toString("base64url") };
   }
-  const files = sessionFilePayload(context, sessionId);
+  const hasSandboxRun = Boolean(context.store.db.prepare("SELECT 1 FROM runtime_runs WHERE session_id = ? AND kind = 'sandbox' LIMIT 1").get(sessionId));
+  const selected = input.paths === undefined ? undefined : previewPaths(input.paths);
+  if (hasSandboxRun && !selected) throw new Error("Sandbox session preview requires explicit paths");
+  const files = previewFilePayload(context, sessionId, selected);
   if (!Object.keys(files).length) throw new Error("Runtime session has no files to preview");
   if (!files["index.html"]) throw new Error("Runtime session preview requires index.html");
   return files;
+}
+
+function previewPaths(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 64) throw new Error("Preview paths are invalid");
+  const paths = [...new Set(value.map((entry) => string(entry, "Preview path", 160)))];
+  if (paths.length !== value.length || paths.some((filePath) => !/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,159}$/.test(filePath))) throw new Error("Preview paths are invalid");
+  return paths;
+}
+
+function previewFilePayload(context: PlatformContext, sessionId: string, selected?: string[]): Record<string, string> {
+  const rows = selected
+    ? selected.map((filePath) => context.store.db.prepare("SELECT path,content_secret FROM runtime_session_files WHERE session_id = ? AND path = ?").get(sessionId, filePath) as Row | undefined)
+    : context.store.db.prepare("SELECT path,content_secret FROM runtime_session_files WHERE session_id = ? ORDER BY path").all(sessionId) as Row[];
+  const output: Record<string, string> = {}; let total = 0;
+  for (const file of rows) {
+    if (!file) throw new Error("Runtime session preview file was not found");
+    const stored = sessionStoredFile(context, file, 64 * 1024);
+    total += stored.bytes.length; if (total > 4 * 1024 * 1024) throw new Error("Runtime session preview files exceed the size limit");
+    output[String(file.path)] = stored.bytes.toString("base64url");
+  }
+  return output;
 }
 
 /** Creates one public, pinned render endpoint for this session. It has no access
@@ -518,10 +701,7 @@ async function functions(context: PlatformContext, action: string, input: Row): 
 }
 
 function usage(context: PlatformContext, action: string, input: Row): unknown {
-  if (action !== "list") throw new Error("Runtime usage action is unsupported");
-  const since = input.since === undefined ? 0 : integer(input.since, 0, 0, Number.MAX_SAFE_INTEGER, "since");
-  const row = context.store.db.prepare("SELECT count(*) AS runs, coalesce(sum(duration_ms),0) AS duration, coalesce(sum(case when status = 'succeeded' then 1 else 0 end),0) AS succeeded, coalesce(sum(case when status = 'failed' or status = 'timed_out' then 1 else 0 end),0) AS failed FROM runtime_runs WHERE environment_id = ? AND group_id = ? AND started_at >= ?").get(context.environmentId, context.groupId, since) as Row;
-  return { groupId: context.groupId, since, runs: Number(row.runs), durationMs: Number(row.duration), succeeded: Number(row.succeeded), failed: Number(row.failed), metering: "runtime wall time is measured; host CPU and memory attribution is unavailable" };
+  return runtimeUsage(context.store, { environmentId: context.environmentId, groupId: context.groupId }, action, input);
 }
 
 function bindings(context: PlatformContext, action: string, input: Row): unknown {
@@ -582,6 +762,7 @@ export function resolveBinding(context: PlatformContext, bindingId: string): { t
 }
 
 export type BindingInvocation = { domain: string; action: string; input: Record<string, unknown> };
+export type AppToolIntent = { name: string; input: Record<string, unknown> };
 
 /**
  * Resolves an owner-created binding into one immutable data-plane operation.
@@ -608,6 +789,19 @@ export function prepareWorkerBindingIntent(context: PlatformContext, workerId: s
   if (intent === undefined) return null;
   const value = record(intent);
   return prepareBindingInvocation(context, id(value.bindingId, "bindingId"), value.input, workerId);
+}
+
+/** A trusted Worker can request a declared application tool. Platform resolves
+ * the actual target after this function returns, so Worker output never picks
+ * a resource, environment, or arbitrary platform operation. */
+export function prepareWorkerAppToolIntent(output: unknown): AppToolIntent | null {
+  if (output === null || typeof output !== "object" || Array.isArray(output)) return null;
+  const raw = (output as Record<string, unknown>).appTool;
+  if (raw === undefined) return null;
+  const value = record(raw); const name = string(value.name, "appTool name", 63);
+  if (!namePattern.test(name)) throw new Error("appTool name is invalid");
+  const input = value.input === undefined ? {} : record(value.input);
+  return { name, input };
 }
 
 export type RuntimeSnapshot = {
@@ -648,7 +842,7 @@ export function restoreSnapshotArtifacts(context: PlatformContext, snapshot: unk
       const workerName = item.workerName === null || item.workerName === undefined ? null : string(item.workerName, "workerName", 63); const workerId = workerName ? workerByName.get(workerName) ?? null : null; const sessionId = randomUUID(); const state = ["ready", "paused", "completed"].includes(String(item.status)) ? String(item.status) : "ready";
       context.store.db.prepare("INSERT INTO runtime_sessions(id,project_id,environment_id,group_id,name,status,worker_id,expires_at,created_at,updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(sessionId, context.projectId, context.environmentId, context.groupId, name, state, workerId, expiresAt, now, now);
       const files = Array.isArray(item.files) ? item.files : [];
-      for (const rawFile of files) { const file = record(rawFile); const path = string(file.path, "file path", 160); if (!/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,159}$/.test(path)) throw new Error("file path is invalid"); const encrypted = string(file.contentSecret, "file content", 16_384); const content = context.store.vault.decrypt<{ content?: unknown }>(encrypted); const safeContent = string(content.content, "file content", 8_192); context.store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, ?, ?, ?, ?)").run(sessionId, path, context.store.vault.encrypt({ content: safeContent }), Buffer.byteLength(safeContent), integer(file.revision, 1, 1, Number.MAX_SAFE_INTEGER, "file revision"), now); }
+      for (const rawFile of files) { const file = record(rawFile); const path = string(file.path, "file path", 160); if (!/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,159}$/.test(path)) throw new Error("file path is invalid"); const encrypted = string(file.contentSecret, "file content", 100_000); const restored = sessionStoredValue(context.store.vault.decrypt<unknown>(encrypted), 64 * 1024); context.store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, ?, ?, ?, ?)").run(sessionId, path, context.store.vault.encrypt(restored.secret), restored.bytes.length, integer(file.revision, 1, 1, Number.MAX_SAFE_INTEGER, "file revision"), now); }
       groups.addMember(context.groupId, "sessions", sessionId, "owned");
       restoredSessions += 1;
     }

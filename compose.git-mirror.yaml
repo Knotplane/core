@@ -1,0 +1,8 @@
+services:
+  agent:
+    environment:
+      KNOTPLANE_PRIVATE_GIT_MIRROR_DIRECTORY: /private-git
+      KNOTPLANE_PRIVATE_GIT_REPOSITORIES: ${KNOTPLANE_PRIVATE_GIT_REPOSITORIES:?Set approved owner/repository names}
+      KNOTPLANE_PRIVATE_GIT_MIRROR_MAX_BYTES: ${KNOTPLANE_PRIVATE_GIT_MIRROR_MAX_BYTES:-67108864}
+    volumes:
+      - ${KNOTPLANE_PRIVATE_GIT_HOST_DIRECTORY:?Set an absolute host directory containing prepared archives}:/private-git:ro

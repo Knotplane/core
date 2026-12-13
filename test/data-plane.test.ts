@@ -435,3 +435,79 @@ test("data resources enforce group quotas atomically and release memberships on 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("declared micro tables only accept schema-validated rows, indexed queries, and atomic batches", async () => {
+  const { directory, store, context } = fixture();
+  try {
+    const database = await call(context, "databases", "create", { name: "catalog" }) as { id: string };
+    await call(context, "databases", "createTable", {
+      resourceId: database.id,
+      table: "products",
+      schema: { category: "string", price: "number", active: "boolean" },
+      indexes: ["category"],
+    });
+    const first = await call(context, "databases", "putRow", {
+      resourceId: database.id, table: "products", id: "one",
+      value: { category: "books", price: 20, active: true }, expectedRevision: 0,
+    }) as { revision: number };
+    await call(context, "databases", "transaction", {
+      resourceId: database.id,
+      operations: [
+        { type: "put", table: "products", id: "two", value: { category: "books", price: 10, active: false }, expectedRevision: 0 },
+        { type: "put", table: "products", id: "three", value: { category: "music", price: 30, active: true }, expectedRevision: 0 },
+      ],
+    });
+    assert.deepEqual(
+      (await call(context, "databases", "queryRows", { resourceId: database.id, table: "products", where: { category: "books" } }) as Array<{ id: string }>).map((item) => item.id),
+      ["one", "two"],
+    );
+    await assert.rejects(
+      () => call(context, "databases", "putRow", { resourceId: database.id, table: "products", id: "bad", value: { category: "books", price: "bad", active: true }, expectedRevision: 0 }),
+      /price must be number/,
+    );
+    await assert.rejects(
+      () => call(context, "databases", "transaction", { resourceId: database.id, operations: [
+        { type: "put", table: "products", id: "four", value: { category: "books", price: 4, active: true }, expectedRevision: 0 },
+        { type: "delete", table: "products", id: "one", expectedRevision: first.revision + 9 },
+      ] }),
+      /conflict/,
+    );
+    assert.equal((await call(context, "databases", "queryRows", { resourceId: database.id, table: "products", where: { category: "books" } }) as Array<unknown>).length, 2);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("document collections use bounded schemas, indexed equality searches, batches, and snapshot restore", async () => {
+  const { directory, store, context } = fixture();
+  try {
+    const document = await call(context, "documents", "create", { name: "profiles" }) as { id: string };
+    await call(context, "documents", "createCollection", {
+      resourceId: document.id, collection: "members",
+      schema: { guild: "string", level: "number", enabled: "boolean" }, indexes: ["guild"],
+    });
+    await call(context, "documents", "batch", { resourceId: document.id, operations: [
+      { type: "put", collection: "members", key: "a", value: { guild: "one", level: 2, enabled: true }, expectedRevision: 0 },
+      { type: "put", collection: "members", key: "b", value: { guild: "two", level: 3, enabled: false }, expectedRevision: 0 },
+    ] });
+    assert.deepEqual(
+      (await call(context, "documents", "query", { resourceId: document.id, collection: "members", where: { guild: "one" } }) as Array<{ key: string }>).map((item) => item.key),
+      ["a"],
+    );
+    await assert.rejects(
+      () => call(context, "documents", "put", { resourceId: document.id, collection: "members", key: "bad", value: { guild: "one", level: 1 }, expectedRevision: 0 }),
+      /enabled is required/,
+    );
+    const snapshot = await call(context, "snapshots", "create", {}) as { id: string };
+    const restoredGroup = new Groups(store).create(context.environmentId, { name: "document-restore" }).id;
+    await call(context, "snapshots", "restore", { snapshotId: snapshot.id, targetGroupId: restoredGroup });
+    const restored = { ...context, groupId: restoredGroup };
+    const resources = await call(restored, "documents", "list") as Array<{ id: string }>;
+    assert.deepEqual(
+      (await call(restored, "documents", "query", { resourceId: resources[0]!.id, collection: "members", where: { guild: "two" } }) as Array<{ key: string }>).map((item) => item.key),
+      ["b"],
+    );
+    const reader = new Groups(store).create(context.environmentId, { name: "document-reader" }).id;
+    new Groups(store).issueShare(context.groupId, { targetGroupId: reader, resourceKind: "documents", resourceId: document.id, operations: ["documents.query"], expiresAt: Date.now() + 60_000 });
+    assert.equal((await call({ ...context, groupId: reader }, "documents", "query", { resourceId: document.id, collection: "members", where: { guild: "one" } }) as Array<unknown>).length, 1);
+    await assert.rejects(() => call({ ...context, groupId: reader }, "documents", "batch", { resourceId: document.id, operations: [] }), /unavailable/);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});

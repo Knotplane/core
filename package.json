@@ -9,10 +9,12 @@
     "test": "node --test --experimental-strip-types test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "test:e2e:platform": "node test/e2e/platform.mjs",
-    "test:e2e:mail-provider": "node test/e2e/mail-provider.mjs"
+    "test:e2e:mail-provider": "node test/e2e/mail-provider.mjs",
+    "test:e2e:ethereal": "node test/e2e/ethereal.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
+    "@simplewebauthn/server": "14.2.0",
     "hono": "^4.10.4"
   },
   "devDependencies": {

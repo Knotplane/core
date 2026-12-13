@@ -247,6 +247,29 @@ test("adds a stable private DNS alias for a validated web service", async () => 
   assert.throws(() => validateReconcileRequest({ ...request, serviceName: "Backend" }), /lowercase DNS label/);
 });
 
+test("adds a private-only DNS alias for an RPC bot without publishing an ingress route", async () => {
+  const docker = new FakeDocker();
+  const result = await new Reconciler(docker).reconcile({
+    ...request,
+    kind: "bot",
+    serviceName: "cube-bot",
+    env: {
+      KNOTPLANE_RPC: JSON.stringify({
+        environmentId: request.environmentId,
+        service: "cube-bot",
+        provider: { port: 3001, versions: {}, grants: [], auditKey: "a".repeat(43) },
+        bindings: {},
+      }),
+    },
+  });
+  assert.equal(result.privateAlias, true);
+  const created = docker.calls.find((call) => call.path.startsWith("/containers/create"));
+  const endpoints = (created?.body as { NetworkingConfig?: { EndpointsConfig?: Record<string, { Aliases?: string[] }> } })
+    .NetworkingConfig?.EndpointsConfig;
+  assert.ok(Object.values(endpoints ?? {})[0]?.Aliases?.includes("cube-bot.knotplane.internal"));
+  assert.equal(docker.calls.some((call) => call.path.includes("/containers/ingress-1/exec")), false);
+});
+
 test("a restart reconcile reuses the verified managed container", async () => {
   const docker = new FakeDocker();
   const reconciler = new Reconciler(docker);

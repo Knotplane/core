@@ -31,6 +31,17 @@ Plane and returns metadata only. This import does not open a network connection
 or grant provider access. `plugins/detach` removes the local encrypted config
 and reference without issuing a delete request to the external provider.
 
+An integration can declare `provider: { inspect: true }` in its manifest. An
+owner may then call `plugins/inspect` with that plugin and one of its connected
+provider records. The encrypted connection configuration must contain only an
+HTTPS `endpoint` and an optional `token`. Its hostname must appear in the
+operator-owned `KNOTPLANE_PROVIDER_INSPECT_HOSTS` allowlist. Knotplane sends a
+bounded JSON inspection request, follows no redirect, times out after ten
+seconds, and returns a size-limited response with credential-shaped fields
+removed. It never issues create, update, or delete requests to the provider.
+The endpoint and token never appear in state, audit records, or the returned
+inspection metadata.
+
 ## MCP and AI
 
 `mcp/list` advertises the small tool catalog. `mcp/inspect` supports only
@@ -44,6 +55,40 @@ draft Change ID and spec hash. It never approves, applies, restarts, rolls
 back, or deletes a resource. In a protected Environment, both the Platform
 proposal and the resulting Change retain their existing approval requirements.
 
+`mcp/ai_propose` accepts a bounded natural-language request and creates the
+same draft Change. It remains owner-only and never approves, applies, restarts,
+rolls back, or deletes anything. Requests that contain credential-shaped terms
+are rejected before a planner sees them. The prompt includes only the selected
+Environment's safe metadata, service summaries, and resource summaries.
+
+For an external planner, the operator sets all of the following on the Control
+Plane. The endpoint must be HTTPS and its hostname must appear in the allowlist.
+
+```text
+KNOTPLANE_AI_PLANNER_URL=https://planner.example/plan
+KNOTPLANE_AI_PLANNER_HOSTS=planner.example
+KNOTPLANE_AI_PLANNER_TOKEN=operator-managed-secret
+```
+
+The planner must return only JSON in this shape. Knotplane rejects all other
+fields, validates the proposed declaration through the ordinary Change planner,
+and records only a request hash and byte count in audit history.
+
+```json
+{
+  "payload": {
+    "resources": [],
+    "services": [],
+    "actions": []
+  }
+}
+```
+
+`KNOTPLANE_AI_PLANNER_ADAPTER=deterministic` enables a small local adapter for
+tests and demonstrations. It accepts only a web-service request in the form
+`create web NAME using image IMAGE on port PORT`, or `create postgresql resource
+NAME` and `create valkey resource NAME`. It is not a general language model.
+
 An MCP stdio adapter should map these calls directly:
 
 | MCP tool                        | Platform action                          |
@@ -52,6 +97,7 @@ An MCP stdio adapter should map these calls directly:
 | `knotplane_services_list`       | `mcp/inspect` with `services.list`       |
 | `knotplane_resources_list`      | `mcp/inspect` with `resources.list`      |
 | `knotplane_changes_plan`        | `mcp/propose`                            |
+| `knotplane_ai_changes_plan`     | `mcp/ai_propose`                         |
 
 Capability tokens remain exact Environment and Group scoped. They can invoke a
 declared plugin operation only after the token permits `plugins.invoke`; they

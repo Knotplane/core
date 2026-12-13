@@ -109,6 +109,20 @@ test("source-only sync derives an isolated preview without source domains or var
     assert.equal(Object.hasOwn(api, "variables"), false);
   }));
 
+test("a no-op sync normalizes empty links and RPC binding maps", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("No-op sync");
+    const source = store.createEnvironment(project.id, "production");
+    const preview = store.createEnvironment(project.id, "preview", { sourceEnvironmentId: source.id });
+    store.createService(source.id, "backend", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: {}, links: {}, rpcBindings: {}, limits: {},
+    }, null);
+    const initial = changes.plan({ environmentId: preview.id, sourceEnvironmentId: source.id });
+    changes.act(initial.id, "apply", initial.specHash);
+    const repeated = changes.plan({ environmentId: preview.id, sourceEnvironmentId: source.id });
+    assert.deepEqual(repeated.items.filter((item) => item.kind === "service").map((item) => item.action), ["noop"]);
+  }));
+
 test("a settled failed operation can be retried with a fresh operation key", () =>
   withChanges((store, changes) => {
     const project = store.createProject("Retry project");

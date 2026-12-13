@@ -93,6 +93,33 @@ test("selects a due operation ahead of several deferred operations", () =>
     assert.equal(store.nextOperation()?.id, due.operationId);
   }));
 
+test("state returns bounded, newest-first metadata-only activity per environment", () =>
+  withStore((store) => {
+    const project = store.createProject("Activity");
+    const first = store.createEnvironment(project.id, "first");
+    const second = store.createEnvironment(project.id, "second");
+    const spec = { source: { kind: "image" as const, image: "busybox:1.36" }, kind: "bot" as const, domains: [], variables: { SECRET: "never-expose" }, bindings: {}, limits: {} };
+    const firstService = store.createService(first.id, "worker", spec, null);
+    const secondService = store.createService(second.id, "worker", spec, null);
+    const ids = [firstService.operationId];
+    for (let index = 0; index < 51; index += 1)
+      ids.push(store.setDesired(firstService.serviceId, index % 2 === 0 ? "stopped" : "running", null).operationId);
+    for (const [index, id] of ids.entries()) {
+      store.db.prepare("UPDATE operations SET state = ?, error = ?, created_at = ?, updated_at = ? WHERE id = ?")
+        .run(index % 3 === 0 ? "failed" : index % 3 === 1 ? "succeeded" : "cancelled", "secret failure detail", 1_000 + index, 2_000 + index, id);
+    }
+    store.db.prepare("UPDATE operations SET state = 'running', created_at = 3, updated_at = 9_999 WHERE id = ?").run(secondService.operationId);
+    const activity = store.state().activityEvents;
+    const firstEvents = activity.filter((event) => event.environmentId === first.id);
+    const secondEvents = activity.filter((event) => event.environmentId === second.id);
+    assert.equal(firstEvents.length, 50, "each environment keeps at most fifty entries");
+    assert.equal(secondEvents.length, 1);
+    assert.deepEqual(firstEvents.map((event) => event.id), ids.slice(2).reverse(), "events are newest first");
+    assert.deepEqual(Object.keys(firstEvents[0]!).sort(), ["createdAt", "desired", "environmentId", "id", "kind", "name", "serviceId", "state", "updatedAt"]);
+    assert.equal(JSON.stringify(activity).includes("secret failure detail"), false);
+    assert.equal(JSON.stringify(activity).includes("never-expose"), false);
+  }));
+
 test("preserves raw variable references while bound resources are unavailable", () =>
   withStore((store) => {
     const project = store.createProject("Pending references");
