@@ -10,7 +10,7 @@ import { Store } from "../src/control/store.ts";
 const sha = "a".repeat(40);
 const secret = "a sufficiently long webhook secret";
 
-function fixture(): { store: Store; github: GitHub; changes: FakeChanges; serviceId: string } {
+function fixture(checks?: { queue(input: { sha: string; changeId: string }): void; close(connectionId: string, pullNumber: number): void }): { store: Store; github: GitHub; changes: FakeChanges; serviceId: string } {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-github-"));
   const store = new Store(directory);
   const project = store.createProject("Git project");
@@ -22,7 +22,7 @@ function fixture(): { store: Store; github: GitHub; changes: FakeChanges; servic
     kind: "web", port: 3000, domains: ["web.example.test"], variables: {}, bindings: {}, limits: {},
   }, null);
   const changes = new FakeChanges([previewOne.id, previewTwo.id]);
-  const github = new GitHub(store, changes);
+  const github = new GitHub(store, changes, checks);
   github.connect({ serviceId: created.serviceId, repositoryId: 42, branch: "main", secret, autoDeploy: true, previews: true });
   return { store, github, changes, serviceId: created.serviceId };
 }
@@ -105,6 +105,34 @@ test("GitHub ignores repository and fork PRs, then closes an owned preview", asy
     const closed = { ...pr, action: "closed" };
     assert.equal((await github.webhook(id, webhook("pull_request", "55555555-5555-4555-8555-555555555555", closed))).status, 202);
     assert.equal(changes.closed.length, 1);
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("only a verified same-repository App PR queues a durable preview Check", async () => {
+  const queued: Array<{ sha: string; changeId: string }> = [];
+  const closed: string[] = [];
+  const { store, github, changes, serviceId } = fixture({ queue(input) { queued.push(input); }, close(id, pull) { closed.push(`${id}:${pull}`); } });
+  try {
+    github.disconnect(github.list()[0].id);
+    const app = github.connectApp({ serviceId, repositoryId: 42, repository: "Knotplane/Example", installationId: 9, branch: "main", autoDeploy: true, previews: true });
+    const payload = { action: "opened", number: 55, installation: { id: 9 }, repository: { id: 42, full_name: "Knotplane/Example" }, pull_request: {
+      base: { ref: "main", repo: { id: 42 } }, head: { sha, repo: { id: 42 } }, updated_at: "2026-01-01T00:00:00Z",
+    } };
+    const body = JSON.stringify(payload);
+    const digest = createHmac("sha256", secret).update(body).digest("hex");
+    const request = new Request("http://control.test/api/v1/webhooks/github-app", { method: "POST", headers: { "x-github-event": "pull_request", "x-github-delivery": "f1111111-1111-4111-8111-111111111111", "x-hub-signature-256": `sha256=${digest}` }, body });
+    assert.equal((await github.appWebhook(request, secret)).status, 202);
+    assert.deepEqual(queued.map((entry) => ({ sha: entry.sha, changeId: entry.changeId })), [{ sha, changeId: "33333333-3333-4333-8333-333333333333" }]);
+    const row = store.db.prepare("SELECT preview_change_id FROM github_previews WHERE connection_id = ? AND pull_number = 55").get(app.id) as { preview_change_id: string };
+    assert.equal(row.preview_change_id, "33333333-3333-4333-8333-333333333333");
+    const fork = { ...payload, action: "synchronize", pull_request: { ...payload.pull_request, head: { sha: "b".repeat(40), repo: { id: 99 } } } };
+    const forkBody = JSON.stringify(fork); const forkDigest = createHmac("sha256", secret).update(forkBody).digest("hex");
+    await github.appWebhook(new Request("http://control.test/api/v1/webhooks/github-app", { method: "POST", headers: { "x-github-event": "pull_request", "x-github-delivery": "f2222222-2222-4222-8222-222222222222", "x-hub-signature-256": `sha256=${forkDigest}` }, body: forkBody }), secret);
+    assert.equal(queued.length, 1);
+    const close = { ...payload, action: "closed" }; const closeBody = JSON.stringify(close); const closeDigest = createHmac("sha256", secret).update(closeBody).digest("hex");
+    await github.appWebhook(new Request("http://control.test/api/v1/webhooks/github-app", { method: "POST", headers: { "x-github-event": "pull_request", "x-github-delivery": "f3333333-3333-4333-8333-333333333333", "x-hub-signature-256": `sha256=${closeDigest}` }, body: closeBody }), secret);
+    assert.deepEqual(closed, [`${app.id}:55`]);
+    assert.equal(changes.previews.length, 1);
   } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

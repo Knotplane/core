@@ -201,10 +201,12 @@ export class ResourceStore {
       CREATE TABLE IF NOT EXISTS revision_runtime_specs (
         revision_id TEXT PRIMARY KEY REFERENCES revisions(id) ON DELETE CASCADE,
         encrypted_variables TEXT NOT NULL,
+        encrypted_effective_variables TEXT,
         bindings_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS resources_environment ON resources(environment_id);
     `);
+    this.ensureColumn("revision_runtime_specs", "encrypted_effective_variables", "TEXT");
     this.ensureColumn("resources", "restore_pending", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("resources", "pitr_enabled", "INTEGER NOT NULL DEFAULT 0");
   }
@@ -542,19 +544,24 @@ export class ResourceStore {
     environmentId: string,
     variables: unknown,
     bindings: unknown,
+    effectiveVariables: unknown = variables,
   ): void {
     const validatedVariables = parseSecretRecord(variables, "variables");
+    const validatedEffectiveVariables = parseSecretRecord(effectiveVariables, "variables");
     const bindingEntries = this.validatedBindings(environmentId, bindings);
     validateRuntimeNames(validatedVariables, bindingEntries);
     validateReferences(validatedVariables, bindingEntries);
+    validateRuntimeNames(validatedEffectiveVariables, bindingEntries);
+    validateReferences(validatedEffectiveVariables, bindingEntries);
     this.db
       .prepare(
-        `INSERT INTO revision_runtime_specs(revision_id, encrypted_variables, bindings_json) VALUES (?, ?, ?)
-      ON CONFLICT(revision_id) DO UPDATE SET encrypted_variables = excluded.encrypted_variables, bindings_json = excluded.bindings_json`,
+        `INSERT INTO revision_runtime_specs(revision_id, encrypted_variables, encrypted_effective_variables, bindings_json) VALUES (?, ?, ?, ?)
+      ON CONFLICT(revision_id) DO UPDATE SET encrypted_variables = excluded.encrypted_variables, encrypted_effective_variables = excluded.encrypted_effective_variables, bindings_json = excluded.bindings_json`,
       )
       .run(
         revisionId,
         this.vault.encrypt(validatedVariables),
+        this.vault.encrypt(validatedEffectiveVariables),
         JSON.stringify(bindingEntries),
       );
   }
@@ -565,10 +572,10 @@ export class ResourceStore {
   } {
     const spec = this.db
       .prepare(
-        "SELECT encrypted_variables, bindings_json FROM revision_runtime_specs WHERE revision_id = ?",
+        "SELECT encrypted_variables, encrypted_effective_variables, bindings_json FROM revision_runtime_specs WHERE revision_id = ?",
       )
       .get(revisionId) as
-      | { encrypted_variables: string; bindings_json: string }
+      | { encrypted_variables: string; encrypted_effective_variables: string | null; bindings_json: string }
       | undefined;
     if (!spec) return { variableNames: [], bindings: {} };
     return {
@@ -586,16 +593,23 @@ export class ResourceStore {
     return spec ? this.vault.decrypt<Record<string, string>>(spec.encrypted_variables) : {};
   }
 
+  revisionEffectiveVariables(revisionId: string): Record<string, string> {
+    const spec = this.db.prepare(
+      "SELECT encrypted_variables, encrypted_effective_variables FROM revision_runtime_specs WHERE revision_id = ?",
+    ).get(revisionId) as { encrypted_variables: string; encrypted_effective_variables: string | null } | undefined;
+    return spec ? this.vault.decrypt<Record<string, string>>(spec.encrypted_effective_variables ?? spec.encrypted_variables) : {};
+  }
+
   redactionValues(revisionId: string, environmentId: string): string[] {
     const spec = this.db
       .prepare(
-        "SELECT encrypted_variables, bindings_json FROM revision_runtime_specs WHERE revision_id = ?",
+      "SELECT encrypted_variables, encrypted_effective_variables, bindings_json FROM revision_runtime_specs WHERE revision_id = ?",
       )
       .get(revisionId) as
-      | { encrypted_variables: string; bindings_json: string }
+      | { encrypted_variables: string; encrypted_effective_variables: string | null; bindings_json: string }
       | undefined;
     if (!spec) return [];
-    const variables = this.vault.decrypt<Record<string, string>>(spec.encrypted_variables);
+    const variables = this.vault.decrypt<Record<string, string>>(spec.encrypted_effective_variables ?? spec.encrypted_variables);
     const values = Object.values(variables);
     const bindings = JSON.parse(spec.bindings_json) as Record<string, string>;
     for (const resourceId of Object.values(bindings)) {
@@ -672,13 +686,13 @@ export class ResourceStore {
   ): ResolvedServiceRuntime {
     const spec = this.db
       .prepare(
-        "SELECT encrypted_variables, bindings_json FROM revision_runtime_specs WHERE revision_id = ?",
+        "SELECT encrypted_variables, encrypted_effective_variables, bindings_json FROM revision_runtime_specs WHERE revision_id = ?",
       )
       .get(revisionId) as
-      | { encrypted_variables: string; bindings_json: string }
+      | { encrypted_variables: string; encrypted_effective_variables: string | null; bindings_json: string }
       | undefined;
     if (!spec) return { variables: {}, bindings: {}, environment: {} };
-    return this.resolveRuntimeSpec(spec, environmentId);
+    return this.resolveRuntimeSpec({ ...spec, encrypted_variables: spec.encrypted_effective_variables ?? spec.encrypted_variables }, environmentId);
   }
 
   private validatedBindings(

@@ -426,6 +426,20 @@ export function createApp(dependencies: AppDependencies): Hono {
       return error("A project with that name already exists", 409);
     }
   });
+  app.get("/api/v1/projects/:id/variables", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    try { return context.json(store.sharedVariables.metadata("project", context.req.param("id"))); }
+    catch { return error("Project variables were not found", 404); }
+  });
+  app.post("/api/v1/projects/:id/variables", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    try { return context.json(store.sharedVariables.update("project", context.req.param("id"), body)); }
+    catch (failure) { return error(failure instanceof Error ? failure.message : "Could not update project variables", 409); }
+  });
   app.post("/api/v1/environments", async (context) => {
     const denied = requireAuth(context.req.raw, store);
     if (denied) return denied;
@@ -455,6 +469,20 @@ export function createApp(dependencies: AppDependencies): Hono {
       );
     }
   });
+  app.get("/api/v1/environments/:id/variables", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    try { return context.json(store.sharedVariables.metadata("environment", context.req.param("id"))); }
+    catch { return error("Environment variables were not found", 404); }
+  });
+  app.post("/api/v1/environments/:id/variables", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    try { return context.json(store.sharedVariables.update("environment", context.req.param("id"), body)); }
+    catch (failure) { return error(failure instanceof Error ? failure.message : "Could not update environment variables", 409); }
+  });
   app.post("/api/v1/changes", async (context) => {
     const denied = requireAuth(context.req.raw, store);
     if (denied) return denied;
@@ -465,6 +493,18 @@ export function createApp(dependencies: AppDependencies): Hono {
       return context.json(changes.plan(body), 201);
     } catch (failure) {
       return error(failure instanceof Error ? failure.message : "Could not plan changes", 409);
+    }
+  });
+  app.post("/api/v1/changes/sync", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    try {
+      return context.json(changes.planSelectedSync(body), 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not plan selected sync", 409);
     }
   });
   app.get("/api/v1/changes/:id", (context) => {

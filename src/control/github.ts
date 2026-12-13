@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 import type { Store } from "./store.ts";
 import type { ServiceSummary } from "./types.ts";
 import { canSkipPush, parseWatchPaths } from "./github-watch.ts";
+import type { PreviewCheckInput } from "./github-checks.ts";
 
 const maxWebhookBytes = 1_000_000;
 const branchPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
@@ -21,6 +22,11 @@ export interface ChangeCoordinator {
     existingPreviewId?: string,
   ): { environment: unknown; change: ChangeStatus };
   close(id: string): unknown;
+}
+
+export interface PreviewCheckScheduler {
+  queue(input: PreviewCheckInput): void;
+  close(connectionId: string, pullNumber: number): void;
 }
 
 export interface GitConnection {
@@ -80,13 +86,16 @@ export interface GitHubAppImport {
 export class GitHub {
   private readonly store: Store;
   private readonly changes: ChangeCoordinator;
+  private readonly checks: PreviewCheckScheduler | undefined;
 
   constructor(
     store: Store,
     changes: ChangeCoordinator,
+    checks?: PreviewCheckScheduler,
   ) {
     this.store = store;
     this.changes = changes;
+    this.checks = checks;
     this.store.db.exec(`
       CREATE TABLE IF NOT EXISTS github_connections (
         id TEXT PRIMARY KEY,
@@ -122,6 +131,7 @@ export class GitHub {
         pull_number INTEGER NOT NULL,
         environment_id TEXT NOT NULL,
         head_sha TEXT NOT NULL,
+        preview_change_id TEXT,
         head_updated_at INTEGER,
         closed_at INTEGER,
         PRIMARY KEY(connection_id, pull_number)
@@ -157,6 +167,7 @@ export class GitHub {
     this.ensureColumn("github_connections", "last_push_chain_invalid", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("github_connections", "watch_paths", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("github_previews", "head_updated_at", "INTEGER");
+    this.ensureColumn("github_previews", "preview_change_id", "TEXT");
     this.ensureColumn("github_connections", "installation_id", "INTEGER");
     this.ensureColumn("github_app_imports", "settings_fingerprint", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("github_app_import_requests", "input_fingerprint", "TEXT NOT NULL DEFAULT ''");
@@ -524,6 +535,7 @@ export class GitHub {
         this.store.db.prepare("UPDATE github_previews SET closed_at = ? WHERE connection_id = ? AND pull_number = ?")
           .run(Date.now(), connection.id, pullNumber);
       }
+      if (connection.installationId !== undefined) this.checks?.close(connection.id, pullNumber);
       return { status: "closed" };
     }
     if (action === "synchronize" && previous && !activePrevious) return { status: "ignored" };
@@ -539,10 +551,14 @@ export class GitHub {
       activePrevious?.environment_id,
     );
     this.store.db.prepare(`
-      INSERT INTO github_previews(connection_id, pull_number, environment_id, head_sha, head_updated_at, closed_at)
-      VALUES (?, ?, ?, ?, ?, NULL)
-      ON CONFLICT(connection_id, pull_number) DO UPDATE SET environment_id = excluded.environment_id, head_sha = excluded.head_sha, head_updated_at = excluded.head_updated_at, closed_at = NULL
-    `).run(connection.id, pullNumber, previewEnvironmentId(preview.environment), sha, updatedAt);
+      INSERT INTO github_previews(connection_id, pull_number, environment_id, head_sha, preview_change_id, head_updated_at, closed_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL)
+      ON CONFLICT(connection_id, pull_number) DO UPDATE SET environment_id = excluded.environment_id, head_sha = excluded.head_sha, preview_change_id = excluded.preview_change_id, head_updated_at = excluded.head_updated_at, closed_at = NULL
+    `).run(connection.id, pullNumber, previewEnvironmentId(preview.environment), sha, preview.change.id, updatedAt);
+    if (connection.installationId !== undefined) this.checks?.queue({
+      connectionId: connection.id, pullNumber, sha, environmentId: previewEnvironmentId(preview.environment), changeId: preview.change.id,
+      serviceName: service.name, installationId: connection.installationId, repositoryId: connection.repositoryId, repository: connection.repository,
+    });
     return { status: preview.change.status, sha, changeId: preview.change.id, environmentId: previewEnvironmentId(preview.environment) };
   }
 

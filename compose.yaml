@@ -23,6 +23,7 @@ services:
       KNOTPLANE_AI_PLANNER_HOSTS: ${KNOTPLANE_AI_PLANNER_HOSTS:-}
       KNOTPLANE_AI_PLANNER_TOKEN: ${KNOTPLANE_AI_PLANNER_TOKEN:-}
       KNOTPLANE_AI_PLANNER_ADAPTER: ${KNOTPLANE_AI_PLANNER_ADAPTER:-}
+      KNOTPLANE_GITHUB_CHECKS: ${KNOTPLANE_GITHUB_CHECKS:-0}
       KNOTPLANE_PROVIDER_INSPECT_HOSTS: ${KNOTPLANE_PROVIDER_INSPECT_HOSTS:-}
       # Public deployments must override both values with their HTTPS origin
       # and its RP ID. These loopback defaults are intentional for local UI use.

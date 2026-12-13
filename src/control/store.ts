@@ -19,6 +19,7 @@ import type {
   EnvironmentSummary,
 } from "./types.ts";
 import { ResourceStore, type SecretVault } from "./resources.ts";
+import { SharedVariables } from "./shared-variables.ts";
 import { preDeployCommand } from "./service-spec.ts";
 import { rpcBindings, rpcContract, validateRpcEnvironment, type RpcServiceDeclaration } from "./rpc-contract.ts";
 import { rpcEnvironment, rpcSecrets } from "./rpc-runtime.ts";
@@ -50,6 +51,7 @@ export class Store {
   readonly setupTokenPath: string;
   readonly dataDir: string;
   readonly resources: ResourceStore;
+  readonly sharedVariables: SharedVariables;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -93,6 +95,7 @@ export class Store {
     this.ensureColumn("environments", "closed_at", "INTEGER");
     this.db.prepare("UPDATE environments SET protected = 1 WHERE lower(name) IN ('production', 'prod')").run();
     this.resources = new ResourceStore(this.db, dataDir);
+    this.sharedVariables = new SharedVariables(this.db, this.resources.vault);
   }
 
   get vault(): SecretVault { return this.resources.vault; }
@@ -307,11 +310,14 @@ export class Store {
           "INSERT INTO revisions(id, service_id, spec_json, created_at) VALUES (?, ?, ?, ?)",
         )
         .run(revisionId, serviceId, JSON.stringify(publicSpec(normalizedSpec)), now);
+      const effectiveVariables = this.sharedVariables.resolve(environmentId, normalizedSpec.variables);
+      this.validateEffectiveRuntimeAliases(effectiveVariables, normalizedSpec);
       this.resources.saveRevisionRuntime(
         revisionId,
         environmentId,
         normalizedSpec.variables,
         normalizedSpec.bindings,
+        effectiveVariables,
       );
       this.insertOperation(
         operationId,
@@ -452,11 +458,15 @@ export class Store {
       const previousMetadata = preserveBindings
         ? this.resources.runtimeMetadata(current.revisionId)
         : null;
+      const declaredVariables = preserveVariables ? (previousVariables ?? {}) : deploymentSpec.variables;
+      const effectiveVariables = this.sharedVariables.resolve(current.environmentId, declaredVariables);
+      this.validateEffectiveRuntimeAliases(effectiveVariables, deploymentSpec);
       this.resources.saveRevisionRuntime(
         revisionId,
         current.environmentId,
-        preserveVariables ? (previousVariables ?? {}) : deploymentSpec.variables,
+        declaredVariables,
         preserveBindings ? (previousMetadata?.bindings ?? {}) : deploymentSpec.bindings,
+        effectiveVariables,
       );
       this.db
         .prepare(
@@ -1128,6 +1138,12 @@ export class Store {
         "INSERT INTO operations(id, service_id, revision_id, desired, kind, state, error, attempts, next_attempt_at, idempotency_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)",
       )
       .run(id, serviceId, revisionId, desired, kind, state, now, idempotencyKey, now, now);
+  }
+  private validateEffectiveRuntimeAliases(variables: Record<string, string>, spec: ServiceSpec): void {
+    const aliases = new Set([...Object.keys(spec.links ?? {}), ...Object.keys(spec.rpcBindings ?? {})]);
+    for (const name of Object.keys(variables)) {
+      if (aliases.has(name)) throw new Error(`Shared variable collides with a runtime alias: ${name}`);
+    }
   }
   private ensureColumn(
     table: string,

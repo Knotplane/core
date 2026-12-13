@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, randomBytes, sign } from "node:crypto";
 import type { Store } from "./store.ts";
+import type { GitHubCheckRepository, GitHubCheckRunClient, GitHubCheckRunInput } from "./github-checks.ts";
 
 const githubApi = "https://api.github.com";
 const flowTtlMs = 60 * 60 * 1_000;
@@ -9,6 +10,7 @@ const maxResponseBytes = 512 * 1024;
 export const maximumGitHubArchiveBytes = 64 * 1024 * 1024;
 const pageSize = 30;
 const maximumPages = 67;
+const maximumCheckRunPages = 10;
 const githubName = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,33}$/;
 const organizationName = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37})$/;
 
@@ -117,13 +119,15 @@ function slug(value: unknown): string {
 }
 
 /** Owner-scoped GitHub App credentials and the short-lived manifest handshake. */
-export class GitHubApp {
+export class GitHubApp implements GitHubCheckRunClient {
   private readonly store: Store;
   private readonly fetcher: Fetcher;
+  private readonly checksEnabled: boolean;
 
-  constructor(store: Store, fetcher: Fetcher = fetch) {
+  constructor(store: Store, fetcher: Fetcher = fetch, checksEnabled = false) {
     this.store = store;
     this.fetcher = fetcher;
+    this.checksEnabled = checksEnabled;
     this.store.db.exec(`
       CREATE TABLE IF NOT EXISTS github_app_settings (
         singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -182,7 +186,7 @@ export class GitHubApp {
       hook_attributes: { url: webhookUrl, active: true },
       redirect_url: callbackUrl, setup_url: installedUrl, setup_on_update: true,
       default_events: ["push", "pull_request"],
-      default_permissions: { contents: "read", pull_requests: "read", metadata: "read" },
+      default_permissions: { contents: "read", pull_requests: "read", metadata: "read", ...(this.checksEnabled ? { checks: "write" } : {}) },
     };
     const target = organization ? `https://github.com/organizations/${organization}/settings/apps/new` : "https://github.com/settings/apps/new";
     const action = new URL(target); action.searchParams.set("state", state);
@@ -330,6 +334,59 @@ export class GitHubApp {
     } finally { clearTimeout(timer); }
   }
 
+  async find(repository: GitHubCheckRepository, sha: string, externalId: string): Promise<number | null> {
+    if (!this.checksEnabled) throw new Error("GitHub Checks are disabled");
+    const target = this.archiveRepository(repository);
+    if (!/^[0-9a-f]{40,64}$/.test(sha) || typeof externalId !== "string" || externalId.length < 1 || externalId.length > 255)
+      throw new Error("GitHub check run is invalid");
+    const token = await this.installationToken(target, { checks: "write" });
+    const app = this.row();
+    if (!app) throw new Error("GitHub App is not configured");
+    for (let page = 1; page <= maximumCheckRunPages; page += 1) {
+      const data = record(await this.api(`/repos/${target.path}/commits/${sha}/check-runs?filter=all&per_page=100&page=${page}`, {
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      }));
+      if (!Array.isArray(data.check_runs)) throw new Error("GitHub check run is invalid");
+      for (const value of data.check_runs) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+        const item = value as RecordValue;
+        const owner = item.app && typeof item.app === "object" && !Array.isArray(item.app) ? item.app as RecordValue : null;
+        if (item.external_id === externalId && owner && number(owner.id, "checkRunAppId") === app.app_id)
+          return number(item.id, "checkRunId");
+      }
+      if (data.check_runs.length < 100) return null;
+    }
+    throw new Error("GitHub check run lookup exceeded its limit");
+  }
+
+  async create(repository: GitHubCheckRepository, input: GitHubCheckRunInput): Promise<number> {
+    if (!this.checksEnabled) throw new Error("GitHub Checks are disabled");
+    const target = this.archiveRepository(repository);
+    let token: string;
+    try { token = await this.installationToken(target, { checks: "write" }); }
+    catch { throw new Error("GitHub check token was unavailable"); }
+    let response: unknown;
+    try {
+      response = await this.api(`/repos/${target.path}/check-runs`, {
+        method: "POST", headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" }, body: JSON.stringify(checkRun(input)),
+      }, true);
+    } catch (error) {
+      if (error instanceof Error && (error as Error & { retryableCheckCreate?: true }).retryableCheckCreate) throw error;
+      throw new Error("GitHub check creation is unresolved");
+    }
+    const value = record(response);
+    return number(value.id, "checkRunId");
+  }
+
+  async update(repository: GitHubCheckRepository, checkRunId: number, input: GitHubCheckRunInput): Promise<void> {
+    if (!this.checksEnabled || !Number.isSafeInteger(checkRunId) || checkRunId < 1) throw new Error("GitHub check run is invalid");
+    const target = this.archiveRepository(repository);
+    const token = await this.installationToken(target, { checks: "write" });
+    await this.api(`/repos/${target.path}/check-runs/${checkRunId}`, {
+      method: "PATCH", headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" }, body: JSON.stringify(checkRun(input, false)),
+    });
+  }
+
   private row(): AppRow | null {
     const row = this.store.db.prepare("SELECT app_id, slug, public_url, install_url, webhook_url, credentials_encrypted FROM github_app_settings WHERE singleton = 1")
       .get() as AppRow | undefined;
@@ -398,25 +455,32 @@ export class GitHubApp {
     return { installationId: repository.installationId, repositoryId: repository.repositoryId, path: `${encodeURIComponent(match[1])}/${encodeURIComponent(match[2])}` };
   }
 
-  private async installationToken(repository: { installationId: number; repositoryId: number }): Promise<string> {
+  private async installationToken(repository: { installationId: number; repositoryId: number }, permissions: { contents: "read" } | { checks: "write" } = { contents: "read" }): Promise<string> {
     const row = this.row();
     if (!row) throw new Error("GitHub App is not configured");
     const credentials = this.credentials(row);
     const value = record(await this.appRequest(row.app_id, credentials.privateKey, `/app/installations/${repository.installationId}/access_tokens`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ repository_ids: [repository.repositoryId], permissions: { contents: "read" } }),
+      body: JSON.stringify({ repository_ids: [repository.repositoryId], permissions }),
     }));
     return string(value.token, "installationToken", 8_192);
   }
 
-  private async api(path: string, init: RequestInit = {}): Promise<unknown> {
+  private async api(path: string, init: RequestInit = {}, retryableCheckCreate = false): Promise<unknown> {
     if (!path.startsWith("/") || path.startsWith("//")) throw new Error("GitHub App request was rejected");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
     try {
       const response = await this.fetcher(`${githubApi}${path}`, { ...init, redirect: "error", signal: controller.signal, headers: { "user-agent": "Knotplane-Control", ...init.headers } });
-      if (!response.ok) throw new Error("GitHub App request failed");
+      if (!response.ok) {
+        if (retryableCheckCreate && [401, 403, 404, 422, 429].includes(response.status)) {
+          const error = new Error("GitHub check creation can retry") as Error & { retryableCheckCreate?: true };
+          error.retryableCheckCreate = true;
+          throw error;
+        }
+        throw new Error("GitHub App request failed");
+      }
       const declaredLength = response.headers.get("content-length");
       if (declaredLength && Number(declaredLength) > maxResponseBytes) throw new Error("GitHub App response is too large");
       const reader = response.body?.getReader();
@@ -437,7 +501,7 @@ export class GitHubApp {
       } finally { reader.releaseLock(); }
       try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { throw new Error("GitHub App response is invalid"); }
     } catch (error) {
-      if (error instanceof Error && /response is too large|response is invalid/.test(error.message)) throw error;
+      if (error instanceof Error && ((error as Error & { retryableCheckCreate?: true }).retryableCheckCreate || /response is too large|response is invalid/.test(error.message))) throw error;
       throw new Error("GitHub App request failed");
     } finally { clearTimeout(timer); }
   }
@@ -464,4 +528,19 @@ export class GitHubApp {
     if (bytes < 1) throw new Error(`${label} is invalid`);
     return Buffer.concat(chunks);
   }
+}
+
+function checkRun(input: GitHubCheckRunInput, includeHead = true): RecordValue {
+  if (typeof input.name !== "string" || input.name.length < 1 || input.name.length > 100 ||
+    typeof input.externalId !== "string" || input.externalId.length < 1 || input.externalId.length > 255 ||
+    typeof input.sha !== "string" || !/^[0-9a-f]{40,64}$/.test(input.sha) ||
+    (input.status !== "in_progress" && input.status !== "completed") ||
+    typeof input.title !== "string" || input.title.length < 1 || input.title.length > 255 ||
+    typeof input.summary !== "string" || input.summary.length < 1 || input.summary.length > 65_535 ||
+    (input.conclusion !== undefined && !["success", "failure", "cancelled"].includes(input.conclusion)) ||
+    (input.status === "in_progress" && input.conclusion !== undefined) ||
+    (input.status === "completed" && input.conclusion === undefined))
+    throw new Error("GitHub check run is invalid");
+  return { name: input.name, external_id: input.externalId, ...(includeHead ? { head_sha: input.sha } : {}), status: input.status,
+    ...(input.conclusion ? { conclusion: input.conclusion } : {}), output: { title: input.title, summary: input.summary } };
 }

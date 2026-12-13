@@ -10,12 +10,12 @@ import { Store } from "../src/control/store.ts";
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
-function fixture(fetcher: typeof fetch = async () => new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }))) {
+function fixture(fetcher: typeof fetch = async () => new Response(JSON.stringify({ id: 77, slug: "knotplane-control" })), checksEnabled = false) {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-github-app-"));
   const store = new Store(directory);
   const owner = store.completeSetup("test hash");
   const sessionId = store.createSession(owner, 60_000);
-  return { store, sessionId, app: new GitHubApp(store, fetcher), dispose() { store.close(); rmSync(directory, { recursive: true, force: true }); } };
+  return { store, sessionId, app: new GitHubApp(store, fetcher, checksEnabled), dispose() { store.close(); rmSync(directory, { recursive: true, force: true }); } };
 }
 
 const input = () => ({ appId: 77, privateKey: pem, webhookSecret: "a webhook secret long enough", publicUrl: "https://control.example.test" });
@@ -47,6 +47,14 @@ test("starting another manifest registration invalidates every earlier state", a
     const secondState = new URL(second.action).searchParams.get("state")!;
     assert.notEqual(firstState, secondState);
     await assert.rejects(() => value.app.complete({ state: firstState, code: "first" }, value.sessionId), /expired|rejected/i);
+  } finally { value.dispose(); }
+});
+
+test("Checks permission appears in a manifest only when the operator enables it", () => {
+  const value = fixture(async () => new Response(JSON.stringify({ id: 77, slug: "knotplane-control" })), true);
+  try {
+    const flow = value.app.start({ name: "Knotplane Control", publicUrl: "https://control.example.test" }, value.sessionId);
+    assert.equal((flow.manifest as { default_permissions: Record<string, string> }).default_permissions.checks, "write");
   } finally { value.dispose(); }
 });
 
@@ -178,6 +186,84 @@ test("repository discovery rejects an installation list beyond the explicit limi
   try {
     await value.app.configure(input());
     await assert.rejects(() => value.app.repositories(), /too many installations/i);
+  } finally { value.dispose(); }
+});
+
+test("Checks are opt-in, repository-scoped, recover only this App's run, and omit head_sha on PATCH", async () => {
+  const requests: Array<{ path: string; method: string; body: string }> = [];
+  const value = fixture(async (url, init) => {
+    const target = new URL(String(url));
+    const method = init?.method ?? "GET";
+    const body = String(init?.body ?? "");
+    requests.push({ path: target.pathname, method, body });
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "checks-token" }));
+    if (target.pathname.endsWith("/check-runs") && method === "GET") return new Response(JSON.stringify({ check_runs: [
+      { id: 12, external_id: "other", app: { id: 77 } }, { id: 13, external_id: "run", app: { id: 88 } },
+      { id: 14, external_id: "run", app: { id: 77 } },
+    ] }));
+    if (target.pathname.endsWith("/check-runs") && method === "POST") return new Response(JSON.stringify({ id: 15 }));
+    if (target.pathname.endsWith("/check-runs/15") && method === "PATCH") return new Response(JSON.stringify({ id: 15 }));
+    return new Response("{}", { status: 404 });
+  }, true);
+  try {
+    await value.app.configure(input());
+    const repository = { installationId: 12, repositoryId: 5, repository: "Knotplane/core" };
+    const run = { name: "Knotplane Preview / web", externalId: "run", sha: "a".repeat(40), status: "in_progress" as const, title: "Deploying", summary: "Preparing" };
+    assert.equal(await value.app.find(repository, run.sha, "run"), 14);
+    assert.equal(await value.app.create(repository, run), 15);
+    await value.app.update(repository, 15, { ...run, status: "completed", conclusion: "success" });
+    const grants = requests.filter((item) => item.path.endsWith("/access_tokens"));
+    assert.equal(grants.length, 3);
+    assert.deepEqual(JSON.parse(grants[0].body), { repository_ids: [5], permissions: { checks: "write" } });
+    const post = requests.find((item) => item.path.endsWith("/check-runs") && item.method === "POST")!;
+    assert.equal(JSON.parse(post.body).head_sha, "a".repeat(40));
+    const patch = requests.find((item) => item.path.endsWith("/check-runs/15") && item.method === "PATCH")!;
+    assert.equal(Object.hasOwn(JSON.parse(patch.body), "head_sha"), false);
+  } finally { value.dispose(); }
+});
+
+test("Check recovery pages beyond the first hundred runs", async () => {
+  const pages: string[] = [];
+  const value = fixture(async (url) => {
+    const target = new URL(String(url));
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "checks-token" }));
+    if (target.pathname.endsWith("/check-runs")) {
+      pages.push(target.searchParams.get("page") ?? "");
+      const page = Number(target.searchParams.get("page"));
+      const runs = page === 1 ? Array.from({ length: 100 }, (_, index) => ({ id: index + 1, external_id: `old-${index}`, app: { id: 77 } }))
+        : [{ id: 101, external_id: "wanted", app: { id: 77 } }];
+      return new Response(JSON.stringify({ check_runs: runs }));
+    }
+    return new Response("{}", { status: 404 });
+  }, true);
+  try {
+    await value.app.configure(input());
+    assert.equal(await value.app.find({ installationId: 12, repositoryId: 5, repository: "Knotplane/core" }, "a".repeat(40), "wanted"), 101);
+    assert.deepEqual(pages, ["1", "2"]);
+  } finally { value.dispose(); }
+});
+
+test("a definitive 429 Check create rejection is safely retryable", async () => {
+  let posts = 0;
+  const value = fixture(async (url, init) => {
+    const target = new URL(String(url));
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "checks-token" }));
+    if (target.pathname.endsWith("/check-runs") && init?.method === "POST") {
+      posts += 1;
+      return posts === 1 ? new Response("rate limited", { status: 429 }) : new Response(JSON.stringify({ id: 16 }));
+    }
+    return new Response("{}", { status: 404 });
+  }, true);
+  try {
+    await value.app.configure(input());
+    const repository = { installationId: 12, repositoryId: 5, repository: "Knotplane/core" };
+    const run = { name: "Knotplane Preview / web", externalId: "retry", sha: "a".repeat(40), status: "in_progress" as const, title: "Deploying", summary: "Preparing" };
+    await assert.rejects(() => value.app.create(repository, run), (error: Error & { retryableCheckCreate?: true }) => error.retryableCheckCreate === true);
+    assert.equal(await value.app.create(repository, run), 16);
+    assert.equal(posts, 2);
   } finally { value.dispose(); }
 });
 

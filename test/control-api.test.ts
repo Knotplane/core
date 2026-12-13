@@ -185,6 +185,46 @@ test("control API initializes, authenticates, queues services and hides variable
   }
 });
 
+test("selected sync API requires an owner, same-origin, and an exact derived selection", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-selected-sync-api-"));
+  const store = new Store(directory);
+  const app = createApp({
+    store,
+    agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient,
+    reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,
+    resources: store.resources,
+    resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler,
+    publicDir: directory,
+    sessionTtlMs: 60_000,
+  });
+  try {
+    const setup = await app.request(jsonRequest("/api/v1/setup", { token: store.setupToken(), password: "a safely long local password" }));
+    const cookie = setup.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(cookie);
+    const project = store.createProject("Selected sync API");
+    const source = store.createEnvironment(project.id, "development");
+    const target = store.createEnvironment(project.id, "production");
+    store.createService(source.id, "api", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: { SOURCE_SECRET: "never-copy" }, bindings: {}, limits: {},
+    }, null);
+    const body = { environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: ["api"], resources: [] } };
+    const unauthorized = await app.request(jsonRequest("/api/v1/changes/sync", body));
+    assert.equal(unauthorized.status, 401);
+    const crossOrigin = await app.request(new Request("http://control.test/api/v1/changes/sync", { method: "POST", headers: { "content-type": "application/json", origin: "https://elsewhere.test", cookie }, body: JSON.stringify(body) }));
+    assert.equal(crossOrigin.status, 403);
+    const planned = await app.request(jsonRequest("/api/v1/changes/sync", body, cookie));
+    assert.equal(planned.status, 201);
+    const change = await planned.json() as { status: string; items: Array<{ name: string }> };
+    assert.equal(change.status, "awaiting_approval");
+    assert.deepEqual(change.items.map((item) => item.name), ["api"]);
+    const forged = await app.request(jsonRequest("/api/v1/changes/sync", { ...body, services: [{ name: "forged" }] }, cookie));
+    assert.equal(forged.status, 409);
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("control rejects unsupported sources before creating a service or operation", async () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-source-api-"));
   const store = new Store(directory);

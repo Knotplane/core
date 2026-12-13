@@ -147,7 +147,7 @@ export class Changes {
     return row ? this.map(row) : null;
   }
 
-  plan(input: unknown, internalSync = false): Change {
+  plan(input: unknown, internalSync = false, expandRpcProviders = true): Change {
     let payload = this.payload(input);
     const environment = this.environment(payload.environmentId);
     if (environment.closedAt) throw new Error("Environment is closed");
@@ -159,7 +159,7 @@ export class Changes {
       if (sourceOnly)
         payload = this.syncPayload(payload.sourceEnvironmentId, environment.id, environment.preview);
     }
-    payload = this.expandRpcProviders(payload, environment.id);
+    if (expandRpcProviders) payload = this.expandRpcProviders(payload, environment.id);
     this.validateLinkGraph(payload, environment.id);
     this.validateRpcGraph(payload, environment.id);
     const items = this.diff(payload, environment.id);
@@ -184,6 +184,31 @@ export class Changes {
     change.specHash = revision(encryptedPayload);
     this.insert(change, encryptedPayload);
     return change;
+  }
+
+  /**
+   * Creates an auditable sync plan for an explicitly selected subset of a
+   * source environment. This accepts no service declaration from the caller:
+   * every copied field is derived from the source of the same project.
+   */
+  planSelectedSync(input: unknown): Change {
+    const request = this.selectedSyncRequest(input);
+    const target = this.environment(request.environmentId);
+    if (target.closedAt || (target.expiresAt !== null && target.expiresAt <= Date.now())) throw new Error("Environment is closed");
+    this.assertSync(target, request.sourceEnvironmentId);
+    if (target.id === request.sourceEnvironmentId) throw new Error("Source and target environments must differ");
+    const source = this.environment(request.sourceEnvironmentId);
+    if (source.closedAt || (source.expiresAt !== null && source.expiresAt <= Date.now()))
+      throw new Error("Source environment is closed");
+    const payload = this.selectedSyncPayload(source.id, target.id, request.selection);
+    for (const provider of this.rpcRefreshProviders(payload, target.id)) {
+      if (!request.selection.services.includes(provider))
+        throw new Error(`Selected sync requires RPC service ${provider} to be selected`);
+    }
+    // A selective copy must never enqueue a provider merely because it is an
+    // RPC dependency. Dependencies are either selected or already compatible
+    // in the target and are verified before the normal graph validation.
+    return this.plan(payload, true, false);
   }
 
   /** Plans only RPC configuration while retaining every unrelated service field.
@@ -484,8 +509,14 @@ export class Changes {
         } else {
           const desired = this.resolveSpec(service, environmentId, true);
           const same = JSON.stringify(this.normalizeSpec(desired)) === JSON.stringify(this.normalizeSpec(currentSpec));
-          const forced = same && rpcRefreshProviders.has(service.name);
-          items.push({ kind: "service", name: service.name, action: same && !forced ? "noop" : "update", status: same && !forced ? "applied" : "pending", ...(same && !forced ? {} : { fields: forced ? ["rpcGrants"] : this.changedFields(desired, currentSpec) }) });
+          const defaultsChanged = JSON.stringify(this.store.sharedVariables.resolve(environmentId, desired.variables)) !== JSON.stringify(this.store.resources.revisionEffectiveVariables(current.revisionId));
+          const forced = same && (rpcRefreshProviders.has(service.name) || defaultsChanged);
+          const fields = Array.from(new Set([
+            ...(same ? [] : this.changedFields(desired, currentSpec)),
+            ...(rpcRefreshProviders.has(service.name) ? ["rpcGrants"] : []),
+            ...(defaultsChanged ? ["variables"] : []),
+          ]));
+          items.push({ kind: "service", name: service.name, action: same && !forced ? "noop" : "update", status: same && !forced ? "applied" : "pending", ...(same && !forced ? {} : { fields }) });
         }
       }
     }
@@ -507,21 +538,88 @@ export class Changes {
       environmentId: targetId,
       sourceEnvironmentId: sourceId,
       resources: sourceResources.map((item): ResourceInput => ({ name: item.name, type: item.type })),
-      services: sourceServices.map((service): ServiceInput => ({
-        name: service.name,
-        kind: service.kind as ServiceSpec["kind"],
-        ...(service.git ? { git: copy(service.git) } : { image: service.image }),
-        ...(service.port ? { port: service.port } : {}),
-        ...(preview && service.kind === "web" ? { domains: [`${this.previewDomain(targetId, service.name)}.localhost`] } : {}),
-        bindings: Object.fromEntries(Object.entries(service.bindings).map(([alias, id]) => [alias, sourceResources.find((item) => item.id === id)?.name ?? ""])),
-        ...(service.links ? { links: copy(service.links) } : {}),
-        ...(service.spec.preDeploy ? { preDeploy: copy(service.spec.preDeploy) } : {}),
-        ...(service.spec.rpc ? { rpc: copy(service.spec.rpc) } : {}),
-        ...(service.spec.rpcBindings && Object.keys(service.spec.rpcBindings).length ? { rpcBindings: copy(service.spec.rpcBindings) } : {}),
-        limits: copy(service.limits),
-      })),
+      services: sourceServices.map((service) => this.syncServiceInput(service, sourceResources, preview && service.kind === "web" ? [`${this.previewDomain(targetId, service.name)}.localhost`] : undefined)),
       actions: [],
     };
+  }
+
+  private selectedSyncPayload(sourceId: string, targetId: string, selection: { services: string[]; resources: string[] }): ChangePayload {
+    const sourceServices = new Map(this.services(sourceId).map((service) => [service.name, service]));
+    const sourceResources = new Map(this.resources(sourceId).map((resource) => [resource.name, resource]));
+    const targetServices = new Map(this.services(targetId).map((service) => [service.name, service]));
+    const targetResources = new Map(this.resources(targetId).map((resource) => [resource.name, resource]));
+    const selectedServices = new Set(selection.services);
+    const selectedResources = new Set(selection.resources);
+    for (const name of selectedServices) if (!sourceServices.has(name)) throw new Error(`Selected service ${name} was not found in the source environment`);
+    for (const name of selectedResources) if (!sourceResources.has(name)) throw new Error(`Selected resource ${name} was not found in the source environment`);
+
+    for (const name of selectedResources) {
+      const source = sourceResources.get(name)!;
+      const target = targetResources.get(name);
+      if (target && target.type !== source.type) throw new Error(`Selected resource ${name} conflicts with the target environment`);
+    }
+    for (const name of selectedServices) {
+      const service = sourceServices.get(name)!;
+      for (const [alias, id] of Object.entries(service.bindings)) {
+        const sourceResource = [...sourceResources.values()].find((resource) => resource.id === id);
+        if (!sourceResource) throw new Error(`Selected service ${name} has an unavailable binding ${alias}`);
+        const target = targetResources.get(sourceResource.name);
+        if (!selectedResources.has(sourceResource.name) && (!target || target.type !== sourceResource.type))
+          throw new Error(`Selected service ${name} requires resource ${sourceResource.name}`);
+      }
+      for (const linked of Object.values(service.spec.links ?? {})) {
+        if (!selectedServices.has(linked) && !targetServices.has(linked))
+          throw new Error(`Selected service ${name} requires service ${linked}`);
+      }
+      for (const binding of Object.values(service.spec.rpcBindings ?? {})) {
+        if (!selectedServices.has(binding.service) && !targetServices.has(binding.service))
+          throw new Error(`Selected service ${name} requires RPC service ${binding.service}`);
+      }
+    }
+    const sourceResourceList = [...sourceResources.values()];
+    return {
+      environmentId: targetId,
+      sourceEnvironmentId: sourceId,
+      resources: selection.resources.map((name) => {
+        const resource = sourceResources.get(name)!;
+        return { name: resource.name, type: resource.type };
+      }),
+      services: selection.services.map((name) => this.syncServiceInput(sourceServices.get(name)!, sourceResourceList)),
+      actions: [],
+    };
+  }
+
+  private syncServiceInput(service: ReturnType<Changes["services"]>[number], sourceResources: ReturnType<Changes["resources"]>, domains?: string[]): ServiceInput {
+    return {
+      name: service.name,
+      kind: service.kind as ServiceSpec["kind"],
+      ...(service.git ? { git: copy(service.git) } : { image: service.image }),
+      ...(service.port ? { port: service.port } : {}),
+      ...(domains ? { domains } : {}),
+      bindings: Object.fromEntries(Object.entries(service.bindings).map(([alias, id]) => [alias, sourceResources.find((item) => item.id === id)?.name ?? ""])),
+      ...(service.links ? { links: copy(service.links) } : {}),
+      ...(service.spec.preDeploy ? { preDeploy: copy(service.spec.preDeploy) } : {}),
+      ...(service.spec.rpc ? { rpc: copy(service.spec.rpc) } : {}),
+      ...(service.spec.rpcBindings && Object.keys(service.spec.rpcBindings).length ? { rpcBindings: copy(service.spec.rpcBindings) } : {}),
+      limits: copy(service.limits),
+    };
+  }
+
+  private selectedSyncRequest(input: unknown): { environmentId: string; sourceEnvironmentId: string; selection: { services: string[]; resources: string[] } } {
+    if (!isRecord(input) || Object.keys(input).length !== 3 || !Object.hasOwn(input, "environmentId") || !Object.hasOwn(input, "sourceEnvironmentId") || !Object.hasOwn(input, "selection") ||
+      typeof input.environmentId !== "string" || typeof input.sourceEnvironmentId !== "string" || !isRecord(input.selection) ||
+      Object.keys(input.selection).length !== 2 || !Object.hasOwn(input.selection, "services") || !Object.hasOwn(input.selection, "resources"))
+      throw new Error("A selected sync request is invalid");
+    const parse = (value: unknown, label: "service" | "resource", expression: RegExp): string[] => {
+      if (!Array.isArray(value) || value.length > 100 || value.some((name) => typeof name !== "string" || !expression.test(name)))
+        throw new Error(`Selected ${label} names are invalid`);
+      if (new Set(value).size !== value.length) throw new Error(`Selected ${label} names must be unique`);
+      return value as string[];
+    };
+    const services = parse(input.selection.services, "service", /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/);
+    const resources = parse(input.selection.resources, "resource", /^[a-z][a-z0-9-]{0,62}$/);
+    if (services.length + resources.length === 0) throw new Error("A selected sync needs at least one service or resource");
+    return { environmentId: input.environmentId, sourceEnvironmentId: input.sourceEnvironmentId, selection: { services, resources } };
   }
 
   private payload(input: unknown): ChangePayload {
@@ -742,7 +840,14 @@ export class Changes {
   private serviceId(environmentId: string, name: string): string | null { return this.services(environmentId).find((item) => item.name === name)?.id ?? null; }
   private environment(id: string) { const environment = this.store.environment(id); if (!environment) throw new Error("Environment not found"); return environment; }
   private assertSync(target: ReturnType<Store["environment"]> & object, sourceId: string): void { const source = this.environment(sourceId); if (source.projectId !== (target as { projectId: string }).projectId) throw new Error("Environments can only sync within one project"); }
-  private baseRevision(environmentId: string): string { return revision({ services: this.services(environmentId).map((item) => ({ id: item.id, revisionId: item.revisionId, desired: item.desired })), resources: this.resources(environmentId).map((item) => ({ id: item.id, name: item.name, type: item.type })) }); }
+  private baseRevision(environmentId: string): string {
+    const sharedVariables = this.store.sharedVariables.versionForEnvironment(environmentId);
+    return revision({
+      services: this.services(environmentId).map((item) => ({ id: item.id, revisionId: item.revisionId, desired: item.desired })),
+      resources: this.resources(environmentId).map((item) => ({ id: item.id, name: item.name, type: item.type })),
+      ...(sharedVariables ? { sharedVariables } : {}),
+    });
+  }
   private previewDomain(environmentId: string, serviceName: string): string { return `pr-${environmentId.slice(0, 8)}-${serviceName.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "").slice(0, 50)}`.slice(0, 63).replace(/-+$/g, "") || `pr-${environmentId.slice(0, 8)}`; }
   private insert(change: Change, encryptedPayload: string): void { this.store.db.prepare("INSERT INTO changes(id, environment_id, source_environment_id, status, base_revision, spec_hash, encrypted_payload, items_json, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(change.id, change.environmentId, change.sourceEnvironmentId, change.status, change.baseRevision, change.specHash, encryptedPayload, JSON.stringify(change.items), change.expiresAt, change.createdAt, change.updatedAt); }
   private status(id: string, status: ChangeStatus): Change { this.store.db.prepare("UPDATE changes SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id); return this.get(id)!; }

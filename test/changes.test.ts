@@ -109,6 +109,110 @@ test("source-only sync derives an isolated preview without source domains or var
     assert.equal(Object.hasOwn(api, "variables"), false);
   }));
 
+test("selected sync copies only named declarations and keeps target secrets, domains, and unrelated state", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Selective sync");
+    const target = store.createEnvironment(project.id, "staging");
+    const source = store.createEnvironment(project.id, "development-preview", { sourceEnvironmentId: target.id });
+    const sourceDb = store.resources.createResource(source.id, "db", "postgresql");
+    store.resources.createResource(source.id, "cache", "valkey");
+    store.resources.createResource(target.id, "cache", "valkey");
+    store.createService(source.id, "worker", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3001, domains: [], variables: {}, bindings: {}, limits: {},
+    }, null);
+    store.createService(source.id, "api", {
+      source: { kind: "image", image: "busybox:1.37" }, kind: "web", port: 3000,
+      domains: ["development.example.test"], variables: { SOURCE_ONLY: "secret" },
+      bindings: { DB: sourceDb.resourceId }, links: { WORKER_URL: "worker" }, limits: {},
+    }, null);
+    store.createService(target.id, "api", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3000,
+      domains: ["staging.example.test"], variables: { TARGET_ONLY: "secret" }, bindings: {}, limits: {},
+    }, null);
+    store.createService(target.id, "worker", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3001, domains: [], variables: {}, bindings: {}, limits: {},
+    }, null);
+    store.createService(target.id, "unrelated", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const change = changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: ["api"], resources: ["db"] } });
+    const raw = store.vault.decrypt<Record<string, unknown>>((store.db.prepare("SELECT encrypted_payload FROM changes WHERE id = ?").get(change.id) as { encrypted_payload: string }).encrypted_payload);
+    assert.deepEqual((raw.resources as Array<{ name: string }>).map((item) => item.name), ["db"]);
+    const service = (raw.services as Array<Record<string, unknown>>)[0];
+    assert.equal(service.name, "api");
+    assert.equal(Object.hasOwn(service, "variables"), false);
+    assert.equal(Object.hasOwn(service, "domains"), false);
+    assert.deepEqual(service.bindings, { DB: "db" });
+    assert.deepEqual(change.items.filter((item) => item.action !== "retain").map((item) => item.name).sort(), ["api", "db"]);
+    assert.ok(change.items.some((item) => item.name === "unrelated" && item.action === "retain"));
+  }));
+
+test("selected sync rejects unavailable dependencies and unsafe selection requests", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Selected dependencies");
+    const target = store.createEnvironment(project.id, "staging");
+    const source = store.createEnvironment(project.id, "development-preview", { sourceEnvironmentId: target.id });
+    const db = store.resources.createResource(source.id, "db", "postgresql");
+    store.createService(source.id, "backend", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3001, domains: [], variables: {}, bindings: {}, limits: {},
+    }, null);
+    store.createService(source.id, "api", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: { DB: db.resourceId }, links: { BACKEND: "backend" }, limits: {},
+    }, null);
+    assert.throws(() => changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: ["api"], resources: [] } }), /requires resource db/);
+    assert.throws(() => changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: ["missing"], resources: [] } }), /was not found/);
+    assert.throws(() => changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: ["api", "api"], resources: ["db"] } }), /unique/);
+    assert.throws(() => changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: [], resources: [] } }), /at least one/);
+    assert.throws(() => changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: [], resources: ["db"] }, actions: [] }), /invalid/);
+    const other = store.createProject("Other project");
+    const otherEnvironment = store.createEnvironment(other.id, "other");
+    assert.throws(() => changes.planSelectedSync({ environmentId: otherEnvironment.id, sourceEnvironmentId: source.id, selection: { services: [], resources: ["db"] } }), /one project/);
+    store.markClosed(source.id);
+    assert.throws(() => changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: [], resources: ["db"] } }), /Source environment is closed/);
+  }));
+
+test("selected sync requires an RPC receiver refresh to be explicitly selected", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Selected RPC");
+    const target = store.createEnvironment(project.id, "staging");
+    const source = store.createEnvironment(project.id, "development-preview", { sourceEnvironmentId: target.id });
+    const rpc = { port: 4100, versions: { v1: { getStats: { input: [], output: "number" as const } } } };
+    store.createService(source.id, "bot", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: {}, rpc, limits: {},
+    }, null);
+    store.createService(source.id, "api", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: {},
+      rpcBindings: { BOT: { service: "bot", version: "v1", methods: ["getStats"] } }, limits: {},
+    }, null);
+    store.createService(target.id, "bot", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "bot", domains: [], variables: {}, bindings: {}, rpc, limits: {},
+    }, null);
+    assert.throws(() => changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: ["api"], resources: [] } }), /requires RPC service bot to be selected/);
+  }));
+
+test("selected sync stays approval-gated and preserves target-only values when applied", () =>
+  withChanges((store, changes) => {
+    const project = store.createProject("Selected approval");
+    const source = store.createEnvironment(project.id, "development");
+    const target = store.createEnvironment(project.id, "production");
+    store.createService(source.id, "api", {
+      source: { kind: "image", image: "busybox:1.37" }, kind: "web", port: 3000,
+      domains: ["development.example.test"], variables: { SOURCE_ONLY: "secret" }, bindings: {}, limits: {},
+    }, null);
+    const targetService = store.createService(target.id, "api", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3000,
+      domains: ["app.example.test"], variables: { TARGET_ONLY: "secret" }, bindings: {}, limits: {},
+    }, null);
+    const change = changes.planSelectedSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services: ["api"], resources: [] } });
+    assert.equal(change.status, "awaiting_approval");
+    const approved = changes.act(change.id, "approve", change.specHash);
+    assert.equal(approved.status, "approved");
+    assert.equal(changes.act(change.id, "apply", change.specHash).status, "applying");
+    const applied = store.state().services.find((service) => service.id === targetService.serviceId)!;
+    assert.deepEqual(applied.domains, ["app.example.test"]);
+    assert.deepEqual(store.resources.revisionVariables(applied.revisionId), { TARGET_ONLY: "secret" });
+  }));
+
 test("a no-op sync normalizes empty links and RPC binding maps", () =>
   withChanges((store, changes) => {
     const project = store.createProject("No-op sync");

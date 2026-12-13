@@ -243,6 +243,35 @@ Knotplane keeps the event name, status, commit SHA, deployment change ID, and
 the last safe error in the connection summary. This is enough to show a
 deployment timeline in the console without exposing the webhook secret.
 
+## Optional PR Checks
+
+Set `KNOTPLANE_GITHUB_CHECKS=1` on the Control service before registering a
+new GitHub App to request the optional `Checks: write` permission. It is off
+by default. Existing Apps keep their existing read-only permissions until the
+owner updates and reinstalls them with that permission.
+
+For an installed App connection, same-repository PR previews can then create a
+`Knotplane Preview / <service>` Check Run. The check stays in progress while
+the current preview revision deploys. It becomes successful only after its
+exact Change is applied and the matching Git SHA is running. Failed changes
+fail the check. Closed, expired, disconnected, or superseded previews are
+cancelled.
+
+Knotplane records each Check Run by connection, PR, SHA, and preview Change.
+Webhook handling and deployment continue if GitHub is unavailable. Delivery is
+retried with bounded backoff and only stores a generic error. It does not send
+comments, logs, secrets, or `.localhost` preview URLs to GitHub. A Check Run
+URL will be added only when an operator-configured public HTTPS preview URL is
+available.
+
+If an App is disconnected, Knotplane stops writing to that former installation
+and closes its local delivery record. It does not send a remote cancellation
+with revoked credentials. To avoid a duplicate after a create request loses
+its response, Knotplane first searches Check Runs by its deterministic external
+ID and does not repeat that POST while its outcome is uncertain. The search is
+bounded to 1,000 runs for one SHA. A run outside that bound remains unresolved
+until an operator resolves it, which is safer than creating a second Check.
+
 ## Security notes
 
 Use one high-entropy random secret per GitHub webhook. The Webhook URL alone

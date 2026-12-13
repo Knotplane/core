@@ -9,6 +9,7 @@ import { ResourceReconciler } from "./resource-reconciler.ts";
 import { Changes } from "./changes.ts";
 import { GitHub } from "./github.ts";
 import { GitHubApp } from "./github-app.ts";
+import { GitHubChecks } from "./github-checks.ts";
 import { GitHubSource } from "./github-source.ts";
 import { Backups } from "./backups.ts";
 import { Platform } from "./platform.ts";
@@ -27,12 +28,14 @@ const passkeys = passkeyConfig ? new PasskeyManager(store, passkeyConfig) : null
 store.setupToken();
 const resources = store.resources;
 const agent = new AgentClient(agentSocket, 10 * 60_000);
-const githubApp = new GitHubApp(store);
+const githubChecksEnabled = process.env.KNOTPLANE_GITHUB_CHECKS === "1";
+const githubApp = new GitHubApp(store, fetch, githubChecksEnabled);
 const githubSource = new GitHubSource(store, githubApp, agentSocket);
 const reconciler = new Reconciler(store, agent, githubSource);
 const resourceReconciler = new ResourceReconciler(resources, store, agent);
 const changes = new Changes(store);
-const github = new GitHub(store, changes);
+const githubChecks = new GitHubChecks(store, githubChecksEnabled ? githubApp : null);
+const github = new GitHub(store, changes, githubChecks);
 const backups = new Backups(store, resources, agent);
 const platform = new Platform({ store, agent, backups, changes });
 backups.recover();
@@ -61,6 +64,8 @@ const changeTick = setInterval(() => {
   }
 }, 1_000);
 changeTick.unref();
+const githubChecksTick = setInterval(() => { void githubChecks.tick(); }, 1_000);
+githubChecksTick.unref();
 const backupTick = setInterval(() => {
   void backups.tick();
 }, 750);
@@ -83,6 +88,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     stopReconciler();
     stopResourceReconciler();
     clearInterval(changeTick);
+    clearInterval(githubChecksTick);
     clearInterval(backupTick);
     clearInterval(platformTick);
     sitesServer.close(() => server.close(() => {
