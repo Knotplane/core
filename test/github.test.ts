@@ -136,6 +136,38 @@ test("only a verified same-repository App PR queues a durable preview Check", as
   } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("an unrelated verified App event preserves the latest push deployment outcome", async () => {
+  const { store, github, changes, serviceId } = fixture();
+  try {
+    github.disconnect(github.list()[0].id);
+    const connection = github.connectApp({ serviceId, repositoryId: 42, repository: "Knotplane/Example", installationId: 9, branch: "main", autoDeploy: true, previews: false });
+    const deliver = async (event: string, delivery: string, payload: Record<string, unknown>) => {
+      const body = JSON.stringify(payload);
+      const digest = createHmac("sha256", secret).update(body).digest("hex");
+      return github.appWebhook(new Request("http://control.test/api/v1/webhooks/github-app", {
+        method: "POST", headers: { "x-github-event": event, "x-github-delivery": delivery, "x-hub-signature-256": `sha256=${digest}` }, body,
+      }), secret);
+    };
+    const push = {
+      installation: { id: 9 }, ref: "refs/heads/main", after: sha, before: "0".repeat(40), deleted: false,
+      repository: { id: 42, full_name: "Knotplane/Example", pushed_at: 100 },
+    };
+    assert.equal((await deliver("push", "f4111111-1111-4111-8111-111111111111", push)).status, 202);
+    assert.equal(changes.plans.length, 1);
+    const deployed = github.list().find((item) => item.id === connection.id)!;
+    assert.deepEqual({ event: deployed.lastEvent, status: deployed.lastStatus, sha: deployed.lastSha, changeId: deployed.lastChangeId }, {
+      event: "push", status: "applying", sha, changeId: "11111111-1111-4111-8111-111111111111",
+    });
+    assert.equal((await deliver("check_suite", "f4222222-2222-4222-8222-222222222222", {
+      installation: { id: 9 }, repository: { id: 42, full_name: "Knotplane/Example" },
+    })).status, 202);
+    const afterCheckSuite = github.list().find((item) => item.id === connection.id)!;
+    assert.deepEqual({ event: afterCheckSuite.lastEvent, status: afterCheckSuite.lastStatus, sha: afterCheckSuite.lastSha, changeId: afterCheckSuite.lastChangeId }, {
+      event: "push", status: "applying", sha, changeId: "11111111-1111-4111-8111-111111111111",
+    });
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("an older PR update cannot replace a newer preview commit", async () => {
   const { store, github, changes } = fixture();
   try {
@@ -165,6 +197,107 @@ test("a closed PR ignores synchronize, then reopens in a distinct preview name",
     await github.webhook(id, webhook("pull_request", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", { ...base, action: "reopened" }));
     assert.equal(changes.previews.length, 2);
     assert.notEqual(changes.previewNames[0], changes.previewNames[1]);
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a close tombstone rejects delayed opened events and only a later reopen may create a preview", async () => {
+  const queued: Array<{ sha: string; changeId: string }> = [];
+  const closed: string[] = [];
+  const { store, github, changes, serviceId } = fixture({ queue(input) { queued.push(input); }, close(id, pull) { closed.push(`${id}:${pull}`); } });
+  try {
+    github.disconnect(github.list()[0].id);
+    const connection = github.connectApp({ serviceId, repositoryId: 42, repository: "Knotplane/Example", installationId: 9, branch: "main", autoDeploy: true, previews: true });
+    const payload = (action: string, updatedAt: string, headSha = sha) => ({
+      action, number: 73, installation: { id: 9 }, repository: { id: 42, full_name: "Knotplane/Example" },
+      pull_request: { base: { ref: "main", repo: { id: 42 } }, head: { sha: headSha, repo: { id: 42 } }, updated_at: updatedAt },
+    });
+    let activeGithub = github;
+    const deliver = async (delivery: string, value: Record<string, unknown>) => {
+      const body = JSON.stringify(value);
+      const digest = createHmac("sha256", secret).update(body).digest("hex");
+      return activeGithub.appWebhook(new Request("http://control.test/api/v1/webhooks/github-app", { method: "POST", headers: { "x-github-event": "pull_request", "x-github-delivery": delivery, "x-hub-signature-256": `sha256=${digest}` }, body }), secret);
+    };
+    const firstClose = payload("closed", "2026-01-02T00:00:00Z");
+    await deliver("73111111-1111-4111-8111-111111111111", firstClose);
+    activeGithub = new GitHub(store, changes, { queue(input) { queued.push(input); }, close(id, pull) { closed.push(`${id}:${pull}`); } });
+    await deliver("73111111-1111-4111-8111-111111111111", firstClose);
+    await deliver("73222222-2222-4222-8222-222222222222", payload("opened", "2026-01-01T00:00:00Z"));
+    await deliver("73333333-3333-4333-8333-333333333333", payload("synchronize", "2026-01-01T00:00:00Z", "b".repeat(40)));
+    assert.equal(changes.previews.length, 0);
+    assert.deepEqual(queued, []);
+    assert.deepEqual(closed, [`${connection.id}:73`]);
+    await deliver("73333333-3333-4333-8333-333333333334", payload("reopened", "", "b".repeat(40)));
+    assert.equal(changes.previews.length, 0, "an un-timestamped reopen cannot weaken a timestamped close");
+    await deliver("73444444-4444-4444-8444-444444444444", payload("reopened", "2026-01-03T00:00:00Z", "c".repeat(40)));
+    assert.deepEqual(changes.previews, ["c".repeat(40)]);
+    assert.equal(queued.length, 1);
+    await deliver("73444444-4444-4444-8444-444444444443", payload("closed", "2026-01-03T00:00:00Z", "c".repeat(40)));
+    await deliver("73444444-4444-4444-8444-444444444442", payload("closed", "", "c".repeat(40)));
+    assert.deepEqual(changes.closed, [], "same-second or un-timestamped closes cannot defeat a timestamped reopen");
+    await deliver("73444444-4444-4444-8444-444444444445", payload("opened", "2026-01-01T00:00:00Z", "d".repeat(40)));
+    assert.equal(changes.previews.length, 1, "a delayed opened event cannot update a reopened preview");
+    await deliver("73555555-5555-4555-8555-555555555555", payload("closed", "2026-01-02T00:00:00Z"));
+    assert.deepEqual(changes.closed, [], "an older close cannot shut the reopened preview");
+    await deliver("73666666-6666-4666-8666-666666666666", payload("closed", "2026-01-04T00:00:00Z", "c".repeat(40)));
+    assert.equal(changes.closed.length, 1);
+    assert.deepEqual(closed, [`${connection.id}:73`, `${connection.id}:73`]);
+    const row = store.db.prepare("SELECT closed_updated_at, reopened_updated_at FROM github_preview_closures WHERE connection_id = ? AND pull_number = ?").get(connection.id, 73) as { closed_updated_at: number; reopened_updated_at: number | null };
+    assert.equal(row.closed_updated_at, Date.parse("2026-01-04T00:00:00Z"));
+    assert.equal(row.reopened_updated_at, null);
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("an un-timestamped close and reopen still permit later synchronization", async () => {
+  const { store, github, changes } = fixture();
+  try {
+    const id = github.list()[0].id;
+    const payload = (action: string, headSha = sha) => ({
+      action, number: 75, repository: { id: 42, full_name: "knotplane/example" },
+      pull_request: { base: { ref: "main", repo: { id: 42 } }, head: { sha: headSha, repo: { id: 42 } } },
+    });
+    await github.webhook(id, webhook("pull_request", "75111111-1111-4111-8111-111111111111", payload("closed")));
+    await github.webhook(id, webhook("pull_request", "75222222-2222-4222-8222-222222222222", payload("reopened", "b".repeat(40))));
+    await github.webhook(id, webhook("pull_request", "75333333-3333-4333-8333-333333333333", payload("synchronize", "c".repeat(40))));
+    await github.webhook(id, webhook("pull_request", "75444444-4444-4444-8444-444444444444", payload("opened", "d".repeat(40))));
+    assert.deepEqual(changes.previews, ["b".repeat(40), "c".repeat(40)]);
+    const row = store.db.prepare("SELECT reopened_at, reopened_updated_at FROM github_preview_closures WHERE connection_id = ? AND pull_number = ?").get(id, 75) as { reopened_at: number; reopened_updated_at: number | null };
+    assert.ok(row.reopened_at > 0);
+    assert.equal(row.reopened_updated_at, null);
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a reopened legacy active preview rejects delayed closes until a newer close arrives", async () => {
+  const { store, github, changes } = fixture();
+  try {
+    const id = github.list()[0].id;
+    const payload = (action: string, updatedAt: string, headSha = sha) => ({
+      action, number: 76, repository: { id: 42, full_name: "knotplane/example" },
+      pull_request: { base: { ref: "main", repo: { id: 42 } }, head: { sha: headSha, repo: { id: 42 } }, updated_at: updatedAt },
+    });
+    await github.webhook(id, webhook("pull_request", "76111111-1111-4111-8111-111111111111", payload("opened", "2026-01-01T00:00:00Z")));
+    assert.equal((store.db.prepare("SELECT COUNT(*) AS count FROM github_preview_closures WHERE connection_id = ? AND pull_number = ?").get(id, 76) as { count: number }).count, 0);
+    await github.webhook(id, webhook("pull_request", "76222222-2222-4222-8222-222222222222", payload("reopened", "2026-01-02T00:00:00Z", "b".repeat(40))));
+    await github.webhook(id, webhook("pull_request", "76333333-3333-4333-8333-333333333333", payload("closed", "2026-01-01T00:00:00Z", "b".repeat(40))));
+    await github.webhook(id, webhook("pull_request", "76444444-4444-4444-8444-444444444444", payload("closed", "2026-01-02T00:00:00Z", "b".repeat(40))));
+    await github.webhook(id, webhook("pull_request", "76555555-5555-4555-8555-555555555555", payload("closed", "", "b".repeat(40))));
+    await github.webhook(id, webhook("pull_request", "76666666-6666-4666-8666-666666666666", payload("opened", "2026-01-01T00:00:00Z", "c".repeat(40))));
+    assert.equal(changes.closed.length, 0);
+    assert.deepEqual(changes.previews, [sha, "b".repeat(40)]);
+    await github.webhook(id, webhook("pull_request", "76777777-7777-4777-8777-777777777777", payload("closed", "2026-01-03T00:00:00Z", "b".repeat(40))));
+    assert.equal(changes.closed.length, 1);
+  } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a foreign PR close cannot create a tombstone for an owned PR", async () => {
+  const { store, github, changes } = fixture();
+  try {
+    const id = github.list()[0].id;
+    const base = { number: 74, repository: { id: 42, full_name: "knotplane/example" }, pull_request: { base: { ref: "main", repo: { id: 42 } }, head: { sha, repo: { id: 42 } }, updated_at: "2026-01-02T00:00:00Z" } };
+    const foreign = { ...base, action: "closed", pull_request: { ...base.pull_request, head: { sha, repo: { id: 99 } } } };
+    await github.webhook(id, webhook("pull_request", "74111111-1111-4111-8111-111111111111", foreign));
+    await github.webhook(id, webhook("pull_request", "74222222-2222-4222-8222-222222222222", { ...base, action: "opened" }));
+    assert.equal(changes.previews.length, 1);
+    assert.equal((store.db.prepare("SELECT COUNT(*) AS count FROM github_preview_closures WHERE connection_id = ? AND pull_number = ?").get(id, 74) as { count: number }).count, 0);
   } finally { const directory = store.dataDir; store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

@@ -75,3 +75,37 @@ repository automatic push, Draft PR Preview and closure, temporary Cloudflare
 DNS/HTTPS, and Ethereal SMTP/IMAP. It does not prove custom DNS/ACME,
 real-recipient mail delivery, production-host operation, or off-host disaster
 recovery. Those remain separate operator validation and recovery exercises.
+
+## External validation guides
+
+The local and isolated checks are implementation evidence. Production evidence
+uses an owner-controlled external account, host, or recipient and remains
+separate from a successful local test.
+
+- [GitHub deployment integration](github.md) describes GitHub App setup,
+  private-repository import, push deployment, PR Preview, and optional Checks.
+- [Recovery](recovery.md) describes encrypted backup retention and the
+  operator-provided off-host mount. A real off-host recovery requires a second
+  host or storage mount.
+- [Ingress and TLS verification](ingress-verification.md) separates Pebble
+  HTTP-01 integration and temporary public reachability from custom DNS and
+  public ACME issuance.
+- [Automation and mail](automation.md) separates provider acceptance and
+  synthetic mailbox checks from delivery to a real recipient and an external
+  webhook.
+
+### Completed external evidence
+
+An encrypted backup and restore was exercised between separate Lima VZ Linux
+VMs and Docker daemons on one Mac, with `KNOTPLANE_OFFHOST_ALLOW_SAME_HOST` unset. The restored
+database contained the snapshot rows and excluded rows written afterwards. A
+Quick Tunnel returned its dynamic expected body, while a separate
+Pebble/Traefik test verified HTTP-01. Ethereal accepted SMTP and IMAP returned
+the same Message-ID. A temporary GitHub App installed only on the private
+`Knotplane/core` repository imported `demo/` and deployed a real push.
+[Draft PR #2](https://github.com/Knotplane/core/pull/2) ran the matching
+preview SHA and passed its Check before closure. Closing the PR stopped the
+preview and changed the Check to `cancelled` as designed. This used a
+disposable Control plane and a temporary webhook tunnel. A persistent
+production installation, custom DNS, delivery to a real recipient, and
+recovery after loss of a physical host still need separate production checks.

@@ -23,6 +23,37 @@ plaintext. This is a local off-host mount contract. A remote object-storage
 provider needs its own authenticated adapter and is intentionally not inferred
 from an arbitrary URL.
 
+## Manual off-host recovery drill
+
+`.github/workflows/offhost-recovery-drill.yml` is deliberately manual. It uses
+two separate GitHub-hosted `ubuntu-latest` jobs. The source job creates a fresh
+Knotplane-managed PostgreSQL Resource, writes generated fixture rows, creates
+an encrypted backup, and calls the Agent's checksum-verified offsite-copy
+action. It removes its local archive before producing a one-day artifact.
+
+The artifact contains one authenticated encrypted envelope. Inside it are only
+the encrypted `.kpgb` archive, the drill-only archive key, the minimum
+metadata required to decrypt that archive, and randomly generated verification
+values. Those are the snapshot row's key and value plus the distinct key that
+must be absent because its source row is written after the backup. It never
+includes a Control database, a setup token, an owner password, application
+credentials, or production data. The destination job runs on a separate hosted
+runner, creates a fresh PostgreSQL Resource with a distinct Environment and
+Resource ID, restores only from the offsite archive, and proves that the
+snapshot row is present while the source row written after the backup is absent.
+
+Before manually dispatching it, create repository secret
+`KNOTPLANE_DRILL_KEY` with a new 64-character hexadecimal value. Remove that
+secret and the `knotplane-offhost-recovery-envelope` artifact as soon as the
+run has been reviewed. The workflow has no `push`, `pull_request`, schedule,
+or production-host trigger. It is a disaster-recovery drill for the encrypted
+PostgreSQL archive path, not a full Control-plane migration.
+
+The destination job compares a SHA-256 digest of its Linux boot ID with the
+source digest stored inside the authenticated envelope. A match fails the
+workflow. `KNOTPLANE_OFFHOST_ALLOW_SAME_HOST=1` exists only for the explicit
+local source-to-destination smoke run and is never set by the workflow.
+
 Alert endpoints use `alerts/upsert`. They must be HTTPS and their hostname must
 match `KNOTPLANE_ALERT_ENDPOINT_ALLOWLIST`, a comma-separated operator list.
 `KNOTPLANE_ALERT_SIGNING_KEY` must contain at least 32 characters before

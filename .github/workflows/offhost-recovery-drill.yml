@@ -1,0 +1,52 @@
+name: Off-host recovery drill
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Create encrypted off-host backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.15.0
+      - name: Create an isolated encrypted backup
+        env:
+          KNOTPLANE_DRILL_KEY: ${{ secrets.KNOTPLANE_DRILL_KEY }}
+          KNOTPLANE_OFFHOST_ARTIFACT: ${{ github.workspace }}/offhost-drill/offhost-recovery.enc
+        run: node --experimental-strip-types test/e2e/offhost-produce.mjs
+      - name: Upload encrypted recovery envelope
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: knotplane-offhost-recovery-envelope
+          path: offhost-drill/offhost-recovery.enc
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  destination:
+    name: Restore on a separate hosted runner
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.15.0
+      - name: Download encrypted recovery envelope
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: knotplane-offhost-recovery-envelope
+          path: offhost-drill
+      - name: Restore only into a new disposable database
+        env:
+          KNOTPLANE_DRILL_KEY: ${{ secrets.KNOTPLANE_DRILL_KEY }}
+          KNOTPLANE_OFFHOST_ARTIFACT: ${{ github.workspace }}/offhost-drill/offhost-recovery.enc
+        run: node --experimental-strip-types test/e2e/offhost-restore.mjs

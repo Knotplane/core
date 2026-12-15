@@ -336,3 +336,102 @@ KNOTPLANE_E2E=1 \
 KNOTPLANE_E2E_RAILPACK=1 \
 node --experimental-strip-types test/e2e/github-railpack.mjs
 ```
+
+## Manual GitHub App registration drill
+
+`test/e2e/github-app-live.mjs` is an opt-in, human-confirmed drill for a real
+GitHub App. It does not create an App, install it, create a branch, create a
+pull request, or enable a deployment by itself. It is intended for a disposable
+local Control plane only. Do not point it at an existing Knotplane instance.
+
+Start a dedicated instance with a port that differs from the normal local
+instance. The portal port is deliberately part of the WebAuthn origin, so keep
+the two values together for this drill.
+
+```bash
+export KNOTPLANE_E2E_COMPOSE_PROJECT=knotplane-e2e-github-app
+export KNOTPLANE_ADMIN_BIND=127.0.0.1
+# Pick an unused loopback port and use it consistently below.
+export KNOTPLANE_ADMIN_PORT=24670
+export KNOTPLANE_SITES_PORT=24671
+export KNOTPLANE_HTTP_PORT=24672
+export KNOTPLANE_HTTPS_PORT=24673
+export KNOTPLANE_ROUTE_BIND=127.0.0.1
+export KNOTPLANE_GITHUB_CHECKS=1
+export KNOTPLANE_WEBAUTHN_ORIGIN=http://127.0.0.1:4319
+export KNOTPLANE_WEBAUTHN_RP_ID=127.0.0.1
+docker compose -p "$KNOTPLANE_E2E_COMPOSE_PROJECT" up -d --build
+docker compose -p "$KNOTPLANE_E2E_COMPOSE_PROJECT" exec -T control cat /data/setup-token
+```
+
+Open `http://127.0.0.1:${KNOTPLANE_ADMIN_PORT}`, use that one-time token to create the temporary
+owner, then save that owner password in an absolute mode-0600 file outside this
+repository. The browser origin used for the registration page is
+`http://127.0.0.1:4319`. A local page uses the owner session only to ask the
+Control plane for a manifest and to complete GitHub's return. It is never
+tunnelled.
+
+```bash
+chmod 600 /private/tmp/knotplane-github-app-owner
+KNOTPLANE_E2E=1 \
+KNOTPLANE_GITHUB_APP_DRILL=1 \
+KNOTPLANE_E2E_PASSWORD_FILE=/private/tmp/knotplane-github-app-owner \
+KNOTPLANE_GITHUB_APP_DRILL_URL="http://127.0.0.1:${KNOTPLANE_ADMIN_PORT}/api/v1/" \
+KNOTPLANE_GITHUB_APP_DRILL_PORT=4319 \
+node test/e2e/github-app-live.mjs
+```
+
+The registration tool has no default Control URL. Before it reads the owner
+state, it requires the named `knotplane-e2e-*` or `knotplane-check-*` Compose
+project to be running and compares `docker compose port control 4310` with the
+explicit `127.0.0.1` drill URL. A mismatch, a wildcard bind, or an existing
+normal Control instance is rejected rather than using it accidentally.
+
+The process prints one unguessable loopback registration URL. Its generated
+manifest already contains a random Quick Tunnel Webhook URL. In GitHub's
+confirmation screen, create the private App in the selected account or
+organization and install it only on `Knotplane/core`. Keep only `push` and
+`pull_request` enabled. The public tunnel accepts only a POST on that random
+path and forwards raw delivery bytes to the disposable Control endpoint. The
+Control plane verifies the GitHub signature. The tunnel has no route to the
+registration page, Control UI, callback, setup token, owner session, App
+private key, or Webhook secret.
+
+After GitHub's browser callback says that the App is connected, verify the App
+is installed only on the intended repository. Keep this registration process
+running because it owns the Webhook tunnel. A separate, explicitly destructive
+deployment drill can then create a new `codex/` branch and Draft PR. It imports
+only `demo/` from `Knotplane/core`, requires the App's actual archive token to
+build it, waits for a real App delivery to deploy a second commit, confirms the
+matching PR Check success, closes the PR preview, and removes only the
+connection and refs it owns.
+
+```bash
+KNOTPLANE_E2E=1 \
+KNOTPLANE_GITHUB_APP_DEPLOY_DRILL=1 \
+KNOTPLANE_GITHUB_APP_DEPLOY_COMPOSE_PROJECT=knotplane-e2e-github-app \
+KNOTPLANE_E2E_PASSWORD_FILE=/private/tmp/knotplane-github-app-owner \
+KNOTPLANE_GITHUB_APP_DEPLOY_URL="http://127.0.0.1:${KNOTPLANE_ADMIN_PORT}/api/v1/" \
+KNOTPLANE_GITHUB_APP_DEPLOY_ORIGIN=http://127.0.0.1:4319 \
+node test/e2e/github-app-deploy-live.mjs
+```
+
+The GitHub CLI identity running this second command needs push access to
+`Knotplane/core` in order to create and remove its temporary refs and Draft
+PR. Before creating any ref, the drill requires that every fetch and push URL
+reported by `git remote get-url --all` is the single exact
+`https://github.com/Knotplane/core.git`, that `origin/main` matches GitHub's
+current `main` SHA, and that the temporary App exposes only this private
+repository. It never writes `main`. It does not delete the disposable project because
+the operator may need its evidence after the run. When finished, disconnect
+the App in the disposable Knotplane console, uninstall and delete the
+temporary GitHub App, stop the registration process to close the tunnel, and
+remove the dedicated Compose project and temporary owner password. Do not
+retain the temporary App or its credentials for normal development.
+
+If the deployment drill reports that it could not close a Preview before
+disconnecting, it deliberately leaves the App connection intact and reports a
+failure. Do not disconnect or uninstall the App yet: manually confirm that the
+Draft PR is closed, every preview for that PR has a `closedAt` value in the
+disposable Control state, and no delayed GitHub delivery is still creating a
+preview. Only then disconnect the temporary App and remove its owned refs.

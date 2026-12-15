@@ -136,6 +136,15 @@ export class GitHub {
         closed_at INTEGER,
         PRIMARY KEY(connection_id, pull_number)
       );
+      CREATE TABLE IF NOT EXISTS github_preview_closures (
+        connection_id TEXT NOT NULL REFERENCES github_connections(id) ON DELETE CASCADE,
+        pull_number INTEGER NOT NULL,
+        closed_at INTEGER NOT NULL,
+        closed_updated_at INTEGER,
+        reopened_at INTEGER,
+        reopened_updated_at INTEGER,
+        PRIMARY KEY(connection_id, pull_number)
+      );
       CREATE INDEX IF NOT EXISTS github_deliveries_received ON github_deliveries(received_at);
       CREATE TABLE IF NOT EXISTS github_app_imports (
         change_id TEXT PRIMARY KEY REFERENCES changes(id) ON DELETE CASCADE,
@@ -168,6 +177,7 @@ export class GitHub {
     this.ensureColumn("github_connections", "watch_paths", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("github_previews", "head_updated_at", "INTEGER");
     this.ensureColumn("github_previews", "preview_change_id", "TEXT");
+    this.ensureColumn("github_preview_closures", "reopened_at", "INTEGER");
     this.ensureColumn("github_connections", "installation_id", "INTEGER");
     this.ensureColumn("github_app_imports", "settings_fingerprint", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("github_app_import_requests", "input_fingerprint", "TEXT NOT NULL DEFAULT ''");
@@ -433,6 +443,11 @@ export class GitHub {
       if (String(error).includes("UNIQUE")) return { duplicate: true };
       throw error;
     }
+    // GitHub Apps can receive events such as check_suite after a deployment.
+    // They are authenticated and deduplicated above, but cannot affect a
+    // service. Recording them as the connection's latest outcome would erase
+    // the SHA and Change that the preceding push or PR actually applied.
+    if (!statusEvent(envelope.event)) return { status: "ignored" };
     try {
       const outcome = this.handle(connection, envelope.event, envelope.payload);
       this.status(connection.id, envelope.event, outcome.status, outcome.sha ?? null, outcome.changeId ?? null, outcome.error ?? null);
@@ -525,19 +540,60 @@ export class GitHub {
       return { status: "ignored" };
     const previous = this.store.db.prepare("SELECT environment_id, closed_at, head_updated_at FROM github_previews WHERE connection_id = ? AND pull_number = ?")
       .get(connection.id, pullNumber) as { environment_id: string; closed_at: number | null; head_updated_at: number | null } | undefined;
+    const closure = this.store.db.prepare("SELECT closed_at, closed_updated_at, reopened_at, reopened_updated_at FROM github_preview_closures WHERE connection_id = ? AND pull_number = ?")
+      .get(connection.id, pullNumber) as { closed_at: number; closed_updated_at: number | null; reopened_at: number | null; reopened_updated_at: number | null } | undefined;
     const activePrevious = previous && this.activePreview(previous) ? previous : undefined;
     const updatedAt = isoTime(string(pull.updated_at));
+    // An initial `opened` and its normal `closed` delivery can legitimately
+    // share GitHub's second-precision timestamp. Reopened previews get their
+    // own durable ordering marker below, so only strictly older active rows
+    // are rejected here.
     if (activePrevious && updatedAt !== null && activePrevious.head_updated_at !== null && updatedAt < activePrevious.head_updated_at)
       return { status: "ignored" };
     if (action === "closed") {
+      // A newer reopen is authoritative. Equal timestamps are also retained
+      // as open because GitHub timestamps have second precision and there is
+      // no safe way to order two different deliveries within that second.
+      if (closure && closure.reopened_at !== null) {
+        if (closure.reopened_updated_at !== null && (updatedAt === null || updatedAt <= closure.reopened_updated_at))
+          return { status: "ignored" };
+        // Once a timestamped close exists, an un-timestamped reopen cannot
+        // establish an order for a later close. Keep that preview available
+        // until GitHub supplies an ordered reopen event.
+        if (closure.closed_updated_at !== null && closure.reopened_updated_at === null)
+          return { status: "ignored" };
+      }
+      if (closure && closure.reopened_at === null && closure.closed_updated_at !== null && (updatedAt === null || updatedAt <= closure.closed_updated_at))
+        return { status: "ignored" };
       if (activePrevious) {
         this.changes.close(activePrevious.environment_id);
         this.store.db.prepare("UPDATE github_previews SET closed_at = ? WHERE connection_id = ? AND pull_number = ?")
           .run(Date.now(), connection.id, pullNumber);
       }
+      this.store.db.prepare(`
+        INSERT INTO github_preview_closures(connection_id, pull_number, closed_at, closed_updated_at, reopened_at, reopened_updated_at)
+        VALUES (?, ?, ?, ?, NULL, NULL)
+        ON CONFLICT(connection_id, pull_number) DO UPDATE SET
+          closed_at = excluded.closed_at,
+          closed_updated_at = excluded.closed_updated_at,
+          reopened_at = NULL,
+          reopened_updated_at = NULL
+      `).run(connection.id, pullNumber, Date.now(), updatedAt);
       if (connection.installationId !== undefined) this.checks?.close(connection.id, pullNumber);
       return { status: "closed" };
     }
+    // A close may arrive before its opened delivery. Keep that tombstone even
+    // when no preview row exists, otherwise a delayed opened event creates an
+    // orphan preview. Only GitHub's later `reopened` event may clear it.
+    const currentlyClosed = (closure !== undefined && closure.reopened_at === null) || (closure === undefined && previous !== undefined && previous.closed_at !== null);
+    if (currentlyClosed) {
+      if (action !== "reopened") return { status: "ignored" };
+      if (closure && closure.closed_updated_at !== null && (updatedAt === null || updatedAt <= closure.closed_updated_at)) return { status: "ignored" };
+    }
+    // `opened` is never a later transition after a close/reopen sequence.
+    // Ignoring it prevents a delayed first-open delivery from updating the
+    // just-reopened preview a second time.
+    if (!currentlyClosed && closure && closure.reopened_at !== null && action === "opened") return { status: "ignored" };
     if (action === "synchronize" && previous && !activePrevious) return { status: "ignored" };
     const sha = string(head.sha);
     if (!sha || !shaPattern.test(sha)) return { status: "ignored" };
@@ -555,6 +611,16 @@ export class GitHub {
       VALUES (?, ?, ?, ?, ?, ?, NULL)
       ON CONFLICT(connection_id, pull_number) DO UPDATE SET environment_id = excluded.environment_id, head_sha = excluded.head_sha, preview_change_id = excluded.preview_change_id, head_updated_at = excluded.head_updated_at, closed_at = NULL
     `).run(connection.id, pullNumber, previewEnvironmentId(preview.environment), sha, preview.change.id, updatedAt);
+    // A reopened delivery may be the first event seen after upgrading from a
+    // database which already had an active preview. Persist its ordering
+    // marker too, so an older close cannot roll that preview back.
+    if (currentlyClosed || action === "reopened") {
+      this.store.db.prepare(`
+        INSERT INTO github_preview_closures(connection_id, pull_number, closed_at, closed_updated_at, reopened_at, reopened_updated_at)
+        VALUES (?, ?, ?, NULL, ?, ?)
+        ON CONFLICT(connection_id, pull_number) DO UPDATE SET reopened_at = excluded.reopened_at, reopened_updated_at = excluded.reopened_updated_at
+      `).run(connection.id, pullNumber, closure?.closed_at ?? previous?.closed_at ?? Date.now(), Date.now(), updatedAt);
+    }
     if (connection.installationId !== undefined) this.checks?.queue({
       connectionId: connection.id, pullNumber, sha, environmentId: previewEnvironmentId(preview.environment), changeId: preview.change.id,
       serviceName: service.name, installationId: connection.installationId, repositoryId: connection.repositoryId, repository: connection.repository,
@@ -640,6 +706,10 @@ export class GitHub {
     const columns = this.store.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
     if (!columns.some((item) => item.name === column)) this.store.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
+}
+
+function statusEvent(event: string): boolean {
+  return event === "push" || event === "pull_request";
 }
 
 function connectionInput(value: unknown, appConnection = false): GitConnectionInput {
