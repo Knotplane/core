@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Opt-in visual and interaction proof for the dashboard shell. It serves the
- * real public assets with a local metadata-only fixture. No Control store,
+ * built React assets with a local metadata-only fixture. No Control store,
  * Docker socket, user data, or network account is used.
  *
  * Run the current UI:
@@ -31,7 +31,7 @@ let chromium;
 try { ({ chromium } = createRequire(resolve(helperDirectory, "package.json"))("playwright")); }
 catch { throw new Error("playwright must be installed in KNOTPLANE_E2E_HELPER_DIR only."); }
 
-const publicDirectory = resolve(process.env.KNOTPLANE_DASHBOARD_APPEARANCE_PUBLIC_DIR || resolve(coreDirectory, "public"));
+const publicDirectory = resolve(process.env.KNOTPLANE_DASHBOARD_APPEARANCE_PUBLIC_DIR || resolve(coreDirectory, "dist/web"));
 const requestedOutputDirectory = process.env.KNOTPLANE_DASHBOARD_APPEARANCE_OUTPUT;
 const before = process.env.KNOTPLANE_DASHBOARD_APPEARANCE_BEFORE === "1";
 const serveOnly = process.env.KNOTPLANE_DASHBOARD_APPEARANCE_SERVE === "1";
@@ -51,7 +51,12 @@ function freePort() {
 }
 
 function contentType(pathname) {
-  return ({ ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".html": "text/html; charset=utf-8" })[extname(pathname)] || "application/octet-stream";
+  return ({ ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".html": "text/html; charset=utf-8", ".woff2": "font/woff2" })[extname(pathname)] || "application/octet-stream";
+}
+
+function spaRoute(pathname) {
+  return pathname === "/" || pathname === "/setup" || pathname === "/login" || pathname === "/canvas" ||
+    /^\/platform\/[^/]+$/.test(pathname) || pathname === "/github-app/callback" || pathname === "/github-app/installed";
 }
 
 function fixture(withFailure = true) {
@@ -95,7 +100,7 @@ async function createFixtureServer() {
     if (pathname === "/_fixture/failure") { withFailure = true; return json(response, { failure: true }); }
     if (pathname === "/_fixture/state-error") { stateFailure = true; return json(response, { stateFailure: true }); }
     if (pathname === "/_fixture/state-ok") { stateFailure = false; return json(response, { stateFailure: false }); }
-    const assetName = pathname === "/" ? "index.html" : pathname.slice(1);
+    const assetName = spaRoute(pathname) ? "index.html" : pathname.slice(1);
     const target = resolve(publicDirectory, assetName);
     if (!target.startsWith(`${publicDirectory}${sep}`) && target !== resolve(publicDirectory, "index.html")) return respond(response, 404);
     try { const asset = await readFile(target); response.writeHead(200, { "content-type": contentType(target), "cache-control": "no-store" }); response.end(asset); }
@@ -156,9 +161,24 @@ async function run() {
     browser = await chromium.launch({ headless: true, executablePath: process.env.KNOTPLANE_GITHUB_APP_E2E_EXECUTABLE });
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
     const page = await context.newPage();
-    await page.goto(origin, { waitUntil: "networkidle" });
+    await page.goto(`${origin}/canvas`, { waitUntil: "networkidle" });
     await expectVisible(page, "#dashboard-view", "dashboard");
     await expectVisible(page, ".kp-node", "canvas nodes");
+    if (!before) {
+      await page.goto(`${origin}/platform/runtime`, { waitUntil: "networkidle" });
+      await expectVisible(page, "#platform-drawer", "platform direct route drawer");
+      assert.equal(new URL(page.url()).pathname, "/platform/runtime", "platform direct route URL");
+      await page.goBack({ waitUntil: "networkidle" });
+      await expectVisible(page, ".kp-node", "canvas after browser back");
+      await page.locator("#platform-drawer").waitFor({ state: "hidden", timeout: 10_000 });
+      assert.equal(await page.locator("#platform-drawer").isVisible(), false, "platform drawer must close after browser back");
+      assert.equal(new URL(page.url()).pathname, "/canvas", "canvas browser-back URL");
+      await page.goForward({ waitUntil: "networkidle" });
+      await expectVisible(page, "#platform-drawer", "platform drawer after browser forward");
+      assert.equal(new URL(page.url()).pathname, "/platform/runtime", "platform browser-forward URL");
+    }
+    await page.goto(`${origin}/canvas`, { waitUntil: "networkidle" });
+    await expectVisible(page, ".kp-node", "canvas after direct-route return");
     if (before) {
       await page.screenshot({ path: resolve(outputDirectory, "appearance-before.png") });
       process.stdout.write(`Knotplane dashboard appearance before screenshot captured in ${outputDirectory}.\n`);
@@ -204,8 +224,7 @@ async function run() {
     await page.getByRole("button", { name: "production" }).click();
     await page.evaluate(() => fetch("/_fixture/clean"));
     await page.waitForTimeout(4_200);
-    assert.equal(await page.locator("#dashboard-notice").count(), expectNotice ? 1 : 0, "notice element must be retained by the redesigned shell");
-    if (expectNotice) assert.equal(await page.locator("#dashboard-notice").isVisible(), false, "healthy fixture must not display a notice");
+    assert.equal(await page.locator("#dashboard-notice").isVisible(), false, "healthy fixture must not display a notice");
     await page.screenshot({ path: resolve(outputDirectory, "appearance-clean.png") });
     await page.evaluate(() => fetch("/_fixture/failure"));
     await page.waitForTimeout(4_200);

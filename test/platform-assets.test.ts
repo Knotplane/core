@@ -1,70 +1,61 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-const publicDir = join(import.meta.dirname, "..", "public");
+const root = join(import.meta.dirname, "..");
 
-test("loads the Canvas operations panel as separate public assets", () => {
-  const html = readFileSync(join(publicDir, "index.html"), "utf8");
-  const script = readFileSync(join(publicDir, "platform.js"), "utf8");
-  const css = readFileSync(join(publicDir, "platform.css"), "utf8");
-  assert.match(html, /platform\.css/);
-  assert.match(html, /platform\.js/);
-  assert.match(script, /approvalRequired/);
-  assert.match(script, /data-p-open/);
+test("implements the Canvas operations panel as a React component", () => {
+  const component = readFileSync(join(root, "web", "Platform.tsx"), "utf8");
+  const css = readFileSync(join(root, "public", "platform.css"), "utf8");
+  assert.match(component, /export function Platform/);
+  assert.match(component, /approvalRequired/);
+  assert.match(component, /onTab/);
+  assert.match(component, /queues/, "Queue actions remain discoverable in the panel");
+  assert.match(component, /environmentId/, "uses the Canvas-selected environment through component props");
+  assert.match(component, /targetResourceId/, "Binding creation selects an exact resource");
+  assert.match(component, /Capabilityを発行しました/, "capability tokens are surfaced once");
   assert.match(
-    script,
-    /queues/,
-    "Queue actions remain discoverable in the panel",
-  );
-  assert.match(
-    script,
-    /knotplane:scope/,
-    "uses the Canvas-selected environment",
-  );
-  assert.match(
-    script,
-    /targetResourceId/,
-    "Binding creation selects an exact resource",
-  );
-  assert.match(
-    script,
-    /Capabilityを発行しました/,
-    "capability tokens are surfaced once",
-  );
-  assert.match(
-    script,
+    component,
     /Resource Groupが必要です/,
     "group-scoped resources guide an environment-default user to create a group",
   );
   assert.match(
-    script,
-    /f\.dataset\.pf === "group" && r\?\.id\) st\.groupId = r\.id/,
+    component,
+    /setGroupId\(result\.id\)/,
     "a newly created group becomes the active scope before a resource form can run",
   );
+  assert.match(component, /platformScope/, "the active Project, Environment, and Group form one reset scope");
+  assert.match(component, /setQueueId\(null\)/, "a scope switch clears the selected Queue");
+  assert.match(component, /setLeases\(\[\]\)/, "a scope switch clears outstanding Queue leases");
+  assert.match(component, /setApproval\(null\)/, "a scope switch clears pending approval state");
   assert.match(
-    script,
-    /st\.groupId = null/,
-    "a Canvas environment switch clears the former group's scope",
+    component,
+    /listRequests\.current\.clear\(\)/,
+    "a scope switch invalidates in-flight list cache",
+  );
+  assert.match(component, /publishDynamic/, "trusted session workers can publish a bounded dynamic site");
+  assert.match(component, /session-sandbox/, "Sandbox runs are available from a Session");
+  assert.match(component, /app-tools/, "named application tools are available in the operations panel");
+  assert.match(
+    component,
+    /targetAction/,
+    "application tools and bindings keep explicit operation allowlists",
+  );
+  assert.match(component, /timezone/, "Cron timezone is submitted from the panel");
+  assert.match(component, /minReplicas/, "scale min and max controls are submitted from the panel");
+  assert.match(component, /ai_propose/, "AI drafts are explicitly created as proposals");
+  assert.match(
+    component,
+    /artifacts\.includes\("index\.html"\)/,
+    "a generated Sandbox index can be previewed by explicit paths",
   );
   assert.match(
-    script,
-    /publishDynamic/,
-    "trusted session workers can publish a bounded dynamic site",
-  );
-  assert.match(script, /session-sandbox/, "Sandbox runs are available from a Session");
-  assert.match(script, /app-tools/, "named application tools are available in the operations panel");
-  assert.match(script, /data-p-tool-revoke/, "application tools can be revoked from the panel");
-  assert.match(script, /timezone: o\.timezone/, "Cron timezone is submitted from the panel");
-  assert.match(script, /minReplicas/, "scale min and max controls are submitted from the panel");
-  assert.match(script, /ai-proposal/, "AI drafts are explicitly created as proposals");
-  assert.match(script, /data-p-sandbox-preview/, "a generated Sandbox index can be previewed by explicit paths");
-  assert.match(
-    script,
-    /environment-actions/,
-    "the operations button is remounted after Canvas updates",
+    component,
+    /projectId.*environmentId/s,
+    "the operations drawer receives the Canvas-selected scope",
   );
   assert.match(css, /platform-drawer/);
   assert.match(css, /max-width: 680px/);
+  assert.equal(existsSync(join(root, "public", "platform.js")), false, "legacy platform script is retired");
 });

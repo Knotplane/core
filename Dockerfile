@@ -1,9 +1,19 @@
+FROM node:24.15.0-bookworm-slim AS web-build
+
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY public ./public
+COPY web ./web
+COPY vite.config.ts ./
+RUN npm run build:web
+
 FROM node:24.15.0-bookworm-slim AS runtime
 
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY public ./public
+COPY --from=web-build /app/dist ./dist
 COPY src ./src
 
 ENV NODE_ENV=production

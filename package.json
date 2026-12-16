@@ -4,10 +4,16 @@
   "version": "0.0.1",
   "type": "module",
   "scripts": {
+    "prestart": "npm run build:web",
     "start": "node src/control/main.ts",
+    "dev:web": "vite --config vite.config.ts",
+    "build:web": "vite build --config vite.config.ts",
+    "preview:web": "vite preview --config vite.config.ts",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "agent": "node src/agent/main.ts",
     "test": "node --test --experimental-strip-types test/*.test.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "npm run typecheck:server && npm run typecheck:web",
+    "typecheck:server": "tsc --noEmit",
     "test:e2e:platform": "node test/e2e/platform.mjs",
     "test:e2e:mail-provider": "node test/e2e/mail-provider.mjs",
     "test:e2e:ethereal": "node test/e2e/ethereal.mjs"
@@ -15,11 +21,18 @@
   "dependencies": {
     "@hono/node-server": "^2.1.11",
     "@simplewebauthn/server": "14.2.0",
-    "hono": "^4.10.4"
+    "@tanstack/react-router": "^1.171.0",
+    "hono": "^4.10.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "^24.10.13",
-    "typescript": "^5.9.3"
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.4"
   },
   "workspaces": [
     "packages/*"

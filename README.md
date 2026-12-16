@@ -9,6 +9,17 @@ Knotplane は、1台の Docker ホスト上で小規模な Web
 
 ## 起動と初期設定
 
+管理画面は React と TanStack Router で実装しています。`npm start` は起動前に `dist/web` を生成し、Controlがその静的成果物を配信します。開発用依存が入ったcheckoutでは、次だけで初回起動まで完了します。
+
+```bash
+npm ci
+npm start
+```
+
+画面を編集する時は、1つ目のターミナルで `npm start`、2つ目で `npm run dev:web` を実行します。Viteの開発サーバーは `/api` を `http://127.0.0.1:4310` へproxyします。異なるControl URLを使う場合は `KNOTPLANE_CONTROL_URL` を設定してください。
+
+Dockerの`control`イメージはビルド段階で`dist/web`を生成し、実行時には開発用依存を含めずに`node src/control/main.ts`を起動します。ホスト上でも同じ最小実行環境を作る場合は、開発用依存を入れた状態で`npm run build:web`を実行してから`npm ci --omit=dev`を実行し、`node src/control/main.ts`で起動します。`npm start`は開発用依存を必要とします。
+
 Docker Desktop（または Docker Engine）を起動してから、`core`
 ディレクトリで実行します。管理画面はブラウザから `http://localhost:4310`、アプリ公開用
 ingress は HTTP `127.0.0.1:8080` / HTTPS `127.0.0.1:8443`
@@ -303,6 +314,24 @@ npm test
 npm run typecheck
 docker compose config
 ```
+
+ブラウザの画面回帰テストは明示的に有効化します。ヘルパーディレクトリはリポジトリ外に置き、各テストに対応する`playwright`パッケージと実行可能なブラウザを用意します。下記はローカルfixtureだけを使う9件の画面テストです。GitHub Appの通信もテスト用応答に置き換えます。
+
+```bash
+npm run build:web
+KNOTPLANE_E2E=1 \
+KNOTPLANE_E2E_HELPER_DIR=/absolute/path/to/playwright-helper \
+KNOTPLANE_GITHUB_APP_E2E_HELPER_DIR=/absolute/path/to/playwright-helper \
+KNOTPLANE_PASSKEY_E2E_HELPER_DIR=/absolute/path/to/playwright-helper \
+sh -c '
+  for scenario in passkey github-app github-import github-watch shared-variables selective-sync platform-react-state dashboard-appearance console-journey; do
+    flag=$(printf "%s" "$scenario" | tr "[:lower:]-" "[:upper:]_")
+    env "KNOTPLANE_E2E_$flag=1" node "test/e2e/$scenario.mjs" || exit $?
+  done
+'
+```
+
+個別に実行する場合も、対象に対応する`KNOTPLANE_E2E_<SCENARIO>=1`を設定します。テストは初期設定用の捨てデータ、localhost、fixtureだけを使用し、外部GitHubやDockerの実サービスを変更しません。
 
 実 Docker を触る P0A–P0C スモークテストは opt-in です。新規の、捨ててもよい
 Compose プロジェクトだけで実行してください。テストはデータを削除しません。初回は

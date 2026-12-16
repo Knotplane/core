@@ -1,35 +1,111 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import test from "node:test";
+import { alertDetail, collectAlerts } from "../web/activity-model.ts";
 
-const publicDir = join(import.meta.dirname, "..", "public");
+const environmentId = "env-production";
+const checkout = {
+  id: "service-checkout",
+  environmentId,
+  name: "checkout",
+  kind: "web",
+  state: "failed",
+  lastError: "Health check did not become ready",
+};
+const primary = {
+  id: "resource-primary",
+  environmentId,
+  name: "primary",
+  type: "postgresql",
+  state: "running",
+};
 
-test("dashboard renders an actionable, dismissible notice banner without inventing historical alerts", () => {
-  const html = readFileSync(join(publicDir, "index.html"), "utf8");
-  const script = readFileSync(join(publicDir, "app.js"), "utf8");
-  assert.match(html, /id="dashboard-notice"/);
-  assert.match(html, /data-testid="dashboard-notice-open-alerts"/);
-  assert.match(html, /data-testid="dashboard-notice-dismiss"/);
-  assert.match(script, /function currentNotice\(\)/);
-  assert.match(script, /currentAlerts\(\)\[0\]/, "the banner is limited to unresolved current alerts");
-  assert.match(script, /state\.noticeDismissedKey = notice\.key/, "dismissal is scoped to the exact notice");
-  assert.match(script, /\$\{alert\.key\}:\$\{alert\.detail\}/, "a changed error detail is a new notice");
-  assert.match(script, /state\.noticeWasClear = true/, "a resolved issue allows a later recurrence to be shown");
-  assert.match(script, /openAlertsFromNotice/, "the banner keeps a path to the detailed alert list");
-  assert.match(script, /closeAlerts\(true\)/, "Escape closes alerts and restores the trigger focus");
-  assert.match(script, /通知、要確認 \$\{alerts\.length\} 件/, "notification controls receive a count-aware accessible name");
-  assert.match(script, /renderAlerts\(\); renderNotice\(\); connection\(false/, "a failed refresh updates both the banner and notification controls");
-  assert.match(script, /target \? `<button class="alert-row"/, "only alerts with a current Canvas target become buttons");
-  assert.match(script, /<div class="alert-row alert-static" role="note">/, "system-only notices are non-interactive notes");
+function alertInput(overrides: Record<string, unknown> = {}) {
+  return {
+    data: { agentOnline: true, changes: [], backups: [], ...overrides },
+    services: [checkout],
+    resources: [primary],
+    environmentId,
+  };
+}
+
+test("alerts combine current service failures with an actionable target", () => {
+  const alerts = collectAlerts(alertInput());
+  assert.deepEqual(
+    alerts.map((alert) => alert.key),
+    ["service:service-checkout"],
+  );
+  assert.equal(alerts[0]?.item, checkout);
+  assert.match(alerts[0]?.detail ?? "", /Health check/);
 });
 
-test("activity uses SVG marks and readable relative timestamps with an exact time tooltip", () => {
-  const script = readFileSync(join(publicDir, "app.js"), "utf8");
-  assert.match(script, /function relativeTime\(value\)/);
-  assert.match(script, /activity-mark[^]*?<svg viewBox=/);
-  assert.match(script, /const resultTone = \(value, current = false\) =>/, "activity assigns an explicit result category");
-  assert.match(script, /resultTone\(service\.state \|\| service\.desired, true\)/, "a running service is shown as healthy while a running event stays in progress");
-  assert.match(script, /result-\$\{esc\(record\.result \|\| "neutral"\)\}/, "activity rows expose the result category for styling");
-  assert.match(script, /title="\$\{esc\(timestamp\(record\.at\)\)\}"/);
+test("alert detail makes a pre-deploy failure useful without changing other errors", () => {
+  assert.match(alertDetail("pre-deploy command did not complete safely"), /Pre-deploy command/);
+  assert.equal(alertDetail("Health check did not become ready"), "Health check did not become ready");
+});
+
+test("system sync failure is the first notification for its environment", () => {
+  const alerts = collectAlerts({
+    ...alertInput(),
+    syncError: "Control state fixture temporarily unavailable",
+  });
+  assert.equal(alerts[0]?.key, `sync:${environmentId}`);
+  assert.equal(alerts[0]?.system, true);
+  assert.equal(alerts[1]?.key, "service:service-checkout");
+});
+
+test("a failed backup is cleared after a later successful backup for the same resource", () => {
+  const alerts = collectAlerts(
+    alertInput({
+      backups: [
+        {
+          id: "backup-failed",
+          environmentId,
+          kind: "backup",
+          resourceId: primary.id,
+          status: "failed",
+          createdAt: 100,
+        },
+        {
+          id: "backup-recovered",
+          environmentId,
+          kind: "backup",
+          resourceId: primary.id,
+          status: "succeeded",
+          createdAt: 200,
+        },
+      ],
+    }),
+  );
+  assert.equal(
+    alerts.some((alert) => alert.key === "backup:backup-failed"),
+    false,
+  );
+});
+
+test("a failed change is scoped to the selected environment and selects its failing service", () => {
+  const alerts = collectAlerts(
+    alertInput({
+      changes: [
+        {
+          id: "change-failed",
+          environmentId,
+          status: "partially_failed",
+          items: [{ name: "checkout", error: "pre-deploy command did not complete safely" }],
+        },
+        {
+          id: "change-other-environment",
+          environmentId: "env-staging",
+          status: "partially_failed",
+          items: [{ name: "checkout", error: "should not leak" }],
+        },
+      ],
+    }),
+  );
+  const change = alerts.find((alert) => alert.key === "change:change-failed");
+  assert.equal(change?.item, checkout);
+  assert.match(change?.detail ?? "", /Pre-deploy command/);
+  assert.equal(
+    alerts.some((alert) => alert.key === "change:change-other-environment"),
+    false,
+  );
 });

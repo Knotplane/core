@@ -1,0 +1,398 @@
+import {
+  StrictMode,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { createRoot } from "react-dom/client";
+import {
+  Link,
+  Navigate,
+  Outlet,
+  RouterProvider,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  redirect,
+  useMatch,
+  useNavigate,
+} from "@tanstack/react-router";
+import "../public/styles.css";
+import "../public/canvas.css";
+import "../public/platform.css";
+import "../public/passkey.css";
+import "../public/github-app.css";
+import "./auth.css";
+import { GitHubReturn, PasskeyLogin } from "./Account";
+import { api, setAuthenticationFailureHandler } from "./api";
+import { Dashboard } from "./Dashboard";
+
+type Session = {
+  initialized: boolean;
+  authenticated: boolean;
+  passkeysAvailable: boolean;
+};
+
+type SessionContextValue = {
+  session: Session;
+  afterSetup: boolean;
+  clearAfterSetup: () => void;
+  refresh: () => Promise<void>;
+  setupCompleted: () => Promise<void>;
+};
+
+const SessionContext = createContext<SessionContextValue | null>(null);
+const platformTabs = new Set(["overview", "data", "automation", "runtime", "recovery", "scale"]);
+
+function useSession() {
+  const value = useContext(SessionContext);
+  if (!value) throw new Error("Session context is unavailable");
+  return value;
+}
+
+function Header() {
+  return (
+    <header className="topbar">
+      <Link className="brand" to="/" aria-label="Knotplane home">
+        <i>K</i> knotplane
+      </Link>
+    </header>
+  );
+}
+
+function SessionFailure({ retry }: { retry: () => Promise<void> }) {
+  const [retrying, setRetrying] = useState(false);
+
+  return (
+    <main className="auth-view">
+      <p className="kicker">KNOTPLANE CONTROL</p>
+      <h1>Controlに接続できません</h1>
+      <p>ネットワークまたはControlの起動状態を確認して、もう一度試してください。</p>
+      <button
+        className="button primary"
+        type="button"
+        disabled={retrying}
+        onClick={() => {
+          setRetrying(true);
+          void retry().finally(() => setRetrying(false));
+        }}
+      >
+        {retrying ? "再接続中…" : "再試行"}
+      </button>
+    </main>
+  );
+}
+
+function RootLayout() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [afterSetup, setAfterSetup] = useState(false);
+  const request = useRef(0);
+  const controller = useRef<AbortController | null>(null);
+
+  const refresh = useCallback(async () => {
+    const current = ++request.current;
+    controller.current?.abort();
+    const nextController = new AbortController();
+    controller.current = nextController;
+
+    try {
+      const next = await api<Session>("session", { signal: nextController.signal });
+      if (current !== request.current) return;
+      setSession(next);
+      setFailed(false);
+    } catch (error) {
+      if (current !== request.current || (error instanceof DOMException && error.name === "AbortError")) {
+        return;
+      }
+      setFailed(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    setAuthenticationFailureHandler(() => void refresh());
+    return () => {
+      controller.current?.abort();
+      setAuthenticationFailureHandler(null);
+    };
+  }, [refresh]);
+
+  if (failed && !session) return <SessionFailure retry={refresh} />;
+  if (!session) return <main className="auth-view" aria-busy="true" />;
+
+  return (
+    <SessionContext.Provider
+      value={{
+        session,
+        afterSetup,
+        clearAfterSetup: () => setAfterSetup(false),
+        refresh,
+        setupCompleted: async () => {
+          setAfterSetup(true);
+          await refresh();
+        },
+      }}
+    >
+      <Outlet />
+    </SessionContext.Provider>
+  );
+}
+
+function SetupPage() {
+  const { session, setupCompleted } = useSession();
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  if (session.initialized) {
+    return <Navigate to={session.authenticated ? "/canvas" : "/login"} replace />;
+  }
+
+  return (
+    <>
+      <Header />
+      <main>
+        <section id="setup-view" className="auth-view">
+          <p className="kicker">WELCOME TO KNOTPLANE</p>
+          <h1>
+            最初のデプロイを
+            <br />
+            始めよう。
+          </h1>
+          <p>このマシンでサービス、データ、環境を安全に管理します。</p>
+          <form
+            id="setup-form"
+            className="auth-card"
+            data-testid="setup-form"
+            onSubmit={async (event) => {
+              event.preventDefault();
+              const form = new FormData(event.currentTarget);
+              setBusy(true);
+              setMessage("");
+              try {
+                await api("setup", {
+                  body: { token: form.get("token"), password: form.get("password") },
+                });
+                await setupCompleted();
+              } catch (error) {
+                setMessage(error instanceof Error ? error.message : "セットアップに失敗しました");
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <h2>管理者を登録</h2>
+            <label>
+              セットアップトークン
+              <input name="token" type="password" autoComplete="one-time-code" required />
+            </label>
+            <label>
+              管理者パスワード
+              <input
+                name="password"
+                type="password"
+                minLength={12}
+                autoComplete="new-password"
+                required
+              />
+            </label>
+            <button className="button primary" disabled={busy}>
+              {busy ? "設定中…" : "はじめる"}
+            </button>
+            <output aria-live="polite">{message}</output>
+          </form>
+        </section>
+      </main>
+    </>
+  );
+}
+
+function LoginPanel() {
+  const { session, refresh } = useSession();
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  if (!session.initialized) return <Navigate to="/setup" replace />;
+  if (session.authenticated) return <Navigate to="/canvas" replace />;
+
+  return (
+    <>
+      <Header />
+      <main>
+        <section id="login-view" className="auth-view">
+          <p className="kicker">KNOTPLANE CONTROL</p>
+          <h1>Knotplane にログイン</h1>
+          <p>パスキーまたはパスワードで、安全にControlを開きます。</p>
+          <form
+            id="login-form"
+            className="auth-card"
+            data-testid="login-form"
+            onSubmit={async (event) => {
+              event.preventDefault();
+              const form = new FormData(event.currentTarget);
+              setBusy(true);
+              setMessage("");
+              try {
+                await api("login", { body: { password: form.get("password") } });
+                await refresh();
+              } catch (error) {
+                setMessage(error instanceof Error ? error.message : "ログインに失敗しました");
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <h2>ログイン</h2>
+            {session.passkeysAvailable ? <PasskeyLogin onSuccess={() => void refresh()} /> : null}
+            <label>
+              パスワード
+              <input
+                id="login-password"
+                name="password"
+                type="password"
+                autoComplete="current-password"
+                required
+              />
+            </label>
+            <button className="button primary" disabled={busy}>
+              {busy ? "ログイン中…" : "パスワードでログイン"}
+            </button>
+            <output aria-live="polite">{message}</output>
+          </form>
+        </section>
+      </main>
+    </>
+  );
+}
+
+function LandingPage() {
+  const { session } = useSession();
+  return <Navigate to={!session.initialized ? "/setup" : session.authenticated ? "/canvas" : "/login"} replace />;
+}
+
+function CallbackPage() {
+  const { session } = useSession();
+  const navigate = useNavigate();
+  const finishGitHubReturn = useCallback(
+    (_message: string) => {
+      void navigate({ to: "/canvas", replace: true });
+    },
+    [navigate],
+  );
+
+  if (!session.initialized) return <Navigate to="/setup" replace />;
+
+  return (
+    <>
+      <GitHubReturn authenticated={session.authenticated} onDone={finishGitHubReturn} />
+      {!session.authenticated ? <LoginPanel /> : null}
+    </>
+  );
+}
+
+function AuthenticatedLayout() {
+  const { session, afterSetup, clearAfterSetup, refresh } = useSession();
+  const navigate = useNavigate();
+  const platformMatch = useMatch({
+    from: "/authenticated/platform/$tab",
+    shouldThrow: false,
+    select: (match) => match.params.tab,
+  });
+  const platformTab = platformMatch && platformTabs.has(platformMatch) ? platformMatch : null;
+
+  const logout = useCallback(async () => {
+    await api("logout", { method: "POST", body: {} });
+    clearAfterSetup();
+    await refresh();
+    void navigate({ to: "/login" });
+  }, [clearAfterSetup, navigate, refresh]);
+
+  const navigatePlatform = useCallback(
+    (tab: string | null) => {
+      if (tab && platformTabs.has(tab)) {
+        void navigate({ to: "/platform/$tab", params: { tab } });
+      } else {
+        void navigate({ to: "/canvas" });
+      }
+    },
+    [navigate],
+  );
+
+  if (!session.authenticated) return <Navigate to="/login" replace />;
+
+  return (
+    <>
+      <Dashboard
+        afterSetup={afterSetup}
+        onLogout={logout}
+        platformTab={platformTab}
+        navigatePlatform={navigatePlatform}
+      />
+      <Outlet />
+    </>
+  );
+}
+
+function NotFoundPage() {
+  return (
+    <main className="auth-view">
+      <p className="kicker">404</p>
+      <h1>ページが見つかりません</h1>
+      <Link className="button primary" to="/">
+        Controlへ戻る
+      </Link>
+    </main>
+  );
+}
+
+const rootRoute = createRootRoute({ component: RootLayout, notFoundComponent: NotFoundPage });
+const landingRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: LandingPage });
+const setupRoute = createRoute({ getParentRoute: () => rootRoute, path: "/setup", component: SetupPage });
+const loginRoute = createRoute({ getParentRoute: () => rootRoute, path: "/login", component: LoginPanel });
+const githubCallbackRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/github-app/callback",
+  component: CallbackPage,
+});
+const githubInstalledRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/github-app/installed",
+  component: CallbackPage,
+});
+const authenticatedRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  id: "authenticated",
+  component: AuthenticatedLayout,
+});
+const canvasRoute = createRoute({ getParentRoute: () => authenticatedRoute, path: "/canvas" });
+const platformRoute = createRoute({
+  getParentRoute: () => authenticatedRoute,
+  path: "/platform/$tab",
+  beforeLoad: ({ params }) => {
+    if (!platformTabs.has(params.tab)) throw redirect({ to: "/canvas" });
+  },
+});
+const routeTree = rootRoute.addChildren([
+  landingRoute,
+  setupRoute,
+  loginRoute,
+  githubCallbackRoute,
+  githubInstalledRoute,
+  authenticatedRoute.addChildren([canvasRoute, platformRoute]),
+]);
+const router = createRouter({ routeTree, defaultPreload: "intent" });
+
+declare module "@tanstack/react-router" {
+  interface Register {
+    router: typeof router;
+  }
+}
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <RouterProvider router={router} />
+  </StrictMode>,
+);

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { extname, join, relative, resolve, sep } from "node:path";
 import {
   expirePasskeyChallengeCookie,
   expireSessionCookie,
@@ -184,6 +184,38 @@ async function asset(
   }
 }
 
+const assetContentTypes: Record<string, string> = {
+  ".css": "text/css; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+};
+
+async function staticAsset(publicDir: string, path: string): Promise<Response | null> {
+  const base = resolve(publicDir);
+  const target = resolve(base, path.replace(/^\/+/, ""));
+  if (relative(base, target).startsWith(`..${sep}`) || relative(base, target) === "..") return null;
+  // The production Vite build intentionally omits source maps. Do not make a
+  // stale map from a previous build public if one happens to be on disk.
+  if (extname(target) === ".map") return null;
+  try {
+    return new Response(await readFile(target), {
+      headers: {
+        "content-type": assetContentTypes[extname(target)] ?? "application/octet-stream",
+        "cache-control": "no-store",
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
+function spaRoute(path: string) {
+  return path === "/" || path === "/setup" || path === "/login" || path === "/canvas" ||
+    /^\/platform\/[^/]+$/.test(path) || path === "/github-app/callback" || path === "/github-app/installed";
+}
+
 export function createApp(dependencies: AppDependencies): Hono {
   const {
     store,
@@ -204,30 +236,6 @@ export function createApp(dependencies: AppDependencies): Hono {
   const passkeys = dependencies.passkeys ?? null;
   const app = new Hono();
 
-  app.get(
-    "/",
-    () => asset(publicDir, "index.html", "text/html; charset=utf-8"),
-  );
-  app.get("/passkey.js", () => asset(publicDir, "passkey.js", "text/javascript; charset=utf-8"));
-  app.get("/passkey.css", () => asset(publicDir, "passkey.css", "text/css; charset=utf-8"));
-  app.get(
-    "/app.js",
-    () => asset(publicDir, "app.js", "text/javascript; charset=utf-8"),
-  );
-  app.get(
-    "/styles.css",
-    () => asset(publicDir, "styles.css", "text/css; charset=utf-8"),
-  );
-  app.get(
-    "/canvas.js",
-    () => asset(publicDir, "canvas.js", "text/javascript; charset=utf-8"),
-  );
-  app.get(
-    "/canvas.css",
-    () => asset(publicDir, "canvas.css", "text/css; charset=utf-8"),
-  );
-  app.get("/platform.js", () => asset(publicDir, "platform.js", "text/javascript; charset=utf-8"));
-  app.get("/platform.css", () => asset(publicDir, "platform.css", "text/css; charset=utf-8"));
   const githubAppLanding = async () => {
     const response = await asset(publicDir, "index.html", "text/html; charset=utf-8");
     response.headers.set("cache-control", "no-store");
@@ -236,8 +244,6 @@ export function createApp(dependencies: AppDependencies): Hono {
   };
   app.get("/github-app/callback", githubAppLanding);
   app.get("/github-app/installed", githubAppLanding);
-  app.get("/github-app.js", () => asset(publicDir, "github-app.js", "text/javascript; charset=utf-8"));
-  app.get("/github-app.css", () => asset(publicDir, "github-app.css", "text/css; charset=utf-8"));
 
   app.get("/api/v1/session", (context) =>
     context.json({
@@ -1047,6 +1053,16 @@ export function createApp(dependencies: AppDependencies): Hono {
         updatedAt: Number(resourceOperation.updated_at),
       })
       : error("Operation not found", 404);
+  });
+  app.get("/*", async (context) => {
+    const requested = context.req.path;
+    const directAsset = await staticAsset(publicDir, requested);
+    if (directAsset) return directAsset;
+    if (requested.startsWith("/api/") || requested.startsWith("/assets/") || extname(requested)) return error("Not found", 404);
+    if (!spaRoute(requested)) return error("Not found", 404);
+    const response = await asset(publicDir, "index.html", "text/html; charset=utf-8");
+    response.headers.set("cache-control", "no-store");
+    return response;
   });
   app.notFound(() => error("Not found", 404));
   return app;

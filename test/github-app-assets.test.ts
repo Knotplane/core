@@ -1,54 +1,61 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-const publicDir = join(import.meta.dirname, "..", "public");
+const root = join(import.meta.dirname, "..");
 
 test("GitHub App UI exposes safe onboarding, callback completion, service connection, and repository import controls", () => {
-  const html = readFileSync(join(publicDir, "index.html"), "utf8");
-  const app = readFileSync(join(publicDir, "app.js"), "utf8");
-  const script = readFileSync(join(publicDir, "github-app.js"), "utf8");
-  const css = readFileSync(join(publicDir, "github-app.css"), "utf8");
-  assert.match(html, /github-app\.css/);
-  assert.match(html, /github-app\.js/);
-  assert.match(html, /data-testid="github-app-open"/);
-  assert.match(app, /KnotplaneGitHubApp\?\.openOnboarding/);
-  assert.match(app, /KnotplaneGitHubApp\?\.openSettings/);
-  assert.match(app, /KnotplaneGitHubApp\?\.openConnection/);
-  assert.match(app, /KnotplaneGitHubApp\?\.openImport/);
-  assert.match(script, /\/manifest/);
-  assert.match(script, /\/configure/);
-  assert.match(script, /\/callback/);
-  assert.match(script, /\/connections/);
-  assert.match(script, /\/import/);
-  assert.match(script, /history\.replaceState/);
-  assert.match(script, /validManifestAction/);
-  assert.match(script, /hostname === "github\.com"/);
-  assert.match(script, /data-testid="github-app-manifest-form"/);
-  assert.match(script, /data-testid="github-app-manifest-submit"/);
-  assert.match(script, /data-testid="github-app-manual-form"/);
-  assert.match(script, /data-testid="github-app-manual-submit"/);
-  assert.match(script, /data-testid="github-app-connection-form"/);
-  assert.match(script, /data-testid="github-app-connection-submit"/);
-  assert.match(script, /data-testid="github-app-import-search"/);
-  assert.match(script, /data-testid="github-app-import-repository"/);
-  assert.match(script, /data-testid="github-app-import-form"/);
-  assert.match(script, /data-testid="github-app-import-submit"/);
-  assert.match(script, /environmentId: scope\.environmentId/);
-  assert.match(script, /Number\.isSafeInteger\(repository\.installationId\)/);
-  assert.match(script, /\^\[A-Za-z0-9\]\[A-Za-z0-9\._\/-\]\{0,127\}\$/);
-  assert.match(script, /form\.dataset\.importIdempotencyKey \|\|= crypto\.randomUUID/);
-  assert.match(script, /data-testid="github-app-import-permissions"/);
-  assert.match(script, /data-testid="github-app-import-retry"/);
-  assert.match(script, /data-testid="github-app-import-output"/);
-  assert.match(script, /data-testid="github-app-import-back"/);
-  assert.match(script, /data-testid="github-app-import-manual"/);
-  assert.match(script, /const matching = source \? repos\.filter/);
-  assert.match(script, /data-testid="github-app-permissions"/);
-  assert.doesNotMatch(script, /<button class="github-app-primary"/);
-  assert.match(script, /data-testid="github-app-disconnect-confirm"/);
-  assert.doesNotMatch(script, /localStorage|sessionStorage/);
+  const component = readFileSync(join(root, "web", "Account.tsx"), "utf8");
+  const css = readFileSync(join(root, "public", "github-app.css"), "utf8");
+  assert.match(component, /github-app-open/);
+  for (const endpoint of [
+    "\/github-app\/manifest",
+    "\/github-app\/configure",
+    "\/github-app\/callback",
+    "\/github-app\/repositories",
+    "\/github-app\/import",
+  ])
+    assert.match(component, new RegExp(endpoint));
+  assert.match(component, /history\.replaceState/);
+  assert.match(component, /github-app-callback-retry/, "a failed callback must offer an explicit retry");
+  assert.match(component, /github-app-callback-cancel/, "a failed callback must offer a credential-discarding exit");
+  assert.match(component, /pendingGitHubCallbackState/, "callback retries must be bounded by explicit state");
+  assert.doesNotMatch(
+    component,
+    /completeGitHubCallback\(\)[\s\S]{0,500}\[props\]/,
+    "the Account shell must not re-submit a pending callback when dashboard props change",
+  );
+  assert.match(
+    component,
+    /validManifestAction/,
+    "untrusted manifest actions must be checked before navigation",
+  );
+  assert.match(component, /url\.protocol === "https:"/, "manifest navigation must require HTTPS");
+  assert.match(component, /url\.hostname === "github\.com"/, "manifest navigation must require GitHub");
+  assert.match(
+    component,
+    /settings\\\/apps\\\/new\|\\\/organizations\\\//,
+    "manifest navigation must remain restricted to GitHub's App creation endpoints",
+  );
+  for (const id of [
+    "github-app-manifest-form",
+    "github-app-manual-form",
+    "github-app-import-search",
+    "github-app-import-repository",
+    "github-app-import-form",
+    "github-app-import-submit",
+    "github-app-disconnect",
+    "github-app-disconnect-confirm",
+  ])
+    assert.match(component, new RegExp(`data-testid="${id}"`));
+  assert.doesNotMatch(component, /localStorage|sessionStorage/);
+  assert.match(component, /pushの自動デプロイとPR Previewは止まります/);
+  assert.equal(
+    existsSync(join(root, "public", "github-app.js")),
+    false,
+    "legacy GitHub App wrapper is retired",
+  );
   assert.match(css, /\.github-app-dialog/);
   assert.match(css, /\.github-app-repo/);
   assert.match(css, /\.github-app-import-repository/);

@@ -1,0 +1,172 @@
+/* Keep the account journey visually separate from the dense operations canvas. */
+#setup-view.auth-view,
+#login-view.auth-view {
+  align-content: center;
+  box-sizing: border-box;
+  color: var(--kp-fg, #f3f4f6);
+  display: grid;
+  grid-auto-rows: min-content;
+  justify-items: start;
+  margin: 0 auto;
+  max-width: 516px;
+  min-height: 100dvh;
+  padding: clamp(32px, 7vh, 88px) clamp(20px, 5vw, 48px);
+  width: 100%;
+}
+
+#setup-view .kicker,
+#login-view .kicker {
+  color: var(--kp-muted, #8d929e);
+  font-size: 10px;
+  letter-spacing: 0.13em;
+  margin: 0 0 12px;
+}
+
+#setup-view h1,
+#login-view h1 {
+  color: var(--kp-fg, #f3f4f6);
+  font-size: clamp(30px, 5vw, 48px);
+  font-weight: 680;
+  letter-spacing: -0.055em;
+  line-height: 1.06;
+  margin: 0;
+  max-width: 15ch;
+}
+
+#setup-view > p:not(.kicker),
+#login-view > p:not(.kicker) {
+  color: var(--kp-secondary, #a1a5ae);
+  font-size: 13px;
+  line-height: 1.65;
+  margin: 14px 0 28px;
+  max-width: 440px;
+}
+
+#setup-view .auth-card,
+#login-view .auth-card {
+  background: var(--kp-panel, #141518);
+  border: 1px solid var(--kp-line, #2c2e34);
+  border-radius: 12px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.32);
+  box-sizing: border-box;
+  color: var(--kp-fg, #f3f4f6);
+  gap: 14px;
+  margin: 0;
+  max-width: 420px;
+  padding: 24px;
+  width: 100%;
+}
+
+#setup-view .auth-card h2,
+#login-view .auth-card h2 {
+  color: var(--kp-fg, #f3f4f6);
+  font-size: 16px;
+  letter-spacing: -0.02em;
+  margin: 0 0 2px;
+}
+
+#setup-view .auth-card label,
+#login-view .auth-card label {
+  color: var(--kp-secondary, #a1a5ae);
+  display: grid;
+  font-size: 11px;
+  font-weight: 650;
+  gap: 7px;
+}
+
+#setup-view .auth-card input,
+#login-view .auth-card input {
+  background: var(--kp-base, #0d0e11);
+  border: 1px solid var(--kp-line, #2c2e34);
+  border-radius: 7px;
+  box-sizing: border-box;
+  color: var(--kp-fg, #f3f4f6);
+  min-height: 42px;
+  padding: 9px 11px;
+}
+
+#setup-view .auth-card input:focus,
+#login-view .auth-card input:focus {
+  border-color: var(--kp-info, #83b4fa);
+  box-shadow: 0 0 0 3px rgba(131, 180, 250, 0.14);
+  outline: 0;
+}
+
+#setup-view .auth-card .button.primary,
+#login-view .auth-card .button.primary {
+  background: #f3f4f6;
+  border: 1px solid #f3f4f6;
+  color: #151619;
+  font-size: 12px;
+  min-height: 42px;
+}
+
+#setup-view .auth-card .button.primary:hover,
+#login-view .auth-card .button.primary:hover {
+  background: #fff;
+  border-color: #fff;
+}
+
+#setup-view .auth-card output,
+#login-view .auth-card output {
+  color: #ffb0b3;
+  font-size: 11px;
+  line-height: 1.45;
+  min-height: 17px;
+}
+
+#login-view.auth-view {
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+}
+
+#login-view > p:not(.kicker) {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+#login-view .auth-card {
+  text-align: left;
+}
+
+#login-view .passkey-login-button {
+  font-size: 12px;
+  gap: 8px;
+  min-height: 43px;
+  width: 100%;
+}
+
+#login-view .passkey-separator {
+  margin: 1px 0 0;
+}
+
+#login-view .passkey-help {
+  text-align: center;
+}
+
+#setup-view .auth-card input:focus-visible,
+#login-view .auth-card input:focus-visible,
+#setup-view .auth-card .button:focus-visible,
+#login-view .auth-card .button:focus-visible {
+  outline: 2px solid var(--kp-info, #83b4fa);
+  outline-offset: 2px;
+}
+
+@media (max-width: 420px) {
+  #setup-view.auth-view,
+  #login-view.auth-view {
+    padding: 32px 16px;
+  }
+
+  #setup-view h1,
+  #login-view h1 {
+    font-size: clamp(28px, 9vw, 34px);
+  }
+
+  #setup-view .auth-card,
+  #login-view .auth-card {
+    border-radius: 10px;
+    padding: 20px;
+  }
+}

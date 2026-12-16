@@ -53,7 +53,7 @@ const app = createApp({
   backups,
   platform,
   passkeys,
-  publicDir: resolve("public"),
+  publicDir: resolve("dist/web"),
   sessionTtlMs: 12 * 60 * 60 * 1_000,
 });
 const changeTick = setInterval(() => {
