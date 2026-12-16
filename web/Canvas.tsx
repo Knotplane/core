@@ -45,7 +45,7 @@ type Point = { x: number; y: number };
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 const safeKey = (value: string | null | undefined) => String(value ?? "none").replace(/[^a-z0-9_-]/gi, "_");
 const keyFor = (environmentId: string | null, mode: "desktop" | "mobile") =>
-  `knotplane.canvas.v4.${safeKey(environmentId)}.${mode}`;
+  `knotplane.canvas.${mode === "mobile" ? "v5" : "v4"}.${safeKey(environmentId)}.${mode}`;
 const status = (value?: string) =>
   ({
     running: "Running",
@@ -168,7 +168,7 @@ function nodeEdges(services: Item[], resources: Item[]) {
 
 function dimensions(mode: "desktop" | "mobile") {
   return mode === "mobile"
-    ? { width: 150, height: 82, columns: 2, rowGap: 108 }
+    ? { width: 142, height: 76, columns: 2, rowGap: 124 }
     : { width: 190, height: 94, columns: 3, rowGap: 122 };
 }
 
@@ -184,6 +184,31 @@ function groupBounds(items: Item[], positions: Map<string, Point>, mode: "deskto
   const right = Math.max(...cards.map((card) => card.x + card.width)) + 13;
   const bottom = Math.max(...cards.map((card) => card.y + card.height)) + 13;
   return { left, top, width: right - left, height: bottom - top };
+}
+
+function legacyMobileLayout(services: Item[], resources: Item[]) {
+  const next = new Map<string, Point>();
+  const publicServices = services.filter((service) => service.domains?.length);
+  const privateServices = services.filter((service) => !service.domains?.length);
+  const place = (items: Item[], y: number) =>
+    items.forEach((item, index) =>
+      next.set(item.id, { x: 24 + (index % 2) * 190, y: y + Math.floor(index / 2) * 126 }),
+    );
+  place(publicServices, 72);
+  place(privateServices, 72 + Math.ceil(publicServices.length / 2) * 130 + (publicServices.length ? 28 : 0));
+  place(resources, 72 + (Math.ceil(publicServices.length / 2) + Math.ceil(privateServices.length / 2)) * 130 + 50);
+  return next;
+}
+
+function hasCustomLegacyMobileLayout(positions: Map<string, Point>, services: Item[], resources: Item[]) {
+  const expected = legacyMobileLayout(services, resources);
+  return (
+    positions.size !== expected.size ||
+    [...positions].some(([id, point]) => {
+      const defaultPoint = expected.get(id);
+      return !defaultPoint || Math.abs(point.x - defaultPoint.x) > 2 || Math.abs(point.y - defaultPoint.y) > 2;
+    })
+  );
 }
 
 function StateIcon({ state }: { state?: string }) {
@@ -252,6 +277,8 @@ export function Canvas(props: CanvasProps) {
   const [panning, setPanning] = useState(false);
   const [activeEdgeKey, setActiveEdgeKey] = useState<string | null>(null);
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [mobileFocusId, setMobileFocusId] = useState<string | null>(null);
+  const [coarsePointer, setCoarsePointer] = useState(false);
   const drag = useRef<{
     id: string;
     start: Point;
@@ -275,17 +302,27 @@ export function Canvas(props: CanvasProps) {
         return [item.id, { ...point, ...size }] as const;
       }),
     );
-    return routeEdges(edges, boxes).map((route, index) => ({ edge: edges[index], key: edgeKey(edges[index]), route }));
+    return routeEdges(edges, boxes, mode === "mobile" ? { cornerRadius: 7, mobile: true } : undefined).map((route, index) => ({
+      edge: edges[index],
+      key: edgeKey(edges[index]),
+      route,
+    }));
   }, [all, edges, mode, positions]);
   const activeEdge = useMemo(
     () => routedEdges.find((entry) => entry.key === activeEdgeKey) ?? null,
     [activeEdgeKey, routedEdges],
   );
-  const traceCandidateId = activeNodeId ?? props.selectedId ?? null;
+  const isMobileTouch = mode === "mobile" && coarsePointer;
+  const traceCandidateId =
+    isMobileTouch ? mobileFocusId ?? props.selectedId ?? null : activeNodeId ?? props.selectedId ?? null;
   const tracedNodeId =
     activeEdge || !traceCandidateId || !edges.some((edge) => edge.source === traceCandidateId || edge.target === traceCandidateId)
       ? null
       : traceCandidateId;
+  const mobileFocusedItem = mode === "mobile" && mobileFocusId ? itemById.get(mobileFocusId) ?? null : null;
+  const mobileFocusedResource = mobileFocusedItem
+    ? props.resources.some((resource) => resource.id === mobileFocusedItem.id)
+    : false;
 
   useEffect(() => {
     positionsRef.current = positions;
@@ -293,6 +330,16 @@ export function Canvas(props: CanvasProps) {
   useEffect(() => {
     viewRef.current = view;
   }, [view]);
+  useEffect(() => {
+    if (mode === "desktop") setMobileFocusId(null);
+  }, [mode]);
+  useEffect(() => {
+    const query = window.matchMedia("(pointer: coarse)");
+    const sync = () => setCoarsePointer(query.matches);
+    sync();
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
 
   const layout = useCallback(() => {
     const width = root.current?.clientWidth ?? 900;
@@ -300,25 +347,30 @@ export function Canvas(props: CanvasProps) {
     const next = new Map<string, Point>();
     const publicServices = props.services.filter((service) => service.domains?.length);
     const privateServices = props.services.filter((service) => !service.domains?.length);
+    const rowGap = mobile ? 116 : 126;
+    const groupStep = mobile ? 116 : 130;
+    const top = mobile ? 80 : 72;
     const place = (items: Item[], y: number) =>
       items.forEach((item, index) =>
         next.set(item.id, {
-          x: mobile ? 24 + (index % 2) * 190 : 90 + (index % 3) * 260,
-          y: y + Math.floor(index / (mobile ? 2 : 3)) * 126,
+          x: mobile ? 24 + (index % 2) * 176 : 90 + (index % 3) * 260,
+          y: y + Math.floor(index / (mobile ? 2 : 3)) * rowGap,
         }),
       );
-    place(publicServices, 72);
+    place(publicServices, top);
     place(
       privateServices,
-      72 + Math.ceil(publicServices.length / (mobile ? 2 : 3)) * 130 + (publicServices.length ? 28 : 0),
+      top +
+        Math.ceil(publicServices.length / (mobile ? 2 : 3)) * groupStep +
+        (publicServices.length ? (mobile ? 24 : 28) : 0),
     );
     place(
       props.resources,
-      72 +
+      top +
         (Math.ceil(publicServices.length / (mobile ? 2 : 3)) +
           Math.ceil(privateServices.length / (mobile ? 2 : 3))) *
-          130 +
-        50,
+          groupStep +
+        (mobile ? 42 : 50),
     );
     return next;
   }, [props.resources, props.services]);
@@ -344,12 +396,17 @@ export function Canvas(props: CanvasProps) {
       return;
     }
     try {
-      const stored = JSON.parse(localStorage.getItem(keyFor(props.environmentId, mode)) ?? "null") as {
+      let stored = JSON.parse(localStorage.getItem(keyFor(props.environmentId, mode)) ?? "null") as {
         positions?: Record<string, [number, number]>;
         x?: number;
         y?: number;
         scale?: number;
       } | null;
+      let legacyMobile = false;
+      if (!stored && mode === "mobile") {
+        stored = JSON.parse(localStorage.getItem(`knotplane.canvas.v4.${safeKey(props.environmentId)}.mobile`) ?? "null") as typeof stored;
+        legacyMobile = Boolean(stored);
+      }
       if (stored?.positions) {
         const available = new Set(all.map((item) => item.id));
         const restored = new Map(
@@ -357,7 +414,7 @@ export function Canvas(props: CanvasProps) {
             .filter(([id]) => available.has(id))
             .map(([id, point]) => [id, { x: point[0], y: point[1] }]),
         );
-        if (restored.size) {
+        if (restored.size && (!legacyMobile || hasCustomLegacyMobileLayout(restored, props.services, props.resources))) {
           setPositions(restored);
           setView({
             x: Number(stored.x) || 0,
@@ -401,7 +458,7 @@ export function Canvas(props: CanvasProps) {
       const bottom = Math.max(...allPoints.map((point) => point.y + size.height));
       const inset =
         mode === "mobile"
-          ? { left: 24, right: 24, top: 58, bottom: 112 }
+          ? { left: 18, right: 18, top: 58, bottom: 64 }
           : { left: 64, right: 64, top: 48, bottom: 78 };
       const width = Math.max(1, canvas.clientWidth - inset.left - inset.right);
       const height = Math.max(1, canvas.clientHeight - inset.top - inset.bottom);
@@ -575,7 +632,7 @@ export function Canvas(props: CanvasProps) {
     const bottom = Math.max(...points.map((point) => point.y + size.height));
     const inset =
       mode === "mobile"
-        ? { left: 24, right: 24, top: 58, bottom: 112 }
+        ? { left: 18, right: 18, top: 58, bottom: 64 }
         : { left: 64, right: 64, top: 48, bottom: 78 };
     const width = Math.max(1, canvas.clientWidth - inset.left - inset.right);
     const height = Math.max(1, canvas.clientHeight - inset.top - inset.bottom);
@@ -650,7 +707,9 @@ export function Canvas(props: CanvasProps) {
       className={
         "graph-canvas knotplane-canvas kp-mode-" +
         mode +
-        (connecting ? " is-connecting" : "") +
+        (isMobileTouch ? " kp-touch-canvas" : "") +
+        (isMobileTouch && mobileFocusedItem ? " has-mobile-summary" : "") +
+        (connecting || props.connectFromId ? " is-connecting" : "") +
         (panning ? " is-panning" : "")
       }
       aria-label="サービスとリソースの接続図"
@@ -688,6 +747,10 @@ export function Canvas(props: CanvasProps) {
           (event.target as HTMLElement).closest(".kp-node, .kp-connection-hit, button")
         )
           return;
+        if (isMobileTouch) {
+          setMobileFocusId(null);
+          setActiveNodeId(null);
+        }
         pan.current = { start: { x: event.clientX, y: event.clientY }, view: viewRef.current };
         setPanning(true);
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -780,8 +843,11 @@ export function Canvas(props: CanvasProps) {
                   aria-label={`${source} と ${target} の ${edgeTypeLabel(edge.type)} ${edge.alias || "接続"}を編集`}
                   onClick={() => props.onEdge(edge.source, edge.target, edge)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ")
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      if (event.repeat) return;
                       props.onEdge(edge.source, edge.target, edge);
+                    }
                   }}
                 />
               </g>
@@ -837,6 +903,7 @@ export function Canvas(props: CanvasProps) {
               item.git ? "source-github" : "",
               "state-" + String(item.state ?? "unknown").toLowerCase(),
               selected ? "selected" : "",
+              mobileFocusId === item.id ? "is-mobile-focused" : "",
               directlyConnected ? "is-connected" : "",
               item.id === tracedNodeId ? "is-traced" : "",
               dimmed ? "is-dimmed" : "",
@@ -852,8 +919,13 @@ export function Canvas(props: CanvasProps) {
                 data-id={item.id}
                 className={nodeClass}
                 style={{ left: position.x, top: position.y }}
-                onPointerEnter={() => setActiveNodeId(item.id)}
-                onPointerLeave={() => setActiveNodeId((current) => (current === item.id ? null : current))}
+                onPointerEnter={(event) => {
+                  if (event.pointerType !== "touch") setActiveNodeId(item.id);
+                }}
+                onPointerLeave={(event) => {
+                  if (event.pointerType !== "touch")
+                    setActiveNodeId((current) => (current === item.id ? null : current));
+                }}
                 onFocus={() => setActiveNodeId(item.id)}
                 onBlur={(event) => {
                   if (!event.currentTarget.contains(event.relatedTarget))
@@ -875,7 +947,10 @@ export function Canvas(props: CanvasProps) {
                   event.stopPropagation();
                   if (performance.now() < ignoreClickUntil.current) return;
                   if (connecting || props.connectFromId) completeConnection(item.id);
-                  else props.onSelect(selected ? null : item.id);
+                  else if (isMobileTouch && event.detail > 0) {
+                    setMobileFocusId(item.id);
+                    setActiveNodeId(null);
+                  } else props.onSelect(selected ? null : item.id);
                 }}
               >
                 <span
@@ -896,8 +971,14 @@ export function Canvas(props: CanvasProps) {
                   <span className="kp-node-copy">
                     <strong>{item.name}</strong>
                     <small title={resource ? resourceLabel(item) : item.domains?.[0] || serviceLabel(item)}>
-                      {resource && item.type === "valkey" && mode === "mobile"
-                        ? "Valkey · Redis互換"
+                      {mode === "mobile"
+                        ? resource
+                          ? item.type === "postgresql"
+                            ? "Postgres"
+                            : item.type === "valkey"
+                              ? "Redis互換"
+                              : resourceLabel(item)
+                          : serviceLabel(item)
                         : resource
                           ? resourceLabel(item)
                           : item.domains?.[0] || serviceLabel(item)}
@@ -947,6 +1028,36 @@ export function Canvas(props: CanvasProps) {
             <span>{itemById.get(activeEdge.edge.target)?.name ?? activeEdge.edge.target}</span>
           </span>
         </div>
+      )}
+      {isMobileTouch && mobileFocusedItem && (
+        <aside id="mobile-node-summary" className="kp-mobile-node-summary" aria-live="polite">
+          <span className="kp-mobile-node-summary-copy">
+            <strong id="mobile-node-summary-title">{mobileFocusedItem.name}</strong>
+            <small id="mobile-node-summary-meta">
+              {mobileFocusedResource
+                ? [resourceLabel(mobileFocusedItem), mobileFocusedItem.volumeName].filter(Boolean).join(" · ")
+                : mobileFocusedItem.domains?.[0] || serviceLabel(mobileFocusedItem)}
+            </small>
+          </span>
+          <button
+            id="mobile-node-details"
+            type="button"
+            onClick={() => {
+              props.onSelect(mobileFocusedItem.id);
+              setMobileFocusId(null);
+            }}
+          >
+            詳細
+          </button>
+          <button
+            id="mobile-node-summary-dismiss"
+            type="button"
+            aria-label="選択を解除"
+            onClick={() => setMobileFocusId(null)}
+          >
+            ×
+          </button>
+        </aside>
       )}
       <div className="kp-canvas-controls">
         <button type="button" aria-label="縮小" title="縮小" onClick={() => zoomBy(0.84)}>

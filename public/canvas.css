@@ -74,4 +74,47 @@
 
 @media (max-width:680px) { .kp-node { min-height:82px; padding:9px 10px 8px; width:150px; }.kp-node-copy strong { font-size:10px; }.kp-node-copy small,.kp-node-footer,.kp-node-footer em,.kp-node-footer small { font-size:8px; }.kp-node-footer { gap:5px; padding-top:6px; }.kp-node-footer small { padding-left:5px; }.kp-node-footer small svg { height:10px; width:10px; }.kp-node-state-icon { height:12px; width:12px; }.kp-node-source { height:12px; width:12px; }.kp-node-source svg { height:12px; width:12px; }.kp-canvas-controls { bottom:64px; display:flex; left:10px; }.kp-canvas-controls button { border-bottom:0; border-right:1px solid var(--kp-line,#2c2e34); }.kp-canvas-controls button:last-child { border-right:0; }.kp-canvas-zoom { display:none; }.kp-service-group { border-radius:8px; }.kp-service-group>span { left:8px; }.kp-edge-details { font-size:9px; max-width:205px; padding:6px 7px; }.kp-edge-details .kp-edge-kind { font-size:8px; } }
 .kp-mode-mobile .kp-edge-details { bottom:66px; max-width:calc(100% - 36px); }
+
+/* Mobile preserves the whole topology, then reserves the detail for a tap.
+   Wider lanes are more useful than mirroring the desktop card density here. */
+.kp-mode-mobile::before { background-size:22px 22px; opacity:.32; }
+.kp-mode-mobile .kp-node { border-radius:9px; gap:5px; min-height:76px; padding:8px 9px; width:142px; }
+.kp-mode-mobile .kp-node-body { gap:8px; }
+.kp-mode-mobile .kp-node-icon,.kp-mode-mobile .kp-node-icon svg { height:22px!important; width:22px!important; }
+.kp-mode-mobile .kp-node-copy { gap:0; }
+.kp-mode-mobile .kp-node-copy strong { font-size:18px; line-height:1.05; }
+.kp-mode-mobile .kp-node-copy small { font-size:11px; line-height:1.25; }
+.kp-mode-mobile .kp-service .kp-node-copy small { display:none; }
+.kp-mode-mobile .kp-resource .kp-node-copy small { display:block; font-size:10px; }
+.kp-mode-mobile .kp-node-source { display:none; }
+.kp-mode-mobile .kp-node-footer { gap:4px; padding-top:5px; }
+.kp-mode-mobile .kp-node-footer em { font-size:15px; line-height:1.05; }
+.kp-mode-mobile .kp-node-footer small { display:none; }
+.kp-mode-mobile .kp-node-state-icon { height:14px; margin-right:4px; width:14px; }
+.kp-mode-mobile .kp-node.is-dimmed { opacity:.62; }
+.kp-mode-mobile .kp-node.is-mobile-focused { border-color:var(--kp-info,#83b4fa); box-shadow:0 0 0 2px rgba(131,180,250,.2),0 10px 25px rgba(0,0,0,.25); }
+.kp-mode-mobile .kp-handle { opacity:0; pointer-events:none; }
+.kp-touch-canvas .kp-handle { opacity:0!important; pointer-events:none!important; }
+.kp-mode-mobile.is-connecting .kp-handle,.kp-touch-canvas.is-connecting .kp-handle { opacity:1!important; pointer-events:auto!important; }
+.kp-mode-mobile .kp-connection-underlay { opacity:.72; stroke-width:4px; vector-effect:non-scaling-stroke; }
+.kp-mode-mobile .kp-connection { opacity:.9; stroke-dasharray:none; stroke-width:1.9px; vector-effect:non-scaling-stroke; }
+.kp-mode-mobile .kp-connection-group.is-highlighted .kp-connection-underlay { opacity:.9; stroke-width:5px; }
+.kp-mode-mobile .kp-connection-group.is-highlighted .kp-connection { stroke-width:2.8px; }
+.kp-mode-mobile .kp-connection-group.is-dimmed { opacity:.52; }
+.kp-mode-mobile .kp-connection-socket { r:4.8px; stroke-width:1.8px; vector-effect:non-scaling-stroke; }
+.kp-mode-mobile .kp-service-group>span { font-size:12px; }
+.kp-mode-mobile .kp-canvas-controls { bottom:10px; left:10px; }
+.kp-touch-canvas.has-mobile-summary .kp-canvas-controls { display:none; }
+.kp-mode-mobile .kp-canvas-controls button { height:40px; min-height:40px; min-width:40px; }
+.kp-mode-mobile .kp-canvas-controls button svg { height:18px; width:18px; }
+.kp-mobile-node-summary { align-items:center; background:rgba(20,21,24,.97); border:1px solid var(--kp-line,#2c2e34); border-radius:9px; bottom:10px; box-shadow:0 10px 28px rgba(0,0,0,.3); display:flex; gap:8px; left:10px; min-height:48px; padding:6px 7px 6px 11px; position:absolute; right:10px; top:auto; z-index:8; }
+.kp-mobile-node-summary-copy { display:grid; gap:2px; min-width:0; }
+.kp-mobile-node-summary-copy strong { color:var(--kp-fg,#f3f4f6); font-size:13px; line-height:1.15; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kp-mobile-node-summary-copy small { color:var(--kp-secondary,#a1a5ae); font-size:10px; line-height:1.2; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kp-mobile-node-summary button { background:var(--kp-raised,#1a1b1f); border:1px solid var(--kp-line,#2c2e34); border-radius:6px; color:var(--kp-fg,#f3f4f6); flex:0 0 auto; font-size:12px; font-weight:650; height:34px; padding:0 10px; }
+.kp-mobile-node-summary button:hover { background:#25272d; border-color:var(--kp-border-hover,#363940); }
+.kp-mobile-node-summary #mobile-node-summary-dismiss { font-size:18px; padding:0; width:34px; }
+@media (max-width:360px) {
+  .kp-mobile-node-summary { left:8px; right:8px; }
+}
 @media (prefers-reduced-motion:reduce) { .kp-node,.kp-handle,.kp-label-long { transition:none; } }

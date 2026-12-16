@@ -16,6 +16,13 @@ export type EdgeRoute = {
   points: Point[];
 };
 
+export type RouteOptions = {
+  /** Rounds orthogonal corners in the SVG path while keeping `points` exact. */
+  cornerRadius?: number;
+  /** Uses vertical exits for near-diagonal compact layouts such as the mobile Canvas. */
+  mobile?: boolean;
+};
+
 type Side = "top" | "right" | "bottom" | "left";
 type Port = { side: Side; point: Point; escape: Point };
 
@@ -31,12 +38,13 @@ const keyForPoint = (point: Point) => `${point.x},${point.y}`;
 const samePoint = (first: Point, second: Point) =>
   Math.abs(first.x - second.x) < epsilon && Math.abs(first.y - second.y) < epsilon;
 
-function sideFor(source: NodeBox, target: NodeBox): Side {
+function sideFor(source: NodeBox, target: NodeBox, mobile = false): Side {
   const sourceCenter = { x: source.x + source.width / 2, y: source.y + source.height / 2 };
   const targetCenter = { x: target.x + target.width / 2, y: target.y + target.height / 2 };
   const dx = targetCenter.x - sourceCenter.x;
   const dy = targetCenter.y - sourceCenter.y;
-  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? "right" : "left";
+  if (Math.abs(dx) >= Math.abs(dy) && (!mobile || Math.abs(dy) < Math.abs(dx) * 0.7))
+    return dx >= 0 ? "right" : "left";
   return dy >= 0 ? "bottom" : "top";
 }
 
@@ -69,15 +77,40 @@ function offsetFor(index: number, count: number, dimension: number) {
   return (1 - usable) / 2 + (usable * (index + 1)) / (count + 1);
 }
 
-function portsFor(edges: readonly RouteEdge[], boxes: ReadonlyMap<string, NodeBox>) {
+function outerColumnSide(source: NodeBox, target: NodeBox, boxes: readonly NodeBox[]) {
+  const columnLeft = Math.max(source.x, target.x);
+  const columnRight = Math.min(source.x + source.width, target.x + target.width);
+  if (columnRight - columnLeft < Math.min(source.width, target.width) / 2) return null;
+  const top = source.y <= target.y ? source : target;
+  const bottom = top === source ? target : source;
+  if (bottom.y < top.y + top.height) return null;
+  const blocked = boxes.some(
+    (box) =>
+      box !== source &&
+      box !== target &&
+      box.x < columnRight &&
+      box.x + box.width > columnLeft &&
+      box.y >= top.y + top.height &&
+      box.y + box.height <= bottom.y,
+  );
+  if (!blocked) return null;
+  const left = Math.min(...boxes.map((box) => box.x));
+  const right = Math.max(...boxes.map((box) => box.x + box.width));
+  const center = (source.x + source.width / 2 + target.x + target.width / 2) / 2;
+  return center <= (left + right) / 2 ? "left" : "right";
+}
+
+function portsFor(edges: readonly RouteEdge[], boxes: ReadonlyMap<string, NodeBox>, mobile = false) {
+  const allBoxes = [...boxes.values()];
   const plans = edges.map((edge, index) => {
     const source = boxes.get(edge.source);
     const target = boxes.get(edge.target);
     if (!source || !target) return { edge, index, source, target, sourceSide: null, targetSide: null };
     if (edge.source === edge.target)
       return { edge, index, source, target, sourceSide: "right" as Side, targetSide: "top" as Side };
-    const sourceSide = sideFor(source, target);
-    return { edge, index, source, target, sourceSide, targetSide: opposite(sourceSide) };
+    const outside = mobile ? outerColumnSide(source, target, allBoxes) : null;
+    const sourceSide = outside ?? sideFor(source, target, mobile);
+    return { edge, index, source, target, sourceSide, targetSide: outside ?? opposite(sourceSide) };
   });
   const groups = new Map<string, number[]>();
   for (const plan of plans) {
@@ -304,8 +337,38 @@ function loopPath(box: NodeBox, source: Port, target: Port) {
   return [source.point, source.escape, { x: outsideX, y: outsideY }, target.escape, target.point];
 }
 
-function toPath(points: Point[]) {
-  return points.map((point, index) => `${index ? "L" : "M"} ${point.x} ${point.y}`).join(" ");
+function toPath(points: Point[], cornerRadius = 0) {
+  if (!points.length) return "";
+  if (cornerRadius <= 0 || points.length < 3)
+    return points.map((point, index) => `${index ? "L" : "M"} ${point.x} ${point.y}`).join(" ");
+  let d = `M ${points[0].x} ${points[0].y}`;
+  let current = points[0];
+  for (let index = 1; index < points.length - 1; index += 1) {
+    const previous = points[index - 1];
+    const corner = points[index];
+    const next = points[index + 1];
+    const previousLength = Math.abs(corner.x - previous.x) + Math.abs(corner.y - previous.y);
+    const nextLength = Math.abs(next.x - corner.x) + Math.abs(next.y - corner.y);
+    const amount = Math.min(cornerRadius, previousLength / 2, nextLength / 2);
+    if (!amount || (previous.x !== corner.x && previous.y !== corner.y) || (next.x !== corner.x && next.y !== corner.y)) {
+      if (!samePoint(current, corner)) d += ` L ${corner.x} ${corner.y}`;
+      current = corner;
+      continue;
+    }
+    const before = {
+      x: corner.x + (previous.x === corner.x ? 0 : previous.x < corner.x ? -amount : amount),
+      y: corner.y + (previous.y === corner.y ? 0 : previous.y < corner.y ? -amount : amount),
+    };
+    const after = {
+      x: corner.x + (next.x === corner.x ? 0 : next.x < corner.x ? -amount : amount),
+      y: corner.y + (next.y === corner.y ? 0 : next.y < corner.y ? -amount : amount),
+    };
+    if (!samePoint(current, before)) d += ` L ${before.x} ${before.y}`;
+    d += ` Q ${corner.x} ${corner.y} ${after.x} ${after.y}`;
+    current = after;
+  }
+  const last = points[points.length - 1];
+  return samePoint(current, last) ? d : `${d} L ${last.x} ${last.y}`;
 }
 
 function labelAt(points: Point[]) {
@@ -324,10 +387,14 @@ function labelAt(points: Point[]) {
  * distributed on their card edges, then a small visibility graph chooses an
  * orthogonal path with few turns through the available gutters.
  */
-export function routeEdges(edges: readonly RouteEdge[], boxes: ReadonlyMap<string, NodeBox>): EdgeRoute[] {
+export function routeEdges(
+  edges: readonly RouteEdge[],
+  boxes: ReadonlyMap<string, NodeBox>,
+  options?: RouteOptions,
+): EdgeRoute[] {
   const allBoxes = [...boxes.values()];
   const routingBoxes = allBoxes.map(expand);
-  const ports = portsFor(edges, boxes);
+  const ports = portsFor(edges, boxes, options?.mobile);
   const occupied: [Point, Point][] = [];
   return edges.map((edge, index) => {
     const source = boxes.get(edge.source);
@@ -343,7 +410,7 @@ export function routeEdges(edges: readonly RouteEdge[], boxes: ReadonlyMap<strin
     points.slice(1).forEach((point, pointIndex) => occupied.push([points[pointIndex], point]));
     const label = labelAt(points);
     return {
-      d: toPath(points),
+      d: toPath(points, options?.cornerRadius),
       x1: plan.source.point.x,
       y1: plan.source.point.y,
       x2: plan.target.point.x,

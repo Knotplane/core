@@ -129,13 +129,13 @@ test("keeps the Northstar checkout binding distinct from the API and worker data
 
 test("keeps Northstar mobile routes inside the Canvas gutter and visually separated", () => {
   const boxes = new Map([
-    ["frontend", box(24, 72, 150, 82)],
-    ["api", box(214, 72, 150, 82)],
-    ["checkout", box(24, 198, 150, 82)],
-    ["github-bot", box(24, 360, 150, 82)],
-    ["worker", box(214, 360, 150, 82)],
-    ["primary", box(24, 512, 150, 82)],
-    ["cache", box(214, 512, 150, 82)],
+    ["frontend", box(24, 80, 142, 76)],
+    ["api", box(200, 80, 142, 76)],
+    ["checkout", box(24, 196, 142, 76)],
+    ["github-bot", box(24, 336, 142, 76)],
+    ["worker", box(200, 336, 142, 76)],
+    ["primary", box(24, 470, 142, 76)],
+    ["cache", box(200, 470, 142, 76)],
   ]);
   const edges = [
     { source: "frontend", target: "api" },
@@ -146,9 +146,24 @@ test("keeps Northstar mobile routes inside the Canvas gutter and visually separa
     { source: "worker", target: "primary" },
     { source: "checkout", target: "primary" },
   ];
-  const routes = routeEdges(edges, boxes);
+  const routes = routeEdges(edges, boxes, { cornerRadius: 7, mobile: true });
+  const unrounded = routeEdges(edges, boxes, { mobile: true });
   const points = routes.flatMap((route) => route.points);
   assert.ok(Math.min(...points.map((point) => point.x)) >= 8);
-  assert.ok(Math.max(...points.map((point) => point.x)) <= 380);
+  assert.ok(Math.max(...points.map((point) => point.x)) <= 372);
   assert.equal(hasCloseParallelSegment(routes[6].points, routes[2].points), false);
+  assert.equal(hasCloseParallelSegment(routes[1].points, routes[5].points), false);
+  assert.equal(routes[6].x1, 24, "checkout uses the left outer port");
+  assert.equal(routes[6].x2, 24, "primary keeps the left outer port for checkout");
+  assert.equal(routes[2].x1, 342, "api uses the right outer port");
+  assert.equal(routes[2].x2, 342, "cache keeps the right outer port for api");
+  assert.equal(sharedLength(routes[6].points, routes[4].points), 0);
+  assert.deepEqual(routes.map((route) => route.points), unrounded.map((route) => route.points));
+  assert.ok(routes.every((route) => route.points.length < 3 || route.d.includes(" Q ")));
+  assert.ok(unrounded.every((route) => !route.d.includes(" Q ")));
+  for (const [edge, route] of edges.map((edge, index) => [edge, routes[index]] as const))
+    for (const [first, second] of route.points.slice(1).map((point, index) => [route.points[index], point] as const))
+      for (const [id, node] of boxes)
+        if (id !== edge.source && id !== edge.target)
+          assert.equal(intersectsInterior(first, second, node), false, `${edge.source} -> ${edge.target} crosses ${id}`);
 });

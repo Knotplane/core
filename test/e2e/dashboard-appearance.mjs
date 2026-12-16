@@ -236,8 +236,8 @@ async function verifyConnectionTrace(page, outputDirectory) {
   await expectVisible(page, "#inspector", "inspector after closing an edge editor");
   await page.locator("#close-inspector").click();
 
-  await page.mouse.move(hitPoint.x, hitPoint.y);
-  await page.mouse.click(hitPoint.x, hitPoint.y);
+  await hit.focus();
+  await page.keyboard.press("Enter");
   await expectVisible(page, "#modal-content", "connection editor before Escape");
   await page.keyboard.press("Escape");
   await page.locator("#modal-backdrop").waitFor({ state: "hidden", timeout: 2_000 });
@@ -297,9 +297,112 @@ async function verifyConnectionEndpoints(page, label) {
   assert.deepEqual(failures, [], `${label} connection endpoints must meet the card edges: ${JSON.stringify(failures)}`);
 }
 
+async function verifyMobileOverview(page, { width, height, label, minimumNameSize, minimumStateSize, outputDirectory, fit = true }) {
+  await page.setViewportSize({ width, height });
+  await page.waitForTimeout(260);
+  if (fit) {
+    await page.getByRole("button", { name: "全体を表示" }).click();
+    await page.waitForTimeout(180);
+  }
+  await checkNoOverflow(page);
+  await expectVisible(page, "#dashboard-view", `${label} dashboard`);
+  assert.equal(await page.locator(".kp-node").count(), 7, `${label} must show every service and resource`);
+  assert.equal(await page.locator(".kp-connection").count(), 7, `${label} must show every connection`);
+  await verifyConnectionEndpoints(page, label);
+
+  const geometry = await page.evaluate(() => {
+    const canvas = document.querySelector(".knotplane-canvas")?.getBoundingClientRect();
+    const cards = [...document.querySelectorAll(".kp-node")].map((node) => {
+      const card = node.getBoundingClientRect();
+      const widthScale = card.width / node.offsetWidth;
+      const name = node.querySelector("strong");
+      const state = node.querySelector(".kp-node-footer em");
+      return {
+        id: node.getAttribute("data-id"),
+        contained: Boolean(canvas && card.left >= canvas.left && card.right <= canvas.right && card.top >= canvas.top && card.bottom <= canvas.bottom),
+        nameSize: name ? Number.parseFloat(getComputedStyle(name).fontSize) * widthScale : 0,
+        stateSize: state ? Number.parseFloat(getComputedStyle(state).fontSize) * widthScale : 0,
+      };
+    });
+    const lines = [...document.querySelectorAll(".kp-connection")].map((line) => {
+      const style = getComputedStyle(line);
+      const matrix = line.getScreenCTM();
+      const scale = Math.abs(matrix?.a || 1);
+      return {
+        dash: style.strokeDasharray,
+        visible: style.display !== "none" && style.visibility !== "hidden" && Number.parseFloat(style.opacity) > 0,
+        width: Number.parseFloat(style.strokeWidth) * (style.vectorEffect === "non-scaling-stroke" ? 1 : scale),
+      };
+    });
+    return { cards, lines };
+  });
+  assert.ok(geometry.cards.every((card) => card.contained), `${label} must keep every card inside the Canvas: ${JSON.stringify(geometry.cards)}`);
+  assert.ok(geometry.cards.every((card) => card.nameSize >= minimumNameSize), `${label} service names must be at least ${minimumNameSize}px after Canvas scaling: ${JSON.stringify(geometry.cards)}`);
+  assert.ok(geometry.cards.every((card) => card.stateSize >= minimumStateSize), `${label} service states must be at least ${minimumStateSize}px after Canvas scaling: ${JSON.stringify(geometry.cards)}`);
+  assert.equal(geometry.lines.length, 7, `${label} must expose every connection line`);
+  assert.ok(geometry.lines.every((line) => line.visible), `${label} must keep every connection line visible: ${JSON.stringify(geometry.lines)}`);
+  assert.ok(geometry.lines.every((line) => line.dash === "none"), `${label} connection lines must be solid: ${JSON.stringify(geometry.lines)}`);
+  assert.ok(geometry.lines.every((line) => line.width >= 1.5), `${label} connection lines must remain at least 1.5px wide after Canvas scaling: ${JSON.stringify(geometry.lines)}`);
+  await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", `${label} notification`);
+  for (const [selector, controlLabel] of [
+    ["#mobile-alerts-button", `${label} notification`],
+    ["#mobile-menu", `${label} menu`],
+    ["#new-service-button", `${label} create`],
+    [".kp-canvas-controls button[aria-label='全体を表示']", `${label} canvas fit`],
+  ]) await expectReachable(page, selector, controlLabel);
+  if (outputDirectory) await page.screenshot({ path: resolve(outputDirectory, `appearance-mobile-${width}.png`), animations: "disabled" });
+}
+
+async function verifyMobileTapTrace(page, outputDirectory) {
+  const frontend = page.locator('.kp-node[data-id="service-web"]');
+  const api = page.locator('.kp-node[data-id="service-api"]');
+  const initial = await frontend.innerText();
+  assert.doesNotMatch(initial, /app\.northstar\.dev/, "mobile cards must defer URLs until selected");
+
+  await frontend.tap();
+  await expectVisible(page, "#mobile-node-summary", "mobile selected-node summary");
+  assert.match(await page.locator("#mobile-node-summary-title").innerText(), /frontend/);
+  assert.match(await page.locator("#mobile-node-summary-meta").innerText(), /app\.northstar\.dev/);
+  await expectVisible(page, '.kp-node[data-id="service-web"].is-traced', "tapped source node");
+  await expectVisible(page, '.kp-node[data-id="service-api"].is-connected', "tapped source connection target");
+  assert.equal(await page.locator("#graph-lines g.is-highlighted").count(), 1, "a tapped service must trace only its direct connection");
+  const emphasis = await page.locator("#graph-lines g.is-highlighted .kp-connection").evaluate((line) => {
+    const style = getComputedStyle(line);
+    const matrix = line.getScreenCTM();
+    const scale = Math.abs(matrix?.a || 1);
+    return { dash: style.strokeDasharray, width: Number.parseFloat(style.strokeWidth) * (style.vectorEffect === "non-scaling-stroke" ? 1 : scale) };
+  });
+  assert.equal(emphasis.dash, "none", "a tapped service connection must remain solid");
+  assert.ok(emphasis.width > 1.5, `a tapped service connection must be stronger than the normal map: ${JSON.stringify(emphasis)}`);
+  if (outputDirectory) await page.screenshot({ path: resolve(outputDirectory, "appearance-mobile-selected.png"), animations: "disabled" });
+
+  await api.tap();
+  assert.match(await page.locator("#mobile-node-summary-title").innerText(), /^api$/);
+  assert.ok(await page.locator("#graph-lines g.is-highlighted").count() >= 3, "tapping a different service must update its direct connections");
+
+  await page.locator("#mobile-node-summary-dismiss").tap();
+  await page.locator("#mobile-node-summary").waitFor({ state: "hidden", timeout: 2_000 });
+  assert.equal(await page.locator("#graph-lines g.is-highlighted").count(), 0, "dismissing the summary must restore the full connection map");
+
+  await frontend.tap();
+  await page.locator("#mobile-node-details").tap();
+  await expectVisible(page, "#inspector", "mobile selected-node inspector");
+  await page.locator("#close-inspector").tap();
+
+  await frontend.tap();
+  const canvas = page.locator(".knotplane-canvas");
+  const box = await canvas.boundingBox();
+  assert.ok(box, "Canvas must have a tappable background");
+  await page.touchscreen.tap(box.x + 12, box.y + 12);
+  await page.locator("#mobile-node-summary").waitFor({ state: "hidden", timeout: 2_000 });
+  assert.equal(await page.locator("#graph-lines g.is-highlighted").count(), 0, "tapping Canvas background must restore the full connection map");
+  assert.equal(await page.locator(".kp-node.is-traced").count(), 0, "tapping Canvas background must clear the selected service");
+}
+
 async function run() {
   const { server, origin } = await createFixtureServer();
   let browser;
+  let mobileContext;
   const outputDirectory = requestedOutputDirectory ? resolve(requestedOutputDirectory) : await mkdtemp(resolve(tmpdir(), "knotplane-dashboard-appearance-"));
   try {
     if (serveOnly) {
@@ -398,50 +501,75 @@ async function run() {
     for (const [selector, label] of [["#alerts-button", "tablet notification"], ["#new-service-button", "tablet create"], [".kp-canvas-controls button[aria-label='全体を表示']", "tablet canvas fit"]]) await expectReachable(page, selector, label);
     assert.equal(await page.locator("#activity-panel").isVisible(), false, "tablet activity panel must be closed to preserve Canvas space");
     await page.screenshot({ path: resolve(outputDirectory, "appearance-tablet-notice.png") });
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.waitForTimeout(180);
-    await expectVisible(page, "#dashboard-view", "mobile dashboard");
-    await page.getByRole("button", { name: "全体を表示" }).click();
-    await page.waitForTimeout(180);
-    await checkNoOverflow(page);
-    await verifyConnectionEndpoints(page, "390px");
-    await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", "mobile notification");
-    for (const [selector, label] of [["#mobile-alerts-button", "mobile notification"], ["#mobile-menu", "mobile menu"], ["#new-service-button", "mobile create"], [".kp-canvas-controls button[aria-label='全体を表示']", "mobile canvas fit"]]) await expectReachable(page, selector, label);
-    await page.screenshot({ path: resolve(outputDirectory, "appearance-mobile-notice.png") });
+    mobileContext = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 1,
+      hasTouch: true,
+    });
+    const mobilePage = await mobileContext.newPage();
+    await mobilePage.goto(`${origin}/canvas`, { waitUntil: "networkidle" });
+    if (expectNotice) await expectVisible(mobilePage, "#dashboard-notice", "mobile dashboard notice");
+    await verifyMobileOverview(mobilePage, {
+      width: 390,
+      height: 844,
+      label: "390px",
+      minimumNameSize: 13,
+      minimumStateSize: 11,
+      outputDirectory,
+      fit: false,
+    });
+    await verifyMobileTapTrace(mobilePage, outputDirectory);
+    await verifyMobileOverview(mobilePage, {
+      width: 430,
+      height: 932,
+      label: "430px",
+      minimumNameSize: 13,
+      minimumStateSize: 11,
+      outputDirectory,
+    });
+    await verifyMobileOverview(mobilePage, {
+      width: 375,
+      height: 667,
+      label: "375px",
+      minimumNameSize: 12,
+      minimumStateSize: 10,
+      outputDirectory,
+    });
+    await verifyMobileOverview(mobilePage, {
+      width: 320,
+      height: 720,
+      label: "320px",
+      minimumNameSize: 12,
+      minimumStateSize: 10,
+      outputDirectory,
+    });
     if (expectNotice) {
-      await page.getByTestId("dashboard-notice-dismiss").click();
-      await page.waitForTimeout(4_200);
+      await mobilePage.getByTestId("dashboard-notice-dismiss").tap();
+      await mobilePage.waitForTimeout(4_200);
     }
-    await page.setViewportSize({ width: 320, height: 720 });
-    await page.waitForTimeout(180);
-    await page.getByRole("button", { name: "全体を表示" }).click();
-    await page.waitForTimeout(180);
-    await checkNoOverflow(page);
-    await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", "320px notification");
-    for (const [selector, label] of [["#mobile-alerts-button", "320px notification"], ["#mobile-menu", "320px menu"], ["#new-service-button", "320px create"], [".kp-canvas-controls button[aria-label='全体を表示']", "320px canvas fit"]]) await expectReachable(page, selector, label);
-    await page.screenshot({ path: resolve(outputDirectory, "appearance-mobile.png") });
-    await page.evaluate(() => fetch("/_fixture/clean"));
-    await page.waitForTimeout(4_200);
-    assert.equal(await page.locator("#mobile-alerts-count").isVisible(), false, "healthy state must clear the mobile notification badge");
-    await page.evaluate(() => fetch("/_fixture/state-error"));
-    await page.waitForTimeout(4_200);
-    await expectVisible(page, "#dashboard-notice", "sync failure notice");
-    await expectVisible(page, "#mobile-alerts-count", "sync failure mobile badge");
-    assert.equal((await page.locator("#mobile-alerts-count").innerText()).trim(), "1", "sync failure must create exactly one alert");
-    await page.screenshot({ path: resolve(outputDirectory, "appearance-sync-error-mobile.png") });
-    await page.getByTestId("dashboard-notice-dismiss").click();
-    await page.waitForTimeout(4_200);
-    assert.equal(await page.locator("#dashboard-notice").isVisible(), false, "dismissed sync failure notice must remain hidden across another failed poll");
-    await page.locator("#mobile-alerts-button").click();
-    await expectVisible(page, "#alerts-popover", "sync failure details from the notification button");
-    assert.match(await page.locator("#alerts-popover").innerText(), /Controlとの接続|temporarily unavailable/);
-    await page.evaluate(() => fetch("/_fixture/state-ok"));
-    await page.waitForTimeout(4_200);
-    assert.equal(await page.locator("#dashboard-notice").isVisible(), false, "recovered sync state must not retain an error notice");
-    assert.equal(await page.locator("#mobile-alerts-count").isVisible(), false, "recovered sync state must clear the mobile badge");
-    assert.match(await page.locator("#alerts-popover").innerText(), /問題はありません/);
+    await mobilePage.evaluate(() => fetch("/_fixture/clean"));
+    await mobilePage.waitForTimeout(4_200);
+    assert.equal(await mobilePage.locator("#mobile-alerts-count").isVisible(), false, "healthy state must clear the mobile notification badge");
+    await mobilePage.evaluate(() => fetch("/_fixture/state-error"));
+    await mobilePage.waitForTimeout(4_200);
+    await expectVisible(mobilePage, "#dashboard-notice", "sync failure notice");
+    await expectVisible(mobilePage, "#mobile-alerts-count", "sync failure mobile badge");
+    assert.equal((await mobilePage.locator("#mobile-alerts-count").innerText()).trim(), "1", "sync failure must create exactly one alert");
+    await mobilePage.screenshot({ path: resolve(outputDirectory, "appearance-sync-error-mobile.png") });
+    await mobilePage.getByTestId("dashboard-notice-dismiss").tap();
+    await mobilePage.waitForTimeout(4_200);
+    assert.equal(await mobilePage.locator("#dashboard-notice").isVisible(), false, "dismissed sync failure notice must remain hidden across another failed poll");
+    await mobilePage.locator("#mobile-alerts-button").tap();
+    await expectVisible(mobilePage, "#alerts-popover", "sync failure details from the notification button");
+    assert.match(await mobilePage.locator("#alerts-popover").innerText(), /Controlとの接続|temporarily unavailable/);
+    await mobilePage.evaluate(() => fetch("/_fixture/state-ok"));
+    await mobilePage.waitForTimeout(4_200);
+    assert.equal(await mobilePage.locator("#dashboard-notice").isVisible(), false, "recovered sync state must not retain an error notice");
+    assert.equal(await mobilePage.locator("#mobile-alerts-count").isVisible(), false, "recovered sync state must clear the mobile badge");
+    assert.match(await mobilePage.locator("#alerts-popover").innerText(), /問題はありません/);
     process.stdout.write(`Knotplane dashboard appearance E2E passed. Screenshots: ${outputDirectory}\n`);
   } finally {
+    await mobileContext?.close().catch(() => {});
     await browser?.close().catch(() => {});
     await close(server);
   }
