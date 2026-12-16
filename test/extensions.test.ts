@@ -288,6 +288,36 @@ test("AI planning uses an operator-allowlisted endpoint and still validates its 
   }
 });
 
+test("external planner responses count chunked bytes instead of trusting Content-Length", async () => {
+  const f = fixture();
+  const originalFetch = globalThis.fetch;
+  try {
+    await withEnvironment({
+      KNOTPLANE_AI_PLANNER_ADAPTER: undefined,
+      KNOTPLANE_AI_PLANNER_URL: "https://planner.example.test/v1/plan",
+      KNOTPLANE_AI_PLANNER_HOSTS: "planner.example.test",
+      KNOTPLANE_AI_PLANNER_TOKEN: "operator-token",
+    }, async () => {
+      let cancelled = false;
+      globalThis.fetch = (async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new TextEncoder().encode("x".repeat(128 * 1024 + 1))); },
+        cancel() { cancelled = true; },
+      }), {
+        status: 200,
+        headers: { "content-type": "application/json", "content-length": "1" },
+      })) as typeof fetch;
+      await assert.rejects(
+        () => call(f.context, "mcp", "ai_propose", { request: "please create a cache" }),
+        /size limit/,
+      );
+      assert.equal(cancelled, true);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    close(f);
+  }
+});
+
 test("provider inspection is owner-only, host-allowlisted, and strips response secrets", async () => {
   const f = fixture();
   const originalFetch = globalThis.fetch;
@@ -333,6 +363,199 @@ test("provider inspection is owner-only, host-allowlisted, and strips response s
   } finally {
     globalThis.fetch = originalFetch;
     close(f);
+  }
+});
+
+test("managed provider lifecycle is allowlisted and cannot delete imported resources", async () => {
+  const f = fixture();
+  const originalFetch = globalThis.fetch;
+  try {
+    const plugin = (await call(f.context, "plugins", "install", {
+      name: "managed-provider", version: "1.0.0",
+      manifest: { ...manifest, provider: { manage: true } },
+    })) as { id: string };
+    await withEnvironment({ KNOTPLANE_PROVIDER_MANAGE_HOSTS: "provider.example.test" }, async () => {
+      const requests: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        requests.push(body);
+        if (body.action === "create") return new Response(JSON.stringify({ externalRef: "remote-123", metadata: { token: "hidden", status: "created" } }), { status: 200 });
+        return new Response(JSON.stringify({ metadata: { status: body.action } }), { status: 200 });
+      }) as typeof fetch;
+      const created = (await call(f.context, "plugins", "provision", {
+        pluginId: plugin.id, name: "managed", config: { endpoint: "https://provider.example.test/v1", token: "provider-token" }, payload: { region: "jp" },
+      })) as { connection: { id: string; ownership: string }; metadata: Record<string, unknown> };
+      assert.equal(created.connection.ownership, "managed");
+      assert.deepEqual(created.metadata, { status: "created" });
+      await call(f.context, "plugins", "providerUpdate", { pluginId: plugin.id, connectionId: created.connection.id, payload: { size: "small" } });
+      const deleted = (await call(f.context, "plugins", "providerDelete", { pluginId: plugin.id, connectionId: created.connection.id })) as { state: string };
+      assert.equal(deleted.state, "detached");
+      assert.deepEqual(requests.map((request) => request.action), ["create", "update", "delete"]);
+      const imported = (await call(f.context, "plugins", "connect", {
+        pluginId: plugin.id, name: "imported", externalRef: "manual-remote", config: { endpoint: "https://provider.example.test/v1", token: "provider-token" },
+      })) as { id: string };
+      await assert.rejects(
+        () => call(f.context, "plugins", "providerDelete", { pluginId: plugin.id, connectionId: imported.id }),
+        /Imported/,
+      );
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    close(f);
+  }
+});
+
+test("managed provider creation persists an idempotent intent before dispatch and supports re-creation", async () => {
+  const f = fixture();
+  const originalFetch = globalThis.fetch;
+  try {
+    const plugin = (await call(f.context, "plugins", "install", {
+      name: "idempotent-provider", version: "1.0.0",
+      manifest: { ...manifest, provider: { manage: true } },
+    })) as { id: string };
+    await withEnvironment({ KNOTPLANE_PROVIDER_MANAGE_HOSTS: "provider.example.test" }, async () => {
+      const keys: string[] = [];
+      let createAttempts = 0;
+      globalThis.fetch = (async (_url, init) => {
+        const request = JSON.parse(String(init?.body)) as { action: string };
+        if (request.action === "create") {
+          keys.push(new Headers(init?.headers).get("idempotency-key") ?? "");
+          createAttempts += 1;
+          if (createAttempts === 1) throw new Error("provider timeout after accepting request");
+          return new Response(JSON.stringify({ externalRef: "remote-idempotent" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ metadata: { status: request.action } }), { status: 200 });
+      }) as typeof fetch;
+      const input = {
+        pluginId: plugin.id,
+        name: "orders",
+        config: { endpoint: "https://provider.example.test/v1", token: "operator-secret" },
+        payload: { region: "jp", plan: "small" },
+      };
+      await assert.rejects(() => call(f.context, "plugins", "provision", input), /provider timeout/);
+      await assert.rejects(
+        () => call(f.context, "plugins", "provision", { ...input, payload: { region: "us" } }),
+        /different content/,
+      );
+      assert.equal(keys.length, 1, "a conflicting request is rejected before provider dispatch");
+      const retried = (await call(f.context, "plugins", "provision", input)) as { connection: { id: string } };
+      assert.equal(keys.length, 2);
+      assert.ok(keys[0]);
+      assert.equal(keys[0], keys[1], "retry uses the persisted provider idempotency key");
+      await call(f.context, "plugins", "provision", input);
+      assert.equal(keys.length, 2, "a completed intent converges without a new provider create");
+      const parallel = { ...input, name: "parallel" };
+      const [first, second] = await Promise.all([
+        call(f.context, "plugins", "provision", parallel),
+        call(f.context, "plugins", "provision", parallel),
+      ]) as Array<{ connection: { id: string } }>;
+      assert.equal(first.connection.id, second.connection.id, "parallel creators converge on one local connection");
+      assert.equal(keys.length, 4);
+      assert.equal(keys[2], keys[3], "parallel creates use the same persisted provider key");
+      await call(f.context, "plugins", "providerDelete", { pluginId: plugin.id, connectionId: retried.connection.id });
+      await call(f.context, "plugins", "provision", input);
+      assert.equal(keys.length, 5);
+      assert.notEqual(keys[1], keys[4], "delete/re-create uses a fresh lifecycle intent");
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    close(f);
+  }
+});
+
+test("provider delete intent survives response loss, local rollback, concurrent retry, and re-creation", async () => {
+  const f = fixture();
+  const originalFetch = globalThis.fetch;
+  const restart = { store: null as Store | null };
+  try {
+    const plugin = (await call(f.context, "plugins", "install", {
+      name: "durable-delete-provider", version: "1.0.0",
+      manifest: { ...manifest, provider: { manage: true } },
+    })) as { id: string };
+    await withEnvironment({ KNOTPLANE_PROVIDER_MANAGE_HOSTS: "provider.example.test" }, async () => {
+      const deleteKeys: string[] = [];
+      let deletes = 0;
+      globalThis.fetch = (async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { action: string };
+        if (body.action === "create") return new Response(JSON.stringify({ externalRef: `remote-${deletes}` }), { status: 200 });
+        if (body.action === "delete") {
+          deleteKeys.push(new Headers(init?.headers).get("idempotency-key") ?? "");
+          deletes += 1;
+          if (deletes === 1) throw new Error("response lost after provider accepted delete");
+          return new Response(JSON.stringify({ metadata: { deleted: true } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ metadata: {} }), { status: 200 });
+      }) as typeof fetch;
+      const provision = {
+        pluginId: plugin.id,
+        name: "durable",
+        config: { endpoint: "https://provider.example.test/v1", token: "operator-secret" },
+        payload: { region: "jp" },
+      };
+      const created = (await call(f.context, "plugins", "provision", provision)) as { connection: { id: string } };
+      await assert.rejects(
+        () => call(f.context, "plugins", "providerDelete", { pluginId: plugin.id, connectionId: created.connection.id, payload: { reason: "retire" } }),
+        /response lost/,
+      );
+      const pending = f.store.db.prepare("SELECT state, request_secret FROM platform_plugin_provider_delete_intents WHERE connection_id = ?")
+        .get(created.connection.id) as { state: string; request_secret: string };
+      assert.equal(pending.state, "pending");
+      assert.notEqual(pending.request_secret, "", "pending retries retain only their encrypted request");
+      await assert.rejects(
+        () => call(f.context, "plugins", "providerUpdate", { pluginId: plugin.id, connectionId: created.connection.id, payload: {} }),
+        /deletion is in progress/,
+      );
+      await assert.rejects(
+        () => call(f.context, "plugins", "provision", provision),
+        /deletion is in progress/,
+      );
+
+      // A control restart must retain the encrypted retry request and key.
+      f.store.close();
+      restart.store = new Store(f.directory);
+      const restartContext: PlatformContext = { ...f.context, store: restart.store, changes: new Changes(restart.store) };
+      restart.store.db.exec("CREATE TRIGGER block_provider_detach BEFORE UPDATE ON platform_plugin_connections WHEN NEW.state = 'detached' BEGIN SELECT RAISE(ABORT, 'local detach failure'); END;");
+      await assert.rejects(
+        () => call(restartContext, "plugins", "providerDelete", { pluginId: plugin.id, connectionId: created.connection.id, payload: { reason: "retire" } }),
+        /local detach failure/,
+      );
+      assert.equal((restart.store.db.prepare("SELECT state FROM platform_plugin_connections WHERE id = ?").get(created.connection.id) as { state: string }).state, "connected");
+      assert.notEqual((restart.store.db.prepare("SELECT request_secret FROM platform_plugin_provider_delete_intents WHERE connection_id = ?").get(created.connection.id) as { request_secret: string }).request_secret, "");
+      restart.store.db.exec("DROP TRIGGER block_provider_detach");
+      const [first, second] = await Promise.all([
+        call(restartContext, "plugins", "providerDelete", { pluginId: plugin.id, connectionId: created.connection.id, payload: { reason: "retire" } }),
+        call(restartContext, "plugins", "providerDelete", { pluginId: plugin.id, connectionId: created.connection.id, payload: { reason: "retire" } }),
+      ]) as Array<{ state: string }>;
+      assert.equal(first.state, "detached");
+      assert.equal(second.state, "detached");
+      assert.ok(deleteKeys.every((key) => key === deleteKeys[0]), "all retries use one durable delete key");
+      const completedSecret = restart.store.db.prepare("SELECT request_secret, external_ref FROM platform_plugin_provider_delete_intents WHERE connection_id = ?")
+        .get(created.connection.id) as { request_secret: string; external_ref: string };
+      assert.equal(completedSecret.request_secret, "", "completion destroys replay-only secrets");
+      assert.equal(completedSecret.external_ref, "", "completion destroys external identifiers");
+
+      const recreated = (await call(restartContext, "plugins", "provision", provision)) as { connection: { id: string } };
+      assert.notEqual(recreated.connection.id, created.connection.id);
+      // Simulate a database written by the previous implementation, where a
+      // completed intent still had an encrypted request. install() must tombstone it before replay.
+      restart.store.db.prepare("UPDATE platform_plugin_provider_delete_intents SET request_secret = ?, external_ref = ? WHERE connection_id = ?")
+        .run(restart.store.vault.encrypt({ config: provision.config, payload: provision.payload }), "legacy-remote", created.connection.id);
+      restart.store.close();
+      restart.store = new Store(f.directory);
+      const repairedContext: PlatformContext = { ...f.context, store: restart.store, changes: new Changes(restart.store) };
+      const oldReplay = await call(repairedContext, "plugins", "providerDelete", { pluginId: plugin.id, connectionId: created.connection.id, payload: { reason: "retire" } }) as { state: string };
+      assert.equal(oldReplay.state, "detached");
+      const repairedSecret = restart.store.db.prepare("SELECT request_secret, external_ref FROM platform_plugin_provider_delete_intents WHERE connection_id = ?")
+        .get(created.connection.id) as { request_secret: string; external_ref: string };
+      assert.equal(repairedSecret.request_secret, "", "restart repair permanently removes legacy secrets");
+      assert.equal(repairedSecret.external_ref, "", "restart repair removes legacy identifiers");
+      assert.equal((restart.store.db.prepare("SELECT state FROM platform_plugin_connections WHERE id = ?").get(recreated.connection.id) as { state: string }).state, "connected");
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    restart.store?.close();
+    if (!restart.store) f.store.close();
+    rmSync(f.directory, { recursive: true, force: true });
   }
 });
 

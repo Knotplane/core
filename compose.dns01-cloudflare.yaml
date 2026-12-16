@@ -1,0 +1,36 @@
+# Explicit opt-in only. Use with:
+# docker compose -f compose.yaml -f compose.dns01-cloudflare.yaml up -d
+#
+# The external secret must contain a Cloudflare scoped API token and is never
+# expanded into Compose environment values. Preview hosts are constrained by
+# KNOTPLANE_DNS01_PREVIEW_SUFFIX, for example previews.example.com.
+services:
+  agent:
+    environment:
+      KNOTPLANE_ACME_RESOLVER: preview-dns01
+      KNOTPLANE_DNS01_PREVIEW_SUFFIX: ${KNOTPLANE_DNS01_PREVIEW_SUFFIX:?set a dedicated preview DNS suffix}
+
+  ingress:
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --providers.providersThrottleDuration=100ms
+      - --api.dashboard=false
+      - --log.level=INFO
+      - --accesslog=true
+      - --serversTransport.insecureSkipVerify=false
+      - --certificatesresolvers.preview-dns01.acme.email=${KNOTPLANE_DNS01_EMAIL:?set the ACME account email}
+      - --certificatesresolvers.preview-dns01.acme.storage=/certificates/acme-preview-dns01.json
+      - --certificatesresolvers.preview-dns01.acme.dnschallenge=true
+      - --certificatesresolvers.preview-dns01.acme.dnschallenge.provider=cloudflare
+      - --certificatesresolvers.preview-dns01.acme.dnschallenge.delaybeforecheck=5
+    environment:
+      CF_DNS_API_TOKEN_FILE: /run/secrets/knotplane_cloudflare_dns_token
+    secrets:
+      - knotplane_cloudflare_dns_token
+
+secrets:
+  knotplane_cloudflare_dns_token:
+    external: true

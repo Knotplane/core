@@ -13,7 +13,13 @@ export type OperationState =
   | "failed"
   | "cancelled";
 export type OperationKind = "reconcile" | "restart" | "rollback";
-export type ServiceKind = "web" | "bot";
+export type ServiceKind = "web" | "bot" | "job";
+/** A named volume managed by Knotplane and scoped to one service. */
+export interface ServiceVolume {
+  name: string;
+  mountPath: string;
+  readOnly?: boolean;
+}
 export type RpcSchema = "string" | "number" | "boolean" | "null" | { object: Record<string, RpcSchema> } | { array: RpcSchema } | { nullable: RpcSchema };
 export interface RpcMethod {
   input: RpcSchema[];
@@ -47,8 +53,11 @@ export interface ServiceSpec {
   links?: Record<string, string>;
   /** Optional argv executed once for a new revision before it can receive traffic. */
   preDeploy?: string[];
+  /** Required argv for a one-shot Job. The Agent preserves its terminal logs. */
+  command?: string[];
   rpc?: RpcContract;
   rpcBindings?: Record<string, RpcBinding>;
+  volumes?: ServiceVolume[];
   limits: { cpu?: number; memoryMB?: number; pids?: number };
 }
 
@@ -77,8 +86,10 @@ export interface ServiceSummary {
   bindings: Record<string, string>;
   links: Record<string, string>;
   preDeploy?: string[];
+  command?: string[];
   rpc?: RpcContract;
   rpcBindings: Record<string, RpcBinding>;
+  volumes: ServiceVolume[];
   limits: { cpu?: number; memoryMB?: number; pids?: number };
   variableNames: string[];
 }

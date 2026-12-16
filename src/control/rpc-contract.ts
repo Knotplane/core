@@ -46,7 +46,7 @@ export function rpcMethod(value: unknown): RpcMethod | null {
 }
 
 export function rpcContract(value: unknown, kind: ServiceKind, servicePort?: number): RpcContract | null {
-  if (!record(value) || !only(value, ["port", "versions"]) || typeof value.port !== "number" || !Number.isInteger(value.port) || value.port < 1024 || value.port > 65_535 || (kind === "web" && value.port === servicePort) || !record(value.versions)) return null;
+  if (kind === "job" || !record(value) || !only(value, ["port", "versions"]) || typeof value.port !== "number" || !Number.isInteger(value.port) || value.port < 1024 || value.port > 65_535 || (kind === "web" && value.port === servicePort) || !record(value.versions)) return null;
   const port = value.port;
   const versions = Object.entries(value.versions as Record<string, unknown>);
   if (versions.length === 0 || versions.length > 100 || versions.some(([version, methods]) => !versionName.test(version) || !record(methods))) return null;

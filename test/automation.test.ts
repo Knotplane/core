@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Changes } from "../src/control/changes.ts";
-import { execute, tick } from "../src/control/automation.ts";
+import { execute, receiveInboundWebhook, receiveProviderWebhook, tick } from "../src/control/automation.ts";
 import { Groups } from "../src/control/groups.ts";
 import type { PlatformContext } from "../src/control/platform-contract.ts";
 import { Store } from "../src/control/store.ts";
@@ -623,5 +623,55 @@ test("signed provider delivery events suppress bounced recipients without exposi
     else process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY = previous;
     if (previousProvider === undefined) delete process.env.KNOTPLANE_MAIL_PROVIDER_URL;
     else process.env.KNOTPLANE_MAIL_PROVIDER_URL = previousProvider;
+  }
+});
+
+test("public signed mail webhooks resolve their own scope and never trust unsigned payloads", async () => {
+  const previousEvent = process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY;
+  const previousProvider = process.env.KNOTPLANE_MAIL_PROVIDER_URL;
+  const previousDelivery = process.env.KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY;
+  const previousInbound = process.env.KNOTPLANE_MAIL_INBOUND_SIGNING_KEY;
+  process.env.KNOTPLANE_MAIL_EVENT_SIGNING_KEY = "event-signing-key-that-is-longer-than-thirty-two-characters";
+  process.env.KNOTPLANE_MAIL_PROVIDER_URL = "https://mail.example.test/send";
+  process.env.KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY = "provider-webhook-key-that-is-longer-than-thirty-two";
+  process.env.KNOTPLANE_MAIL_INBOUND_SIGNING_KEY = "inbound-webhook-key-that-is-longer-than-thirty-two-";
+  const f = fixture();
+  try {
+    const queue = (await run(f.context, "queues", "create", { name: "incoming" })) as Record<string, unknown>;
+    const mailbox = (await run(f.context, "mail", "create", {
+      name: "public-events", allowedFrom: ["noreply@example.test"], inboundToken: "inbound-public-events-token",
+    })) as Record<string, unknown>;
+    const mail = (await run(f.context, "mail", "send", {
+      mailboxId: mailbox.id, from: "noreply@example.test", to: "recipient@example.test", body: {},
+    })) as Record<string, unknown>;
+    const deliveryBody = JSON.stringify({ mailId: mail.id, eventId: "public-event-1", kind: "delivered" });
+    const deliverySignature = createHmac("sha256", process.env.KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY)
+      .update(deliveryBody).digest("hex");
+    assert.deepEqual(receiveProviderWebhook(f.store, deliveryBody, deliverySignature), {
+      id: mail.id, state: "delivered", event: "delivered", suppressed: false,
+    });
+    assert.throws(
+      () => receiveProviderWebhook(f.store, deliveryBody, "0".repeat(64)),
+      /signature/,
+    );
+    const inboundBody = JSON.stringify({
+      mailboxId: mailbox.id, eventId: "inbound-event-1", from: "sender@example.test", to: "noreply@example.test", subject: "hello", body: { text: "safe" }, queueId: queue.id,
+    });
+    const inboundSignature = createHmac("sha256", process.env.KNOTPLANE_MAIL_INBOUND_SIGNING_KEY)
+      .update(inboundBody).digest("hex");
+    const inbound = receiveInboundWebhook(f.store, inboundBody, inboundSignature);
+    assert.equal(inbound.state, "received");
+    assert.equal(receiveInboundWebhook(f.store, inboundBody, inboundSignature).replayed, true);
+    const received = (await run(f.context, "queues", "receive", { queueId: queue.id })) as Array<Record<string, unknown>>;
+    assert.equal((received[0]!.body as Record<string, unknown>).mailId, inbound.id);
+  } finally {
+    close(f);
+    const restore: Array<[string, string | undefined]> = [
+      ["KNOTPLANE_MAIL_EVENT_SIGNING_KEY", previousEvent],
+      ["KNOTPLANE_MAIL_PROVIDER_URL", previousProvider],
+      ["KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY", previousDelivery],
+      ["KNOTPLANE_MAIL_INBOUND_SIGNING_KEY", previousInbound],
+    ];
+    for (const [key, value] of restore) if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
 });

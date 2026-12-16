@@ -23,6 +23,9 @@ export type RailpackFile = {
   body: Buffer;
 };
 
+/** BuildKit secret inputs are materialised as mode-0600 temporary files. */
+export type BuildSecret = { id: string; value: string };
+
 export type RailpackTestCommand = {
   file: string;
   args: readonly string[];
@@ -48,18 +51,21 @@ export function setRailpackCommandRunnerForTests(runner: RailpackTestCommandRunn
  * Railpack's pinned BuildKit frontend. It never shells out or inherits the
  * Agent's credentials, SSH configuration, or environment.
  */
-export async function buildWithRailpack(files: readonly RailpackFile[], image: string): Promise<void> {
+export async function buildWithRailpack(files: readonly RailpackFile[], image: string, secrets: readonly BuildSecret[] = []): Promise<void> {
   validateImage(image);
   const sourceFiles = validateFiles(files);
+  const buildSecrets = validateBuildSecrets(secrets);
   if (!testCommandRunner) await assertTrustedTools();
 
   const root = await mkdtemp(join(tmpdir(), "knotplane-railpack-"));
   const sourceDirectory = join(root, "source");
   const planPath = join(root, "railpack-plan.json");
   const dockerConfig = join(root, "docker-config");
+  const secretDirectory = join(root, "secrets");
   try {
     await mkdir(sourceDirectory, { mode: 0o700 });
     await mkdir(dockerConfig, { mode: 0o700 });
+    await mkdir(secretDirectory, { mode: 0o700 });
     for (const file of sourceFiles) {
       const target = join(sourceDirectory, file.path);
       await mkdir(dirname(target), { recursive: true, mode: 0o700 });
@@ -67,6 +73,12 @@ export async function buildWithRailpack(files: readonly RailpackFile[], image: s
     }
 
     const environment = { PATH: "/usr/local/bin:/usr/bin:/bin", DOCKER_CONFIG: dockerConfig };
+    const secretArguments: string[] = [];
+    for (const secret of buildSecrets) {
+      const secretPath = join(secretDirectory, secret.id);
+      await writeFile(secretPath, secret.value, { mode: 0o600, flag: "wx" });
+      secretArguments.push("--secret", `id=${secret.id},src=${secretPath}`);
+    }
     await run({
       file: railpackPath,
       args: ["prepare", sourceDirectory, "--plan-out", planPath, "--hide-pretty-plan"],
@@ -81,6 +93,7 @@ export async function buildWithRailpack(files: readonly RailpackFile[], image: s
       args: [
         "buildx", "build", "--load", "--progress=plain", "--shm-size=64m",
         "--ulimit", "nofile=1024:1024", "--ulimit", "nproc=256:256",
+        ...secretArguments,
         "--build-arg", `BUILDKIT_SYNTAX=${frontend}`,
         "-f", planPath, "-t", image, sourceDirectory,
       ],
@@ -94,6 +107,51 @@ export async function buildWithRailpack(files: readonly RailpackFile[], image: s
   }
 }
 
+/** Builds an explicitly supplied root Dockerfile through the same pinned
+ * BuildKit client used by Railpack when BuildKit secrets are requested. */
+export async function buildDockerfileWithBuildkit(files: readonly RailpackFile[], image: string, secrets: readonly BuildSecret[]): Promise<void> {
+  validateImage(image);
+  const sourceFiles = validateFiles(files, true);
+  const dockerfile = sourceFiles.some((file) => file.path === "Dockerfile") ? "Dockerfile" : sourceFiles.some((file) => file.path === "dockerfile") ? "dockerfile" : null;
+  if (!dockerfile) throw new Error("Dockerfile build source requires a root Dockerfile");
+  const buildSecrets = validateBuildSecrets(secrets);
+  if (buildSecrets.length === 0) throw new Error("Dockerfile BuildKit secrets are required");
+  if (!testCommandRunner) await assertTrustedTools();
+  const root = await mkdtemp(join(tmpdir(), "knotplane-dockerfile-"));
+  const sourceDirectory = join(root, "source");
+  const dockerConfig = join(root, "docker-config");
+  const secretDirectory = join(root, "secrets");
+  try {
+    await mkdir(sourceDirectory, { mode: 0o700 }); await mkdir(dockerConfig, { mode: 0o700 }); await mkdir(secretDirectory, { mode: 0o700 });
+    for (const file of sourceFiles) {
+      const target = join(sourceDirectory, file.path);
+      await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      await writeFile(target, file.body, { mode: file.mode & 0o777, flag: "wx" });
+    }
+    const secretArguments: string[] = [];
+    for (const secret of buildSecrets) {
+      const path = join(secretDirectory, secret.id);
+      await writeFile(path, secret.value, { mode: 0o600, flag: "wx" });
+      secretArguments.push("--secret", `id=${secret.id},src=${path}`);
+    }
+    await run({ file: dockerPath, args: ["buildx", "build", "--load", "--progress=plain", "--shm-size=64m", "--ulimit", "nofile=1024:1024", "--ulimit", "nproc=256:256", ...secretArguments, "-f", join(sourceDirectory, dockerfile), "-t", image, sourceDirectory], cwd: root, env: { PATH: "/usr/local/bin:/usr/bin:/bin", DOCKER_CONFIG: dockerConfig }, timeout: timeoutMs, maxBuffer: maximumOutputBytes }, "Dockerfile BuildKit build failed");
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);
+  }
+}
+
+function validateBuildSecrets(secrets: readonly BuildSecret[]): BuildSecret[] {
+  if (!Array.isArray(secrets) || secrets.length > 32) throw new Error("Build secrets are invalid");
+  const result = secrets.map((secret) => {
+    if (!secret || typeof secret.id !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,62}$/.test(secret.id) ||
+      typeof secret.value !== "string" || secret.value.length < 1 || secret.value.length > 16_384 || /\0/.test(secret.value))
+      throw new Error("Build secrets are invalid");
+    return { id: secret.id, value: secret.value };
+  });
+  if (new Set(result.map((secret) => secret.id)).size !== result.length) throw new Error("Build secrets must use unique IDs");
+  return result;
+}
+
 function validateImage(image: string): void {
   try {
     if (image.length > 255) throw new Error("too long");
@@ -103,7 +161,7 @@ function validateImage(image: string): void {
   }
 }
 
-function validateFiles(files: readonly RailpackFile[]): RailpackFile[] {
+function validateFiles(files: readonly RailpackFile[], allowDockerfile = false): RailpackFile[] {
   if (!Array.isArray(files) || files.length === 0 || files.length > maximumFiles)
     throw new Error("Railpack build source is invalid");
   const paths = new Set<string>();
@@ -130,7 +188,7 @@ function validateFiles(files: readonly RailpackFile[]): RailpackFile[] {
     }
   }
   if (output.length === 0) throw new Error("Railpack build source has no eligible files");
-  if (output.some((file) => file.path === "Dockerfile" || file.path === "dockerfile"))
+  if (!allowDockerfile && output.some((file) => file.path === "Dockerfile" || file.path === "dockerfile"))
     throw new Error("Railpack build source must not include a Dockerfile");
   return output;
 }

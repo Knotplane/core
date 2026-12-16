@@ -261,6 +261,32 @@ operatorが所有する絶対パスのbind mountを設定した場合だけ有�
 [runtime](docs/runtime.md)、[P1B–P2の境界](docs/through-p2.md)、
 [Service Binding RPC](docs/service-rpc.md)を参照してください。
 
+### 実装ドキュメントの入口
+
+P2のPlatform domainと権限・承認・Capabilityの共通ルールは
+[Platform API](docs/platform.md)です。個別のResourceと運用機能は次の資料を参照してください。
+
+- Queue、Cron、Actor、Workflow、メールは[Automation](docs/automation.md)、trusted Worker、
+  Session、Sandbox、Dynamic Siteは[Runtime](docs/runtime.md)、PluginとAI変更支援は
+  [Extensions](docs/extensions.md)です。
+- Teamの招待・Project/Environment単位のroleは[Team access](docs/team-access.md)、ownerだけが
+  実行できるコンテナ診断と一時tunnelは[Operations console](docs/operations-console.md)です。
+- Web/Bot/one-off Jobの永続Volume、managed PostgreSQLの任意PgBouncer poolは
+  [P1B–P2の境界](docs/through-p2.md#available-flows)を参照してください。Volumeを宣言から外しても
+  データは自動削除されず、poolは新しいPostgreSQL Resource作成時だけ選択できます。
+- 大きなバイナリ、署名URL、multipart、versioning、外部S3互換providerは
+  [Object storage](docs/object-storage.md)です。小さいbase64 record storeの`buckets`とは別機能です。
+- P2J–P2Nのroute access/rate limit/cache、Secrets/Flags、画像・Browser、Event stream/Pipeline/
+  Analytics、AI Gateway/Vectorは[Route policies](docs/route-policies.md)、
+  [Configuration services](docs/config-services.md)、[Media tools](docs/media-tools.md)、
+  [Event streams](docs/event-streams.md)、[AI services](docs/ai-services.md)を参照してください。
+  Image/Browser操作を有効にする時だけ専用worker imageを
+  `docker build -f Dockerfile.media-worker -t knotplane/media-worker:local .` で用意します。
+  Browserの対象originは既定で空の`KNOTPLANE_BROWSER_ALLOWED_ORIGINS`に完全一致で明示します。
+
+これらはローカルControlの実装と設定手順です。外部Provider、公開DNS/TLS、実受信者メール、
+本番ホストの運用実証の範囲は[外部検証の範囲](#外部検証の範囲)を確認してください。
+
 P2Dのreplicaとscale-to-zeroは公開されたstateless Web serviceに限ります。DB、Queue consumer、Bot、
 WebSocket、shared volumeには適用できません。単一DockerホストのためHA、複数node/region、自動再配置、
 外部Providerのdelivery保証はありません。

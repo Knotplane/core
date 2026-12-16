@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { boundedUtf8 } from "./body.ts";
 import type { PlatformContext, PlatformDeps } from "./platform-contract.ts";
 
 const apiVersion = "knotplane.platform/v1";
@@ -33,7 +34,38 @@ type ConnectionRow = {
   group_id: string;
   name: string;
   external_ref: string | null;
+  ownership: "managed" | "imported";
   state: "connected" | "detached";
+  created_at: number;
+  updated_at: number;
+};
+type ProviderIntentRow = {
+  id: string;
+  plugin_id: string;
+  environment_id: string;
+  group_id: string;
+  name: string;
+  content_digest: string;
+  idempotency_key: string;
+  connection_id: string;
+  request_secret: string;
+  state: "pending" | "completed";
+  external_ref: string | null;
+  created_at: number;
+  updated_at: number;
+};
+type ProviderDeleteIntentRow = {
+  id: string;
+  plugin_id: string;
+  environment_id: string;
+  group_id: string;
+  connection_id: string;
+  name: string;
+  external_ref: string;
+  payload_digest: string;
+  idempotency_key: string;
+  request_secret: string;
+  state: "pending" | "completed";
   created_at: number;
   updated_at: number;
 };
@@ -41,7 +73,7 @@ type Manifest = {
   apiVersion: typeof apiVersion;
   operations: string[];
   tools: string[];
-  provider: { inspect: boolean };
+  provider: { inspect: boolean; manage: boolean };
 };
 
 type ProviderConnectionConfig = {
@@ -112,6 +144,21 @@ function bytes(value: unknown, label: string, maximum: number): string {
   return encoded;
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value === "boolean" || typeof value === "string")
+    return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("Provider request contains an invalid number");
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (!value || typeof value !== "object") throw new Error("Provider request is not JSON");
+  return `{${Object.entries(value as Row)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, nested]) => `${JSON.stringify(key)}:${canonicalJson(nested)}`)
+    .join(",")}}`;
+}
+
 function audit(
   db: DatabaseSync,
   action: string,
@@ -163,7 +210,7 @@ function manifest(value: unknown): Manifest {
   )
     throw new Error("Plugin manifest tools are invalid");
   const providerInput = input.provider === undefined ? {} : object(input.provider, "provider");
-  if (Object.keys(providerInput).some((key) => key !== "inspect"))
+  if (Object.keys(providerInput).some((key) => key !== "inspect" && key !== "manage"))
     throw new Error("Plugin provider capabilities are invalid");
   if (
     providerInput.inspect !== undefined &&
@@ -171,11 +218,17 @@ function manifest(value: unknown): Manifest {
     providerInput.inspect !== false
   )
     throw new Error("Plugin provider inspect capability is invalid");
+  if (
+    providerInput.manage !== undefined &&
+    providerInput.manage !== true &&
+    providerInput.manage !== false
+  )
+    throw new Error("Plugin provider manage capability is invalid");
   const parsed: Manifest = {
     apiVersion,
     operations: [...new Set(operations)].sort(),
     tools: [...new Set(tools)].sort(),
-    provider: { inspect: providerInput.inspect === true },
+    provider: { inspect: providerInput.inspect === true, manage: providerInput.manage === true },
   };
   bytes(parsed, "Plugin manifest", maxManifestBytes);
   return parsed;
@@ -217,6 +270,7 @@ function connectionSummary(row: ConnectionRow) {
     name: row.name,
     state: row.state,
     hasExternalReference: row.external_ref !== null,
+    ownership: row.ownership,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -244,6 +298,7 @@ export function install(store: PlatformDeps["store"]): void {
       group_id TEXT NOT NULL,
       name TEXT NOT NULL,
       external_ref TEXT,
+      ownership TEXT NOT NULL DEFAULT 'imported' CHECK(ownership IN ('managed','imported')),
       config_secret TEXT,
       state TEXT NOT NULL CHECK(state IN ('connected','detached')),
       created_at INTEGER NOT NULL,
@@ -252,7 +307,55 @@ export function install(store: PlatformDeps["store"]): void {
     );
     CREATE INDEX IF NOT EXISTS platform_plugins_scope ON platform_plugins(environment_id, group_id);
     CREATE INDEX IF NOT EXISTS platform_plugin_connections_scope ON platform_plugin_connections(environment_id, group_id);
+    CREATE TABLE IF NOT EXISTS platform_plugin_provider_intents (
+      id TEXT PRIMARY KEY,
+      plugin_id TEXT NOT NULL REFERENCES platform_plugins(id),
+      environment_id TEXT NOT NULL REFERENCES environments(id),
+      group_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      content_digest TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      connection_id TEXT NOT NULL UNIQUE,
+      request_secret TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','completed')),
+      external_ref TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(plugin_id, environment_id, group_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS platform_plugin_provider_intents_scope ON platform_plugin_provider_intents(environment_id, group_id);
+    CREATE TABLE IF NOT EXISTS platform_plugin_provider_delete_intents (
+      id TEXT PRIMARY KEY,
+      plugin_id TEXT NOT NULL REFERENCES platform_plugins(id),
+      environment_id TEXT NOT NULL REFERENCES environments(id),
+      group_id TEXT NOT NULL,
+      connection_id TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      external_ref TEXT NOT NULL,
+      payload_digest TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      request_secret TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','completed')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS platform_plugin_provider_delete_scope ON platform_plugin_provider_delete_intents(plugin_id, environment_id, group_id, name, state);
   `);
+  try { store.db.exec("ALTER TABLE platform_plugin_connections ADD COLUMN ownership TEXT NOT NULL DEFAULT 'imported'"); } catch { /* Existing stores already have the column. */ }
+  // Recover an older partial delete deterministically. New delete completion is
+  // one transaction, but this protects stores created by a previous Control
+  // version that had already recorded completion before a local detach.
+  store.db.prepare(`UPDATE platform_plugin_connections
+    SET state = 'detached', external_ref = NULL, config_secret = NULL, updated_at = ?
+    WHERE state = 'connected' AND id IN (
+      SELECT connection_id FROM platform_plugin_provider_delete_intents WHERE state = 'completed'
+    )`).run(Date.now());
+  // request_secret is NOT NULL for backwards-compatible table creation. An
+  // empty string is an intentional tombstone: completed intents never decrypt
+  // it, while pending intents retain their encrypted replay request.
+  store.db.prepare(`UPDATE platform_plugin_provider_delete_intents
+    SET request_secret = '', external_ref = '' WHERE state = 'completed' AND (request_secret <> '' OR external_ref <> '')`)
+    .run();
 }
 
 function plugin(ctx: PlatformContext, id: string): PluginRow {
@@ -270,7 +373,7 @@ function connection(ctx: PlatformContext, id: string): ConnectionRow {
   if (!uuid.test(id)) throw new Error("Connection id is invalid");
   const row = ctx.store.db
     .prepare(
-      "SELECT id,plugin_id,environment_id,group_id,name,external_ref,state,created_at,updated_at FROM platform_plugin_connections WHERE id = ? AND environment_id = ? AND group_id = ?",
+      "SELECT id,plugin_id,environment_id,group_id,name,external_ref,ownership,state,created_at,updated_at FROM platform_plugin_connections WHERE id = ? AND environment_id = ? AND group_id = ?",
     )
     .get(id, ctx.environmentId, ctx.groupId) as ConnectionRow | undefined;
   if (!row) throw new Error("Plugin connection is unavailable in this group");
@@ -514,12 +617,8 @@ function endpoint(value: string, label: string, allowlist: string): URL {
 }
 
 async function responseJson(response: Response, label: string, maximum: number): Promise<unknown> {
+  const body = await boundedUtf8(response, maximum, `${label} response`);
   if (!response.ok) throw new Error(`${label} failed with HTTP ${response.status}`);
-  const contentLength = Number(response.headers.get("content-length") ?? "0");
-  if (!Number.isFinite(contentLength) || contentLength > maximum)
-    throw new Error(`${label} response exceeds its size limit`);
-  const body = await response.text();
-  if (Buffer.byteLength(body) > maximum) throw new Error(`${label} response exceeds its size limit`);
   try {
     return JSON.parse(body);
   } catch {
@@ -607,6 +706,342 @@ async function inspectProvider(ctx: PlatformContext, item: PluginRow, input: Row
   return { connection: connectionSummary(selected), metadata };
 }
 
+function providerResult(value: unknown, label: string): { externalRef?: string; metadata?: unknown } {
+  const result = object(value, label);
+  const externalRef = result.externalRef === undefined ? undefined : optionalText(result.externalRef, "Provider externalRef", 512);
+  if (externalRef === null) throw new Error("Provider externalRef is invalid");
+  return { ...(externalRef === undefined ? {} : { externalRef }), ...(result.metadata === undefined ? {} : { metadata: sanitiseProviderValue(result.metadata) }) };
+}
+
+function providerManagementAllowed(item: PluginRow): void {
+  if (item.enabled !== 1) throw new Error("Plugin is disabled");
+  if (!parseManifest(item.manifest_json).provider.manage)
+    throw new Error("Plugin does not declare provider lifecycle management");
+}
+
+function providerIntent(
+  ctx: PlatformContext,
+  item: PluginRow,
+  name: string,
+  contentDigest: string,
+  requestSecret: string,
+): ProviderIntentRow {
+  if (pendingDeleteForName(ctx, item, name))
+    throw new Error("Provider deletion is in progress for this connection name");
+  const existing = ctx.store.db.prepare(`SELECT * FROM platform_plugin_provider_intents
+    WHERE plugin_id = ? AND environment_id = ? AND group_id = ? AND name = ?`)
+    .get(item.id, ctx.environmentId, ctx.groupId, name) as ProviderIntentRow | undefined;
+  if (existing) {
+    if (existing.content_digest !== contentDigest)
+      throw new Error("Provider connection name is already being created with different content");
+    return existing;
+  }
+  const previous = ctx.store.db.prepare("SELECT id, state, ownership FROM platform_plugin_connections WHERE plugin_id = ? AND name = ?")
+    .get(item.id, name) as { id: string; state: string; ownership: string } | undefined;
+  if (previous) {
+    if (previous.state !== "detached" || previous.ownership !== "managed")
+      throw new Error("Plugin connection name already exists");
+    // The prior provider delete completed before this new lifecycle. Removing
+    // its detached local record lets the new pending intent own a fresh id.
+    ctx.store.db.prepare("DELETE FROM platform_plugin_connections WHERE id = ? AND state = 'detached' AND ownership = 'managed'")
+      .run(previous.id);
+  }
+  const id = randomUUID();
+  const idempotencyKey = `kp_plugin_${createHash("sha256")
+    // Stored intent identity keeps retries stable. A delete/re-create starts
+    // a new intent so it cannot replay a prior, deleted remote object.
+    .update(`${id}:${item.id}:${ctx.environmentId}:${ctx.groupId}:${name}:${contentDigest}`)
+    .digest("base64url")}`;
+  const now = Date.now();
+  try {
+    ctx.store.db.prepare(`INSERT INTO platform_plugin_provider_intents(
+      id,plugin_id,environment_id,group_id,name,content_digest,idempotency_key,connection_id,request_secret,state,external_ref,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,'pending',NULL,?,?)`).run(
+      id,
+      item.id,
+      ctx.environmentId,
+      ctx.groupId,
+      name,
+      contentDigest,
+      idempotencyKey,
+      randomUUID(),
+      requestSecret,
+      now,
+      now,
+    );
+  } catch {
+    // A concurrent creator won the unique scope/name race. Re-read it and
+    // compare the digest before any request can leave this process.
+    const raced = ctx.store.db.prepare(`SELECT * FROM platform_plugin_provider_intents
+      WHERE plugin_id = ? AND environment_id = ? AND group_id = ? AND name = ?`)
+      .get(item.id, ctx.environmentId, ctx.groupId, name) as ProviderIntentRow | undefined;
+    if (!raced || raced.content_digest !== contentDigest)
+      throw new Error("Provider connection name is already being created with different content");
+    return raced;
+  }
+  return ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_intents WHERE id = ?")
+    .get(id) as ProviderIntentRow;
+}
+
+function completedProviderConnection(ctx: PlatformContext, intent: ProviderIntentRow): ConnectionRow {
+  if (intent.state !== "completed") throw new Error("Provider creation is not complete");
+  const selected = connection(ctx, intent.connection_id);
+  if (selected.plugin_id !== intent.plugin_id || selected.name !== intent.name || selected.ownership !== "managed")
+    throw new Error("Provider creation record is inconsistent");
+  return selected;
+}
+
+function pendingDeleteForConnection(ctx: PlatformContext, connectionId: string): boolean {
+  return Boolean(ctx.store.db.prepare(`SELECT 1 FROM platform_plugin_provider_delete_intents
+    WHERE connection_id = ? AND environment_id = ? AND group_id = ? AND state = 'pending'`)
+    .get(connectionId, ctx.environmentId, ctx.groupId));
+}
+
+function pendingDeleteForName(ctx: PlatformContext, item: PluginRow, name: string): boolean {
+  return Boolean(ctx.store.db.prepare(`SELECT 1 FROM platform_plugin_provider_delete_intents
+    WHERE plugin_id = ? AND environment_id = ? AND group_id = ? AND name = ? AND state = 'pending'`)
+    .get(item.id, ctx.environmentId, ctx.groupId, name));
+}
+
+function providerDeleteIntent(
+  ctx: PlatformContext,
+  item: PluginRow,
+  selected: ConnectionRow,
+  config: ProviderConnectionConfig,
+  payload: unknown,
+): ProviderDeleteIntentRow {
+  const digest = createHash("sha256").update(canonicalJson({
+    pluginId: item.id,
+    environmentId: ctx.environmentId,
+    groupId: ctx.groupId,
+    connectionId: selected.id,
+    externalRef: selected.external_ref,
+    payload,
+  })).digest("hex");
+  const existing = ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_delete_intents WHERE connection_id = ?")
+    .get(selected.id) as ProviderDeleteIntentRow | undefined;
+  if (existing) {
+    if (existing.payload_digest !== digest)
+      throw new Error("Provider deletion is already pending with different content");
+    return existing;
+  }
+  const id = randomUUID();
+  const now = Date.now();
+  try {
+    ctx.store.db.prepare(`INSERT INTO platform_plugin_provider_delete_intents(
+      id,plugin_id,environment_id,group_id,connection_id,name,external_ref,payload_digest,idempotency_key,request_secret,state,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)`).run(
+      id,
+      item.id,
+      ctx.environmentId,
+      ctx.groupId,
+      selected.id,
+      selected.name,
+      selected.external_ref,
+      digest,
+      `kp_plugin_delete_${createHash("sha256").update(`${id}:${digest}`).digest("base64url")}`,
+      ctx.store.vault.encrypt({ config, payload }),
+      now,
+      now,
+    );
+  } catch {
+    const raced = ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_delete_intents WHERE connection_id = ?")
+      .get(selected.id) as ProviderDeleteIntentRow | undefined;
+    if (!raced || raced.payload_digest !== digest)
+      throw new Error("Provider deletion is already pending with different content");
+    return raced;
+  }
+  return ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_delete_intents WHERE id = ?")
+    .get(id) as ProviderDeleteIntentRow;
+}
+
+function completedDeleteSummary(intent: ProviderDeleteIntentRow) {
+  return {
+    id: intent.connection_id,
+    pluginId: intent.plugin_id,
+    environmentId: intent.environment_id,
+    groupId: intent.group_id,
+    name: intent.name,
+    state: "detached",
+    hasExternalReference: false,
+    ownership: "managed" as const,
+  };
+}
+
+function completeProviderDelete(ctx: PlatformContext, intent: ProviderDeleteIntentRow): ReturnType<typeof completedDeleteSummary> {
+  if (intent.state === "completed") return completedDeleteSummary(intent);
+  ctx.store.db.exec("SAVEPOINT platform_provider_delete_completion");
+  try {
+    // This predicate names the original connection. A late response for an
+    // old delete can never detach a later connection that reused the name.
+    ctx.store.db.prepare(`UPDATE platform_plugin_connections
+      SET state = 'detached', external_ref = NULL, config_secret = NULL, updated_at = ?
+      WHERE id = ? AND plugin_id = ? AND environment_id = ? AND group_id = ? AND ownership = 'managed'`)
+      .run(Date.now(), intent.connection_id, intent.plugin_id, intent.environment_id, intent.group_id);
+    ctx.store.db.prepare("DELETE FROM platform_plugin_provider_intents WHERE connection_id = ?")
+      .run(intent.connection_id);
+    ctx.store.db.prepare(`UPDATE platform_plugin_provider_delete_intents
+      SET state = 'completed', request_secret = '', external_ref = '', updated_at = ? WHERE id = ? AND state = 'pending'`)
+      .run(Date.now(), intent.id);
+    ctx.store.db.exec("RELEASE SAVEPOINT platform_provider_delete_completion");
+  } catch (error) {
+    ctx.store.db.exec("ROLLBACK TO SAVEPOINT platform_provider_delete_completion; RELEASE SAVEPOINT platform_provider_delete_completion");
+    const completed = ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_delete_intents WHERE id = ?")
+      .get(intent.id) as ProviderDeleteIntentRow | undefined;
+    if (completed?.state === "completed") return completedDeleteSummary(completed);
+    throw error;
+  }
+  return completedDeleteSummary(ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_delete_intents WHERE id = ?")
+    .get(intent.id) as ProviderDeleteIntentRow);
+}
+
+function completeProviderIntent(
+  ctx: PlatformContext,
+  item: PluginRow,
+  intent: ProviderIntentRow,
+  config: ProviderConnectionConfig,
+  externalRef: string,
+): ConnectionRow {
+  const current = ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_intents WHERE id = ?")
+    .get(intent.id) as ProviderIntentRow | undefined;
+  if (!current) throw new Error("Provider creation intent is unavailable");
+  if (current.state === "completed") return completedProviderConnection(ctx, current);
+  const now = Date.now();
+  ctx.store.db.exec("SAVEPOINT platform_provider_create_completion");
+  try {
+    ctx.store.db.prepare(`INSERT INTO platform_plugin_connections(
+      id,plugin_id,environment_id,group_id,name,external_ref,ownership,config_secret,state,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?, 'managed', ?, 'connected', ?, ?)`)
+      .run(intent.connection_id, item.id, ctx.environmentId, ctx.groupId, intent.name, externalRef, ctx.store.vault.encrypt(config), now, now);
+    ctx.store.db.prepare(`UPDATE platform_plugin_provider_intents
+      SET state = 'completed', external_ref = ?, updated_at = ? WHERE id = ? AND state = 'pending'`)
+      .run(externalRef, now, intent.id);
+    ctx.store.db.exec("RELEASE SAVEPOINT platform_provider_create_completion");
+  } catch (error) {
+    ctx.store.db.exec("ROLLBACK TO SAVEPOINT platform_provider_create_completion; RELEASE SAVEPOINT platform_provider_create_completion");
+    const completed = ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_intents WHERE id = ?")
+      .get(intent.id) as ProviderIntentRow | undefined;
+    if (completed?.state === "completed") return completedProviderConnection(ctx, completed);
+    throw error;
+  }
+  return completedProviderConnection(
+    ctx,
+    ctx.store.db.prepare("SELECT * FROM platform_plugin_provider_intents WHERE id = ?")
+      .get(intent.id) as ProviderIntentRow,
+  );
+}
+
+async function providerRequest(
+  ctx: PlatformContext,
+  item: PluginRow,
+  config: ProviderConnectionConfig,
+  action: "create" | "update" | "delete",
+  externalRef: string | null,
+  payload: unknown,
+  idempotencyKey?: string,
+): Promise<{ externalRef?: string; metadata?: unknown }> {
+  providerManagementAllowed(item);
+  const url = endpoint(config.endpoint, "Provider endpoint", "KNOTPLANE_PROVIDER_MANAGE_HOSTS");
+  bytes(payload, "Provider payload", 64 * 1024);
+  const response = await fetch(url, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+    headers: {
+      "content-type": "application/json",
+      ...(config.token ? { authorization: `Bearer ${config.token}` } : {}),
+      ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
+    },
+    body: JSON.stringify({ action, externalRef, payload, environmentId: ctx.environmentId, groupId: ctx.groupId }),
+  });
+  return providerResult(await responseJson(response, "Provider lifecycle operation", maxProviderResponseBytes), "Provider lifecycle response");
+}
+
+async function provisionProvider(ctx: PlatformContext, item: PluginRow, input: Row) {
+  requireOwner(ctx, "Provider provisioning");
+  const name = text(input.name, "name");
+  const config = input.config === undefined ? {} : object(input.config, "config");
+  bytes(config, "Plugin connection config", maxConnectionBytes);
+  const decoded = (() => {
+    const endpointValue = nonEmptyText(config.endpoint, "Provider endpoint", 1_024);
+    const token = config.token === undefined ? undefined : nonEmptyText(config.token, "Provider token", 8_192);
+    if (Object.keys(config).some((key) => key !== "endpoint" && key !== "token"))
+      throw new Error("Provider connection config is invalid");
+    return { endpoint: endpointValue, ...(token === undefined ? {} : { token }) };
+  })();
+  const payload = input.payload ?? {};
+  bytes(payload, "Provider payload", 64 * 1024);
+  providerManagementAllowed(item);
+  endpoint(decoded.endpoint, "Provider endpoint", "KNOTPLANE_PROVIDER_MANAGE_HOSTS");
+  const contentDigest = createHash("sha256")
+    .update(canonicalJson({
+      pluginId: item.id,
+      environmentId: ctx.environmentId,
+      groupId: ctx.groupId,
+      name,
+      config: decoded,
+      payload,
+    }))
+    .digest("hex");
+  const intent = providerIntent(
+    ctx,
+    item,
+    name,
+    contentDigest,
+    ctx.store.vault.encrypt({ config: decoded, payload }),
+  );
+  if (intent.state === "completed")
+    return { connection: connectionSummary(completedProviderConnection(ctx, intent)) };
+  const request = ctx.store.vault.decrypt<unknown>(intent.request_secret);
+  const requestInput = object(request, "Stored provider creation request");
+  const requestConfig = object(requestInput.config, "Stored provider connection config") as ProviderConnectionConfig;
+  const requestPayload = requestInput.payload ?? {};
+  const result = await providerRequest(ctx, item, requestConfig, "create", null, requestPayload, intent.idempotency_key);
+  if (!result.externalRef) throw new Error("Provider create response must include externalRef");
+  const created = completeProviderIntent(ctx, item, intent, requestConfig, result.externalRef);
+  audit(ctx.store.db, "platform.plugin.provider_created", created.id, { pluginId: item.id });
+  return { connection: connectionSummary(created), ...(result.metadata === undefined ? {} : { metadata: result.metadata }) };
+}
+
+async function updateProvider(ctx: PlatformContext, item: PluginRow, input: Row) {
+  requireOwner(ctx, "Provider update");
+  const selected = connection(ctx, text(input.connectionId, "connectionId", uuid));
+  if (selected.plugin_id !== item.id || selected.state !== "connected" || selected.ownership !== "managed")
+    throw new Error("Only a managed provider resource can be updated");
+  if (pendingDeleteForConnection(ctx, selected.id))
+    throw new Error("Provider deletion is in progress");
+  const result = await providerRequest(ctx, item, connectionConfig(ctx, selected.id), "update", selected.external_ref, input.payload ?? {});
+  const externalRef = result.externalRef ?? selected.external_ref;
+  ctx.store.db.prepare("UPDATE platform_plugin_connections SET external_ref = ?, updated_at = ? WHERE id = ?").run(externalRef, Date.now(), selected.id);
+  audit(ctx.store.db, "platform.plugin.provider_updated", selected.id, { pluginId: item.id });
+  return { connection: connectionSummary(connection(ctx, selected.id)), ...(result.metadata === undefined ? {} : { metadata: result.metadata }) };
+}
+
+async function deleteProvider(ctx: PlatformContext, item: PluginRow, input: Row) {
+  requireOwner(ctx, "Provider delete");
+  const connectionId = text(input.connectionId, "connectionId", uuid);
+  const existingIntent = ctx.store.db.prepare(`SELECT * FROM platform_plugin_provider_delete_intents
+    WHERE connection_id = ? AND environment_id = ? AND group_id = ?`)
+    .get(connectionId, ctx.environmentId, ctx.groupId) as ProviderDeleteIntentRow | undefined;
+  if (existingIntent?.state === "completed") {
+    if (existingIntent.plugin_id !== item.id) throw new Error("Plugin connection is unavailable in this group");
+    return completedDeleteSummary(existingIntent);
+  }
+  const selected = connection(ctx, connectionId);
+  if (selected.plugin_id !== item.id || selected.state !== "connected" || selected.ownership !== "managed")
+    throw new Error("Imported provider resources cannot be deleted by Knotplane");
+  const payload = input.payload ?? {};
+  bytes(payload, "Provider payload", 64 * 1024);
+  const intent = providerDeleteIntent(ctx, item, selected, connectionConfig(ctx, selected.id), payload);
+  if (intent.state === "completed") return completedDeleteSummary(intent);
+  const request = object(ctx.store.vault.decrypt<unknown>(intent.request_secret), "Stored provider deletion request");
+  const config = object(request.config, "Stored provider connection config") as ProviderConnectionConfig;
+  await providerRequest(ctx, item, config, "delete", intent.external_ref, request.payload ?? {}, intent.idempotency_key);
+  const result = completeProviderDelete(ctx, intent);
+  audit(ctx.store.db, "platform.plugin.provider_deleted", selected.id, { pluginId: item.id });
+  return result;
+}
+
 function inspect(ctx: PlatformContext, input: Row) {
   const tool = optionalText(input.tool, "tool", 96);
   if (!tool) throw new Error("MCP tool is required");
@@ -634,7 +1069,7 @@ async function plugins(
     return (
       ctx.store.db
         .prepare(
-          "SELECT id,plugin_id,environment_id,group_id,name,external_ref,state,created_at,updated_at FROM platform_plugin_connections WHERE environment_id = ? AND group_id = ? ORDER BY name",
+          "SELECT id,plugin_id,environment_id,group_id,name,external_ref,ownership,state,created_at,updated_at FROM platform_plugin_connections WHERE environment_id = ? AND group_id = ? ORDER BY name",
         )
         .all(ctx.environmentId, ctx.groupId) as ConnectionRow[]
     ).map(connectionSummary);
@@ -651,6 +1086,12 @@ async function plugins(
       plugin(ctx, text(input.pluginId, "pluginId", uuid)),
       input,
     );
+  if (action === "provision")
+    return provisionProvider(ctx, plugin(ctx, text(input.pluginId, "pluginId", uuid)), input);
+  if (action === "providerUpdate")
+    return updateProvider(ctx, plugin(ctx, text(input.pluginId, "pluginId", uuid)), input);
+  if (action === "providerDelete")
+    return deleteProvider(ctx, plugin(ctx, text(input.pluginId, "pluginId", uuid)), input);
   requireOwner(ctx, `Plugin ${action}`);
   if (action === "install") {
     const name = text(input.name, "name");
@@ -726,7 +1167,7 @@ async function plugins(
     try {
       ctx.store.db
         .prepare(
-          "INSERT INTO platform_plugin_connections(id,plugin_id,environment_id,group_id,name,external_ref,config_secret,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO platform_plugin_connections(id,plugin_id,environment_id,group_id,name,external_ref,ownership,config_secret,state,created_at,updated_at) VALUES(?,?,?,?,?,?,'imported',?,?,?,?)",
         )
         .run(
           id,
@@ -811,6 +1252,12 @@ export function removeGroup(
   install(store);
   store.db.exec("SAVEPOINT platform_extensions_group_cleanup");
   try {
+    store.db
+      .prepare("DELETE FROM platform_plugin_provider_delete_intents WHERE group_id = ?")
+      .run(groupId);
+    store.db
+      .prepare("DELETE FROM platform_plugin_provider_intents WHERE group_id = ?")
+      .run(groupId);
     store.db
       .prepare("DELETE FROM platform_plugin_connections WHERE group_id = ?")
       .run(groupId);

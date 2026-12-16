@@ -3,6 +3,7 @@ import type { Store } from "./store.ts";
 
 const uuid = /^[0-9a-f-]{36}$/;
 const safeName = /^[a-z][a-z0-9-]{0,62}$/;
+const serviceAudience = /^service:([0-9a-f-]{36})$/;
 const safeOperation = /^[a-z][A-Za-z0-9-]{0,62}\.[a-z][A-Za-z0-9-]{0,62}$/;
 const digest = (value: string): string => createHash("sha256").update(value).digest("base64url");
 
@@ -28,11 +29,12 @@ export interface Capability {
 
 export interface GroupCleanupTask {
   groupId: string;
-  adapter: "data-plane" | "automation" | "runtime" | "extensions" | "scaling" | "app-tools";
+  adapter: "data-plane" | "automation" | "runtime" | "extensions" | "scaling" | "app-tools" | "s3-storage" | "route-policies" | "event-streams" | "config-services" | "ai-services" | "media-tools";
   attempts: number;
 }
 
-const cleanupAdapters = ["data-plane", "automation", "runtime", "extensions", "scaling", "app-tools"] as const;
+const cleanupAdapters = ["data-plane", "automation", "runtime", "extensions", "scaling", "app-tools", "s3-storage", "route-policies", "event-streams", "config-services", "ai-services", "media-tools"] as const;
+const cleanupAdapterCheck = cleanupAdapters.map((adapter) => `'${adapter}'`).join(",");
 
 /** A Group defines lifetime and capability scope. It is not OS isolation. */
 export class Groups {
@@ -40,8 +42,9 @@ export class Groups {
   constructor(store: Store) {
     this.store = store;
     store.db.exec("CREATE TABLE IF NOT EXISTS platform_groups (id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), name TEXT NOT NULL, expires_at INTEGER, pinned INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL CHECK(state IN ('active','deleting','deleted')), created_at INTEGER NOT NULL, UNIQUE(environment_id, name)); CREATE TABLE IF NOT EXISTS platform_group_members (group_id TEXT NOT NULL REFERENCES platform_groups(id), resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL, ownership TEXT NOT NULL CHECK(ownership IN ('owned','shared','external')), created_at INTEGER NOT NULL, PRIMARY KEY(group_id, resource_kind, resource_id)); CREATE TABLE IF NOT EXISTS platform_capabilities (id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES platform_groups(id), environment_id TEXT NOT NULL REFERENCES environments(id), audience TEXT NOT NULL, operations_json TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS platform_capabilities_token ON platform_capabilities(token_hash, expires_at);");
-    store.db.exec("CREATE TABLE IF NOT EXISTS platform_group_grants (id TEXT PRIMARY KEY, source_group_id TEXT NOT NULL REFERENCES platform_groups(id), target_group_id TEXT NOT NULL REFERENCES platform_groups(id), resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL, operations_json TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_quotas (group_id TEXT PRIMARY KEY REFERENCES platform_groups(id), max_resources INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN ('data-plane','automation','runtime','extensions','scaling','app-tools')), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter));");
+    store.db.exec(`CREATE TABLE IF NOT EXISTS platform_group_grants (id TEXT PRIMARY KEY, source_group_id TEXT NOT NULL REFERENCES platform_groups(id), target_group_id TEXT NOT NULL REFERENCES platform_groups(id), resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL, operations_json TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_quotas (group_id TEXT PRIMARY KEY REFERENCES platform_groups(id), max_resources INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN (${cleanupAdapterCheck})), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter));`);
     this.migrateCleanupAdapters();
+    this.queueMissingCleanupAdapters();
     this.queueInactiveScalingCleanup();
     store.db.exec("INSERT OR IGNORE INTO platform_group_quotas(group_id, max_resources) SELECT id, 1000 FROM platform_groups;");
   }
@@ -125,7 +128,7 @@ export class Groups {
   issue(groupId: string, input: Record<string, unknown>): Capability & { token: string } {
     const group = this.require(groupId), audience = typeof input.audience === "string" ? input.audience.trim() : "";
     const operations = Array.isArray(input.operations) ? input.operations : [];
-    if (!safeName.test(audience) || operations.length < 1 || operations.length > 64 || operations.some((item) => typeof item !== "string" || !safeOperation.test(item))) throw new Error("Capability audience or operations are invalid");
+    if (!this.validAudience(group, audience) || operations.length < 1 || operations.length > 64 || operations.some((item) => typeof item !== "string" || !safeOperation.test(item))) throw new Error("Capability audience or operations are invalid");
     const expiresAt = this.expiry(input.expiresAt); if (expiresAt === null) throw new Error("Capability expiry is required");
     const token = "kp_cap_" + randomBytes(32).toString("base64url");
     const item: Capability = { id: randomUUID(), groupId, environmentId: group.environmentId, audience, operations: [...new Set(operations as string[])].sort(), expiresAt };
@@ -173,7 +176,7 @@ export class Groups {
   authorize(token: string | undefined, environmentId: string, groupId: string, requested: string, audience: string | undefined): Capability | null {
     if (!token || !token.startsWith("kp_cap_") || !uuid.test(groupId) || !safeOperation.test(requested) || !audience) return null;
     const group = this.get(groupId);
-    if (!group || group.environmentId !== environmentId) return null;
+    if (!group || group.environmentId !== environmentId || !this.validAudience(group, audience)) return null;
     const tokenHash = digest(token);
     const row = this.store.db.prepare("SELECT id, group_id, environment_id, audience, operations_json, token_hash, expires_at, revoked_at FROM platform_capabilities WHERE token_hash = ?").get(tokenHash) as (Record<string, unknown> & { token_hash: string; revoked_at: number | null }) | undefined;
     if (!row || row.revoked_at !== null || Number(row.expires_at) <= Date.now() || row.group_id !== groupId || row.environment_id !== environmentId || row.audience !== audience || !sameHash(row.token_hash, tokenHash)) return null;
@@ -224,15 +227,30 @@ export class Groups {
    * same durable lifecycle treatment as the other Group-owned resources. */
   private migrateCleanupAdapters(): void {
     const current = this.store.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_group_cleanup'").get() as { sql?: string } | undefined;
-    if (!current?.sql || current.sql.includes("'app-tools'")) return;
+    if (!current?.sql || cleanupAdapters.every((adapter) => current.sql!.includes(`'${adapter}'`))) return;
     this.store.db.exec("SAVEPOINT platform_group_cleanup_migration");
     try {
-      this.store.db.exec("ALTER TABLE platform_group_cleanup RENAME TO platform_group_cleanup_legacy; CREATE TABLE platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN ('data-plane','automation','runtime','extensions','scaling','app-tools')), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter)); INSERT INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) SELECT group_id, adapter, state, attempts, last_error, created_at, updated_at FROM platform_group_cleanup_legacy; DROP TABLE platform_group_cleanup_legacy;");
+      this.store.db.exec(`ALTER TABLE platform_group_cleanup RENAME TO platform_group_cleanup_legacy; CREATE TABLE platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN (${cleanupAdapterCheck})), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter)); INSERT INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) SELECT group_id, adapter, state, attempts, last_error, created_at, updated_at FROM platform_group_cleanup_legacy; DROP TABLE platform_group_cleanup_legacy;`);
       this.store.db.exec("RELEASE SAVEPOINT platform_group_cleanup_migration");
     } catch (error) {
       this.store.db.exec("ROLLBACK TO SAVEPOINT platform_group_cleanup_migration; RELEASE SAVEPOINT platform_group_cleanup_migration");
       throw error;
     }
+  }
+
+  /**
+   * Cleanup adapters are append-only. When Control upgrades, a Group might
+   * already be tombstoned under an older CHECK constraint. Queue each newly
+   * known adapter for those Groups before a module can retain state forever.
+   * Adapter cleanup is required to be idempotent, so an empty legacy table is
+   * safe and a completed existing task is never restarted.
+   */
+  private queueMissingCleanupAdapters(): void {
+    const now = Date.now();
+    const inactive = this.store.db.prepare("SELECT id FROM platform_groups WHERE state <> 'active'").all() as Array<{ id: string }>;
+    for (const group of inactive)
+      for (const adapter of cleanupAdapters)
+        this.store.db.prepare("INSERT OR IGNORE INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) VALUES (?, ?, 'pending', 0, NULL, ?, ?)").run(group.id, adapter, now, now);
   }
 
   /**
@@ -256,6 +274,13 @@ export class Groups {
   }
 
   private require(id: string): PlatformGroup { const group = this.get(id); if (!group) throw new Error("Group not found"); return group; }
+  private validAudience(group: PlatformGroup, audience: string): boolean {
+    if (safeName.test(audience)) return true;
+    const match = serviceAudience.exec(audience);
+    if (!match || !uuid.test(match[1]!)) return false;
+    const service = this.store.db.prepare("SELECT 1 FROM services WHERE id = ? AND environment_id = ?").get(match[1], group.environmentId);
+    return Boolean(service);
+  }
   private row(id: string): Record<string, unknown> | undefined {
     return this.store.db.prepare("SELECT g.id, g.environment_id, g.name, g.expires_at, g.pinned, g.state, g.created_at, q.max_resources FROM platform_groups g JOIN platform_group_quotas q ON q.group_id = g.id WHERE g.id = ?").get(id) as Record<string, unknown> | undefined;
   }

@@ -37,6 +37,12 @@ test("implements the Canvas operations panel as a React component", () => {
   assert.match(component, /publishDynamic/, "trusted session workers can publish a bounded dynamic site");
   assert.match(component, /session-sandbox/, "Sandbox runs are available from a Session");
   assert.match(component, /app-tools/, "named application tools are available in the operations panel");
+  assert.match(component, /detail: true/, "the runtime panel opts into the redacted detailed usage report");
+  assert.match(component, /recentRuns/, "recent runtime outcomes are rendered without source or output values");
+  assert.match(component, /platform-metering-note/, "unavailable meters are disclosed instead of being estimated");
+  assert.match(component, /platform-metering-values/, "available runtime meter values are shown distinctly from unavailable values");
+  assert.match(component, /invitation-token/, "team invitation tokens are only surfaced in the one-time modal");
+  assert.match(component, /scopeText/, "team roles disclose their Project or Environment scope");
   assert.match(
     component,
     /targetAction/,

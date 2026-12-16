@@ -99,17 +99,30 @@ Provider failure changes a message to `failed`; `mail/retry` places it back into
 `accepted` after operator configuration is present. Deleted or expired Groups
 cancel queued outbound mail before a provider request is started.
 
-Providers that offer delivery webhooks can be integrated through the normal
-authenticated Platform route with `mail/providerEvent`. Set
-`KNOTPLANE_MAIL_EVENT_SIGNING_KEY` to a dedicated value of at least 32
-characters. The event adapter passes a provider event ID, Knotplane mail ID,
-one of `delivered`, `bounced`, or `complained`, and an HMAC-SHA256 over
-`eventId.mailId.kind`. The event ID is idempotent. Bounces and complaints add a
-hashed recipient to the scoped suppression list, so later sends are rejected
-until an operator calls `mail/unsuppress`. This route intentionally requires
-both the Platform authentication boundary and the provider signature. An
-internet-facing provider callback needs a separately configured ingress adapter
-that preserves both checks.
+Providers that offer delivery webhooks may use the public callback adapter.
+It accepts an exact JSON body at `/api/v1/webhooks/mail/provider`, with
+`mailId`, `eventId`, and one of `delivered`, `bounced`, or `complained`. Set
+`KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY` to a dedicated value of at least
+32 characters and send its HMAC-SHA256 hex digest over the raw request bytes in
+`x-knotplane-signature`. The callback resolves the Environment and Group from
+the mail ID, so a provider never chooses the target scope. Its event ID is
+idempotent. Bounces and complaints add a hashed recipient to the scoped
+suppression list, so later sends are rejected until an operator calls
+`mail/unsuppress`.
+
+Inbound providers may use `/api/v1/webhooks/mail/inbound` with a JSON body
+containing `mailboxId`, an idempotent provider `eventId`, message metadata,
+and optionally an owned `queueId`.
+It uses the separate `KNOTPLANE_MAIL_INBOUND_SIGNING_KEY` and the same raw-body
+signature header. Both callback secrets are operator settings, are never shown
+by the Control API, and must be rotated at the provider and Control together.
+Both public callbacks accept only JSON UTF-8 bodies up to 256 KiB. Declared
+`Content-Length` is treated as an early check, not proof: missing lengths are
+streamed and counted, malformed lengths are rejected, and an over-limit stream
+is cancelled before its full body is retained. The HMAC is verified over the
+unchanged valid UTF-8 request bytes.
+The authenticated `mail/providerEvent` and `mail/inbound` actions remain useful
+for a private adapter that has already verified provider credentials.
 
 `mail/backup` exports mailbox settings and messages without its inbound token or
 provider credentials. `mail/restore` always requires a new inbound token and

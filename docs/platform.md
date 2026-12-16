@@ -21,6 +21,34 @@ Groups define lifecycle, ownership and a `maxResources` quota from 1 to 10,000.
 They are not OS isolation. A share is same-environment, read-operation scoped,
 expires, cannot be re-shared and is revoked if either group ends.
 
+## P2 platform domains
+
+The Control registers these P2 domains. All use the same owner/capability
+route and Group boundary; a capability must name the exact `domain.action`.
+
+| Domain | Actions |
+| --- | --- |
+| `access` | `create`, `update`, `delete`, `list`, `get`, `issue` |
+| `rate-limits` | `create`, `update`, `delete`, `list`, `get` |
+| `http-cache` | `create`, `update`, `delete`, `list`, `get`, `purge` |
+| `secrets` | `create`, `rotate`, `revoke`, `read`, `list` |
+| `flags` | `create`, `update`, `evaluate`, `history`, `list`, `remove` |
+| `images` | `transform` |
+| `browser` | `capture`, `pdf` |
+| `streams` | `create`, `list`, `get`, `publish`, `subscribe`, `consume`, `ack`, `replay`, `deadLetters` |
+| `pipelines` | `create`, `list`, `get`, `run` |
+| `analytics` | `query` |
+| `ai-gateway` | `configure`, `setModel`, `list`, `invoke`, `usage`, `delete` |
+| `vectors` | `create`, `list`, `upsert`, `query`, `delete`, `usage` |
+
+Protected environments preserve approval for mutation, paid AI invocation, media
+work, and configuration changes. Safe read paths are deliberately narrow:
+ordinary `list`/`get`/`status`/`usage`/`inspect`, plus `access.issue`,
+`secrets.read`, `flags.evaluate`, `analytics.query`, and `vectors.query`.
+`secrets.read` and `flags.evaluate` additionally require a verified capability
+audience of `service:<serviceId>`; the Control passes that audience only after
+capability verification, never from a request body.
+
 ## Named application tools
 
 `app-tools.create` registers one short-lived, named operation for one trusted

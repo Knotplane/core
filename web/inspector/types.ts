@@ -35,6 +35,12 @@ export interface GitSource {
   subdirectory?: string;
 }
 
+export interface ServiceVolume {
+  name: string;
+  mountPath: string;
+  readOnly?: boolean;
+}
+
 export interface Service {
   id: string;
   environmentId: string;
@@ -53,6 +59,8 @@ export interface Service {
   limits?: { cpu?: number; memoryMB?: number };
   variableNames?: string[];
   preDeploy?: string[];
+  command?: string[];
+  volumes?: ServiceVolume[];
 }
 
 export interface Environment {

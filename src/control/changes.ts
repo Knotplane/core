@@ -40,7 +40,7 @@ export interface Change {
   updatedAt: number;
 }
 
-type ResourceInput = { name: string; type: ResourceType };
+type ResourceInput = { name: string; type: ResourceType; pool?: "pgbouncer" };
 type ServiceInput = Omit<ServiceSpec, "source" | "bindings" | "variables" | "domains" | "rpc" | "rpcBindings"> & {
   name: string;
   image?: string;
@@ -442,7 +442,7 @@ export class Changes {
         const resource = payload.resources.find((entry) => entry.name === item.name)!;
         const existing = this.resources(environmentId).find((entry) => entry.name === resource.name);
         if (existing) return this.store.resources.retryResource(existing.id);
-        return this.store.resources.createResource(environmentId, resource.name, resource.type).operationId;
+        return this.store.resources.createResource(environmentId, resource.name, resource.type, resource.pool ? { pool: resource.pool } : {}).operationId;
       }
       if (item.action === "retain" || item.action === "noop") return "";
       throw new Error(`Resource ${item.action} is not supported`);
@@ -488,8 +488,8 @@ export class Changes {
     const items: ChangeItem[] = [];
     for (const resource of payload.resources) {
       const current = existingResources.get(resource.name);
-      if (current && current.type !== resource.type)
-        throw new Error("Changing a resource type requires a new resource name");
+      if (current && (current.type !== resource.type || current.pool !== resource.pool))
+        throw new Error("Changing a resource type or connection pool requires a new resource name");
       items.push({ kind: "resource", name: resource.name, action: current ? (current.type === resource.type ? "noop" : "update") : "create", status: current?.type === resource.type ? "applied" : "pending", ...(current && current.type !== resource.type ? { fields: ["type"] } : {}) });
     }
     if (payload.sourceEnvironmentId) for (const current of existingResources.values()) if (!payload.resources.some((item) => item.name === current.name)) items.push({ kind: "resource", name: current.name, action: "retain", status: "retained" });
@@ -537,7 +537,7 @@ export class Changes {
     return {
       environmentId: targetId,
       sourceEnvironmentId: sourceId,
-      resources: sourceResources.map((item): ResourceInput => ({ name: item.name, type: item.type })),
+      resources: sourceResources.map((item): ResourceInput => ({ name: item.name, type: item.type, ...(item.pool ? { pool: item.pool } : {}) })),
       services: sourceServices.map((service) => this.syncServiceInput(service, sourceResources, preview && service.kind === "web" ? [`${this.previewDomain(targetId, service.name)}.localhost`] : undefined)),
       actions: [],
     };
@@ -582,7 +582,7 @@ export class Changes {
       sourceEnvironmentId: sourceId,
       resources: selection.resources.map((name) => {
         const resource = sourceResources.get(name)!;
-        return { name: resource.name, type: resource.type };
+        return { name: resource.name, type: resource.type, ...(resource.pool ? { pool: resource.pool } : {}) };
       }),
       services: selection.services.map((name) => this.syncServiceInput(sourceServices.get(name)!, sourceResourceList)),
       actions: [],
@@ -628,11 +628,11 @@ export class Changes {
     const asServices = Array.isArray(input.services) ? input.services : [];
     const asActions = Array.isArray(input.actions) ? input.actions : [];
     const resources: ResourceInput[] = asResources.map((item): ResourceInput => {
-      if (!isRecord(item) || typeof item.name !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(item.name) || (item.type !== "postgresql" && item.type !== "valkey")) throw new Error("A resource declaration is invalid");
-      return { name: item.name, type: item.type };
+      if (!isRecord(item) || typeof item.name !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(item.name) || (item.type !== "postgresql" && item.type !== "mysql" && item.type !== "mariadb" && item.type !== "valkey") || (item.pool !== undefined && item.pool !== "pgbouncer") || (item.pool === "pgbouncer" && item.type !== "postgresql")) throw new Error("A resource declaration is invalid");
+      return { name: item.name, type: item.type, ...(item.pool === "pgbouncer" ? { pool: "pgbouncer" as const } : {}) };
     });
     const services: ServiceInput[] = asServices.map((item): ServiceInput => {
-      if (!isRecord(item) || typeof item.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/.test(item.name) || (item.kind !== "web" && item.kind !== "bot")) throw new Error("A service declaration is invalid");
+      if (!isRecord(item) || typeof item.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/.test(item.name) || (item.kind !== "web" && item.kind !== "bot" && item.kind !== "job")) throw new Error("A service declaration is invalid");
       const image = typeof item.image === "string" ? item.image : undefined;
       const git = isRecord(item.git) && typeof item.git.url === "string" ? { url: item.git.url, ...(typeof item.git.ref === "string" ? { ref: item.git.ref } : {}), ...(typeof item.git.subdirectory === "string" ? { subdirectory: item.git.subdirectory } : {}) } : undefined;
       if (Boolean(image) === Boolean(git)) throw new Error("A service needs one source");
@@ -643,7 +643,7 @@ export class Changes {
       if (submitted.rpcBindings === null) delete submitted.rpcBindings;
       // Stored normal form contains an empty domains array for a bot. The
       // public validator correctly forbids callers from supplying that field.
-      if (item.kind === "bot") delete submitted.domains;
+      if (item.kind === "bot" || item.kind === "job") delete submitted.domains;
       const validated = serviceSpec(submitted, true);
       if (!validated) throw new Error("A service declaration is invalid");
       const bindings = map(item.bindings);
@@ -654,6 +654,8 @@ export class Changes {
         ...(Object.hasOwn(item, "domains") ? { domains: validated.domains } : {}), ...(Object.hasOwn(item, "bindings") ? { bindings } : {}),
         ...(variables === undefined ? {} : { variables }), ...(Object.hasOwn(item, "links") ? { links: map(item.links) } : {}),
         ...(Object.hasOwn(item, "preDeploy") && validated.preDeploy !== undefined ? { preDeploy: validated.preDeploy } : {}),
+        ...(Object.hasOwn(item, "command") && validated.command !== undefined ? { command: validated.command } : {}),
+        ...(Object.hasOwn(item, "volumes") ? { volumes: validated.volumes ?? [] } : {}),
         ...(Object.hasOwn(item, "rpc") ? { rpc: item.rpc === null ? null : validated.rpc } : {}),
         ...(Object.hasOwn(item, "rpcBindings") ? { rpcBindings: item.rpcBindings === null ? null : validated.rpcBindings } : {}),
         limits: validated.limits,

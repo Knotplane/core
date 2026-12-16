@@ -38,6 +38,7 @@ export class ResourceReconciler {
           credentials: resource.credentials,
           desired: resource.desired,
           pitrEnabled: resource.pitrEnabled,
+          poolEnabled: resource.poolEnabled,
         });
         this.resources.completeOperation(operation, result);
       } catch (error) {

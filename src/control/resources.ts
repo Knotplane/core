@@ -9,7 +9,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolveReferences, validateReferences } from "./references.ts";
 
-export type ResourceType = "postgresql" | "valkey";
+export type ResourceType = "postgresql" | "mysql" | "mariadb" | "valkey";
 export type ResourceState =
   | "pending"
   | "running"
@@ -22,6 +22,7 @@ export interface ResourceSummary {
   environmentId: string;
   name: string;
   type: ResourceType;
+  pool?: "pgbouncer";
   state: ResourceState;
   lastError: string | null;
 }
@@ -50,6 +51,8 @@ export interface ResourceRuntime {
   revisionId: string;
   /** Set only when the operator enabled WAL archiving before resource creation. */
   pitrEnabled: boolean;
+  /** Immutable at provisioning time. Existing databases preserve direct access. */
+  poolEnabled: boolean;
   credentials: ResourceCredentials;
 }
 
@@ -169,12 +172,13 @@ export class ResourceStore {
         id TEXT PRIMARY KEY,
         environment_id TEXT NOT NULL REFERENCES environments(id),
         name TEXT NOT NULL,
-        type TEXT NOT NULL CHECK(type IN ('postgresql', 'valkey')),
+        type TEXT NOT NULL CHECK(type IN ('postgresql', 'mysql', 'mariadb', 'valkey')),
         desired TEXT NOT NULL CHECK(desired IN ('running', 'stopped')),
         state TEXT NOT NULL,
         container_id TEXT,
         revision_id TEXT NOT NULL,
         last_error TEXT,
+        pool_enabled INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         UNIQUE(environment_id, name)
@@ -209,19 +213,26 @@ export class ResourceStore {
     this.ensureColumn("revision_runtime_specs", "encrypted_effective_variables", "TEXT");
     this.ensureColumn("resources", "restore_pending", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("resources", "pitr_enabled", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("resources", "pool_enabled", "INTEGER NOT NULL DEFAULT 0");
+    this.migrateResourceTypeCheck();
   }
 
   createResource(
     environmentId: string,
     name: string,
     type: ResourceType,
+    options: { pool?: "pgbouncer" } = {},
   ): ResourceOperation {
     if (!resourceNamePattern.test(name))
       throw new Error(
         "Resource name must use lowercase letters, numbers, and hyphens",
       );
-    if (type !== "postgresql" && type !== "valkey")
+    if (type !== "postgresql" && type !== "mysql" && type !== "mariadb" && type !== "valkey")
       throw new Error("Unsupported resource type");
+    if (options.pool !== undefined && options.pool !== "pgbouncer")
+      throw new Error("Unsupported connection pool");
+    if (options.pool === "pgbouncer" && type !== "postgresql")
+      throw new Error("PgBouncer is available only for PostgreSQL resources");
     const environment = this.db
       .prepare("SELECT 1 FROM environments WHERE id = ?")
       .get(environmentId);
@@ -235,9 +246,9 @@ export class ResourceStore {
     try {
       this.db
         .prepare(
-          "INSERT INTO resources(id, environment_id, name, type, desired, state, container_id, revision_id, last_error, pitr_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', 'pending', NULL, ?, NULL, ?, ?, ?)",
+          "INSERT INTO resources(id, environment_id, name, type, desired, state, container_id, revision_id, last_error, pitr_enabled, pool_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', 'pending', NULL, ?, NULL, ?, ?, ?, ?)",
         )
-        .run(resourceId, environmentId, name, type, revisionId, type === "postgresql" && process.env.KNOTPLANE_PITR_ENABLED === "1" ? 1 : 0, now, now);
+        .run(resourceId, environmentId, name, type, revisionId, type === "postgresql" && process.env.KNOTPLANE_PITR_ENABLED === "1" ? 1 : 0, options.pool === "pgbouncer" ? 1 : 0, now, now);
       this.db
         .prepare(
           "INSERT INTO resource_credentials(resource_id, encrypted_value) VALUES (?, ?)",
@@ -408,7 +419,7 @@ export class ResourceStore {
   listResources(): ResourceSummary[] {
     const rows = this.db
       .prepare(
-        "SELECT id, environment_id, name, type, state, last_error, restore_pending FROM resources ORDER BY name",
+        "SELECT id, environment_id, name, type, state, last_error, restore_pending, pool_enabled FROM resources ORDER BY name",
       )
       .all() as Array<Record<string, unknown>>;
     return rows.map((row) => ({
@@ -416,6 +427,7 @@ export class ResourceStore {
       environmentId: String(row.environment_id),
       name: String(row.name),
       type: row.type as ResourceType,
+      ...(Number(row.pool_enabled) === 1 ? { pool: "pgbouncer" as const } : {}),
       state: Number(row.restore_pending) === 1 && row.state !== "failed" ? "pending" : row.state as ResourceState,
       lastError: row.last_error as string | null,
     }));
@@ -424,7 +436,7 @@ export class ResourceStore {
   resourceRuntime(resourceId: string): ResourceRuntime | null {
     const row = this.db
       .prepare(
-        `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, r.pitr_enabled, e.project_id, c.encrypted_value
+        `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, r.pitr_enabled, r.pool_enabled, e.project_id, c.encrypted_value
       FROM resources r JOIN environments e ON e.id = r.environment_id
       JOIN resource_credentials c ON c.resource_id = r.id WHERE r.id = ?`,
       )
@@ -439,6 +451,7 @@ export class ResourceStore {
       desired: row.desired as "running" | "stopped",
       revisionId: String(row.revision_id),
       pitrEnabled: Number(row.pitr_enabled) === 1,
+      poolEnabled: Number(row.pool_enabled) === 1,
       credentials: this.vault.decrypt<ResourceCredentials>(
         String(row.encrypted_value),
       ),
@@ -447,7 +460,7 @@ export class ResourceStore {
 
   resourceInstance(resourceId: string): ResourceInstance | null {
     const row = this.db.prepare(
-      `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, r.container_id, r.state, r.restore_pending, r.pitr_enabled, e.project_id, c.encrypted_value
+      `SELECT r.id, r.environment_id, r.name, r.type, r.desired, r.revision_id, r.container_id, r.state, r.restore_pending, r.pitr_enabled, r.pool_enabled, e.project_id, c.encrypted_value
        FROM resources r JOIN environments e ON e.id = r.environment_id
        JOIN resource_credentials c ON c.resource_id = r.id WHERE r.id = ?`,
     ).get(resourceId) as Record<string, unknown> | undefined;
@@ -458,6 +471,7 @@ export class ResourceStore {
       revisionId: String(row.revision_id), containerId: row.container_id as string | null,
       state: row.state as ResourceState, restorePending: Number(row.restore_pending) === 1,
       pitrEnabled: Number(row.pitr_enabled) === 1,
+      poolEnabled: Number(row.pool_enabled) === 1,
       credentials: this.vault.decrypt<ResourceCredentials>(String(row.encrypted_value)),
     };
   }
@@ -759,6 +773,10 @@ export class ResourceStore {
       const credentials = resource.credentials;
       return `postgresql://${encodeURIComponent(credentials.applicationUser)}:${encodeURIComponent(credentials.applicationPassword)}@${host}:5432/${credentials.database}`;
     }
+    if (resource.type === "mysql" || resource.type === "mariadb") {
+      const credentials = resource.credentials;
+      return `mysql://${encodeURIComponent(credentials.applicationUser)}:${encodeURIComponent(credentials.applicationPassword)}@${host}:3306/${credentials.database}`;
+    }
     return `redis://:${encodeURIComponent(resource.credentials.applicationPassword)}@${host}:6379`;
   }
 
@@ -776,6 +794,71 @@ export class ResourceStore {
   private ensureColumn(table: string, column: string, definition: string): void {
     const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
     if (!columns.some((item) => item.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+
+  /** SQLite cannot alter a CHECK constraint.  Keep existing installations
+   * usable when new managed database engines are introduced. */
+  private migrateResourceTypeCheck(): void {
+    const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'resources'")
+      .get() as { sql?: string } | undefined;
+    if (row?.sql?.includes("'mysql'") && row.sql.includes("'mariadb'")) return;
+    this.db.exec("PRAGMA foreign_keys = OFF");
+    try {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE resource_credentials RENAME TO resource_credentials_legacy;
+        ALTER TABLE resource_operations RENAME TO resource_operations_legacy;
+        ALTER TABLE resources RENAME TO resources_legacy;
+        CREATE TABLE resources (
+          id TEXT PRIMARY KEY,
+          environment_id TEXT NOT NULL REFERENCES environments(id),
+          name TEXT NOT NULL,
+          type TEXT NOT NULL CHECK(type IN ('postgresql', 'mysql', 'mariadb', 'valkey')),
+          desired TEXT NOT NULL CHECK(desired IN ('running', 'stopped')),
+          state TEXT NOT NULL,
+          container_id TEXT,
+          revision_id TEXT NOT NULL,
+          last_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          restore_pending INTEGER NOT NULL DEFAULT 0,
+          pitr_enabled INTEGER NOT NULL DEFAULT 0,
+          pool_enabled INTEGER NOT NULL DEFAULT 0,
+          UNIQUE(environment_id, name)
+        );
+        INSERT INTO resources(id, environment_id, name, type, desired, state, container_id, revision_id, last_error, created_at, updated_at, restore_pending, pitr_enabled, pool_enabled)
+          SELECT id, environment_id, name, type, desired, state, container_id, revision_id, last_error, created_at, updated_at,
+            COALESCE(restore_pending, 0), COALESCE(pitr_enabled, 0), COALESCE(pool_enabled, 0) FROM resources_legacy;
+        CREATE TABLE resource_credentials (
+          resource_id TEXT PRIMARY KEY REFERENCES resources(id) ON DELETE CASCADE,
+          encrypted_value TEXT NOT NULL
+        );
+        INSERT INTO resource_credentials(resource_id, encrypted_value)
+          SELECT resource_id, encrypted_value FROM resource_credentials_legacy;
+        CREATE TABLE resource_operations (
+          id TEXT PRIMARY KEY,
+          resource_id TEXT NOT NULL REFERENCES resources(id),
+          state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'succeeded', 'failed')),
+          error TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO resource_operations(id, resource_id, state, error, attempts, next_attempt_at, created_at, updated_at)
+          SELECT id, resource_id, state, error, attempts, next_attempt_at, created_at, updated_at FROM resource_operations_legacy;
+        DROP TABLE resource_credentials_legacy;
+        DROP TABLE resource_operations_legacy;
+        DROP TABLE resources_legacy;
+        CREATE INDEX IF NOT EXISTS resources_environment ON resources(environment_id);
+        COMMIT;
+      `);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    } finally {
+      this.db.exec("PRAGMA foreign_keys = ON");
+    }
   }
 }
 

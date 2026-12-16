@@ -44,6 +44,9 @@ function runOutcome(row: Row) {
     startedAt: number(row.started_at),
     completedAt: nullableNumber(row.completed_at),
     durationMs: nullableNumber(row.duration_ms),
+    ...(nullableNumber(row.cpu_time_ms) === null ? {} : { cpuTimeMs: nullableNumber(row.cpu_time_ms) }),
+    ...(nullableNumber(row.memory_bytes) === null ? {} : { memoryBytes: nullableNumber(row.memory_bytes) }),
+    ...(nullableNumber(row.network_bytes) === null ? {} : { networkBytes: nullableNumber(row.network_bytes) }),
   };
 }
 
@@ -59,7 +62,7 @@ function runFilter(scope: RuntimeUsageScope, since: number, sessionId?: string) 
 function recentRuns(store: Store, scope: RuntimeUsageScope, since: number, limit: number, sessionId?: string) {
   const filter = runFilter(scope, since, sessionId);
   const rows = store.db.prepare(
-    `SELECT id,session_id,kind,status,started_at,completed_at,duration_ms
+    `SELECT id,session_id,kind,status,started_at,completed_at,duration_ms,cpu_time_ms,memory_bytes,network_bytes
      FROM runtime_runs WHERE ${filter.where} ORDER BY started_at DESC, id DESC LIMIT ?`,
   ).all(...filter.values, limit) as Row[];
   return rows.map(runOutcome);
@@ -108,7 +111,13 @@ function summary(store: Store, scope: RuntimeUsageScope, since: number, limit: n
     `SELECT count(*) AS runs,coalesce(sum(duration_ms),0) AS duration,
       coalesce(sum(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END),0) AS succeeded,
       coalesce(sum(CASE WHEN status IN ('failed','timed_out') THEN 1 ELSE 0 END),0) AS failed,
-      coalesce(sum(CASE WHEN status = 'running' THEN 1 ELSE 0 END),0) AS running
+      coalesce(sum(CASE WHEN status = 'running' THEN 1 ELSE 0 END),0) AS running,
+      coalesce(sum(cpu_time_ms),0) AS cpu_time_ms,
+      coalesce(max(memory_bytes),0) AS memory_bytes,
+      coalesce(sum(network_bytes),0) AS network_bytes,
+      count(cpu_time_ms) AS cpu_samples,
+      count(memory_bytes) AS memory_samples,
+      count(network_bytes) AS network_samples
      FROM runtime_runs WHERE ${filter.where}`,
   ).get(...filter.values) as Row;
   const storage = store.db.prepare(
@@ -132,11 +141,11 @@ function summary(store: Store, scope: RuntimeUsageScope, since: number, limit: n
     measurements: {
       wallTimeMs: { available: true, source: "runtime run duration" },
       storedBytes: { available: true, source: "persisted session file metadata" },
-      cpuTimeMs: { available: false, reason: "host CPU attribution is not collected" },
-      memoryBytes: { available: false, reason: "per-run memory attribution is not collected" },
-      networkBytes: { available: false, reason: "per-run network attribution is not collected" },
+      cpuTimeMs: Number(row.cpu_samples) > 0 ? { available: true, value: number(row.cpu_time_ms), sampledRuns: number(row.cpu_samples), source: "Docker runtime stats" } : { available: false, reason: "Docker runtime stats were unavailable" },
+      memoryBytes: Number(row.memory_samples) > 0 ? { available: true, value: number(row.memory_bytes), sampledRuns: number(row.memory_samples), aggregation: "peak", source: "Docker runtime stats" } : { available: false, reason: "Docker runtime stats were unavailable" },
+      networkBytes: Number(row.network_samples) > 0 ? { available: true, value: number(row.network_bytes), sampledRuns: number(row.network_samples), source: "Docker runtime stats" } : { available: false, reason: "Docker runtime stats were unavailable" },
     },
-    metering: "runtime wall time and persisted session bytes are measured; CPU, memory, and network attribution are unavailable",
+    metering: "runtime wall time and persisted session bytes are measured; Docker runtime stats are reported only when the Agent can sample them",
   };
 }
 

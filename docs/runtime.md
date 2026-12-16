@@ -5,6 +5,14 @@ project owner. It is not an endpoint for third-party or public arbitrary-code
 execution. The control plane stores each revision encrypted, records its
 content hash, and executes a pinned revision only through the local Agent.
 
+Workers accept JavaScript by default. A caller may set `language: "typescript"`
+for one `export default` handler. Knotplane removes only that handler's
+parameter and return annotations before it stores the revision. Imports,
+`require`, decorators, `enum`, `namespace`, and `declare` are rejected. The
+runtime image has no package resolver or compiler, so this is deliberately a
+small TypeScript convenience for trusted single-file handlers, not a general
+module build pipeline.
+
 `workers create` receives a base64url JavaScript expression that evaluates to
 an async function. For example, the source below is encoded before it is sent.
 
@@ -29,8 +37,9 @@ session or a scoped capability. Domains are `workers`, `sessions`,
   expired binding cannot be resolved or dispatched. Trusted source may return
   `{ binding: { bindingId, input } }`; the control plane validates that exact
   worker and dispatches only the predeclared operation.
-- Usage reports run count and measured wall time. It does not claim per-run
-  host CPU or memory attribution. Dynamic Site renders are included in the
+- Usage reports run count and measured wall time. When Docker makes stats
+  available, it records CPU deltas, maximum observed memory, and network-byte
+  deltas; unavailable measurements stay explicitly unavailable. Dynamic Site renders are included in the
   same Group-scoped totals. Their URL path, response, headers, and cookies are
   never recorded as metering data.
 
@@ -47,8 +56,26 @@ The API accepts source only as `code` base64url. The Canvas and SDK should
 perform that encoding, so an operator never has to type it manually.
 `sessions preview` publishes `html` or saved session files (which must include
 `index.html`) as an isolated static Site and returns its `urlPath`. The Site
-inherits the session expiry and is removed when the session closes; it cannot
-expose an arbitrary process port.
+inherits the session expiry and is removed when the session closes.
+
+For a trusted Session Worker, `sessions httpPreview` can start one approved
+`node` or `npm run` command, fetch exactly one `GET` response from a selected
+`127.0.0.1` port inside that same ephemeral container, and publish the captured
+HTML (or escaped text) to the separate cookie-free Site origin. The command,
+port, path, boot window, response size, CPU/memory/PID, and total runtime are
+bounded. Docker has `NetworkMode: none`, and the container declares neither
+`ExposedPorts` nor host `PortBindings`; request cookies, headers, credentials,
+and host networking never reach the server. It is a one-shot, expiry-bound
+static snapshot preview rather than a live URL, reusable development server,
+or general proxy.
+
+A Group Snapshot restores trusted Worker revisions, named Functions, and
+non-revoked Custom Binding declarations into a fresh Group together with
+Session files and data resources. Function workers and Binding targets are
+matched by their immutable snapshot names inside that new Group. Grants,
+capabilities, credentials, run history, outputs, and public Site URLs are not
+copied. A Binding therefore receives the fresh target resource ID and cannot
+retain authority over the source Group.
 
 For a server-rendered page, the owner may call `sessions publishDynamic` for
 an active session and its current trusted worker revision. It returns a
@@ -129,13 +156,15 @@ requests untouched. A render rechecks the Site, Worker, Session, and Group
 immediately before returning its body. If any became unavailable during the
 isolated render, the request returns no content.
 
-`snapshots create` includes currently active worker code and approved session
-files in addition to data resources. `snapshots restore` requires a fresh
+`snapshots create` includes currently active worker code, approved Session
+files, explicitly registered functions, and unexpired custom bindings in
+addition to data resources. `snapshots restore` requires a fresh
 same-environment group, creates new worker/session IDs, and preserves only
-unexpired lifetimes. It restores neither bindings, functions, run history,
-capabilities/grants, environment variables, nor credentials. Every restored
-resource is registered as a new owned group member, so normal group quotas and
-sharing rules apply.
+unexpired lifetimes. Bindings are recreated only when their target data
+resource was restored into that new group; they never retain the source
+resource ID. It restores neither run history, capabilities/grants, environment
+variables, nor credentials. Every restored resource is registered as a new
+owned group member, so normal group quotas and sharing rules apply.
 
 For a local verification, run:
 

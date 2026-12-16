@@ -20,4 +20,6 @@ export interface PlatformContext extends PlatformDeps {
   projectId: string;
   groupId: string;
   owner: boolean;
+  /** Present only when the capability verifier accepted this exact audience. */
+  audience?: string;
 }

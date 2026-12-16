@@ -6,6 +6,32 @@ URLs, while Group, Capability, and Share govern the lifecycle and permitted plat
 
 ## Available flows
 
+- A Web, Bot, or one-off Job service can declare up to sixteen named persistent volumes. A
+  volume is scoped to the service, remains across deployment revisions, and is
+  mounted only at the declared absolute container path. Host paths, anonymous
+  Docker volumes, duplicate mount paths, and a mount at `/` are rejected.
+  Removing a declaration detaches the volume from later revisions but does not
+  delete its data. Deletion is an explicit future lifecycle operation.
+
+- Managed PostgreSQL, MySQL 8.4, MariaDB 11.4, and Valkey resources are
+  private-only, service-bound resources with one persistent owned volume and
+  generated application credentials.  MySQL-family resources expose only a
+  private `mysql://` binding on port 3306; no host port is published.
+  PostgreSQL may opt into `pool: "pgbouncer"` only while the Resource is
+  created.  It adds one owned private PgBouncer in transaction mode (100 client
+  connections, 20 server connections) and keeps the usual PostgreSQL URL
+  stable. Direct PostgreSQL access remains the default and the database-only
+  alias is never exposed in the application runtime.  Pool mode must use a new
+  Resource name because switching a live database would change its endpoint.
+
+- Private image registries and build secrets are Agent-only. Operators mount a
+  mode-0600 `KNOTPLANE_AGENT_SECRET_POLICY_FILE`; every registry identity and
+  BuildKit secret names exactly one service UUID plus its own mode-0600 value
+  file. Knotplane passes registry identity only as Docker's auth header and
+  passes build values only as BuildKit `--secret` mounts. They are absent from
+  service specifications, Control SQLite, API state, and build arguments.
+  Dockerfile builds that use a declared secret use the pinned BuildKit path.
+
 - P1B creates encrypted logical PostgreSQL backups, Recovery policies, restart actions, pre-deploy checks,
   signed allowlisted alert requests, and opt-in PostgreSQL PITR baselines and restores into a fresh Environment.
 - P1C provides durable Queue messages with lease/ack/DLQ behavior, UTC Cron, and static Sites.
@@ -45,6 +71,46 @@ Binding is the explicit contract/capability declaration.
 
 The detailed contract, restrictions, Canvas/API/CLI procedure, and remaining
 P3 boundary are in [Service Binding RPC](service-rpc.md).
+
+## P2J–P2N implementation map
+
+P2J–P2N extend the same Environment, Group, Capability, approval, audit, and
+cleanup model. They are local Control-plane capabilities; this document does
+not turn their provider, DNS, or production-host integrations into external
+validation evidence.
+
+- **P2J — ingress policy:** `access`, `rate-limits`, and `http-cache` attach a
+  constrained proxy to a public Web service. See [Route policies](route-policies.md).
+- **P2K — configuration:** `secrets` and `flags` are Group-scoped configuration
+  resources. Secret reads and flag evaluation require a verified bound-service
+  audience, not a caller-supplied identity. See [Configuration services](config-services.md).
+- **P2L — media:** `images.transform`, `browser.capture`, and `browser.pdf`
+  use a Group-owned local S3 store and save results back to it. The dedicated
+  media worker image is needed only when these actions are enabled; browser
+  targets must exactly match the operator-set `KNOTPLANE_BROWSER_ALLOWED_ORIGINS`.
+  Build and origin details are in [Media tools](media-tools.md).
+- **P2M — events:** durable Streams maintain independent subscriber offsets;
+  Pipelines validate/transform events into same-Group Documents or Buckets;
+  Analytics supplies bounded, idempotent delivery counts. See
+  [Event streams](event-streams.md).
+- **P2N — AI:** `ai-gateway` keeps its allowed provider configuration and
+  budget controls in Control, while `vectors` provides bounded same-Group
+  SQLite cosine search. See [AI services](ai-services.md).
+
+The surrounding P2 surface is documented separately: [Automation](automation.md)
+for Queue/Cron/Actor/Workflow/mail, [Trusted runtime](runtime.md) for Workers
+and Sessions, [Plugins and AI change planning](extensions.md), [Team access](team-access.md),
+and the owner-only [Operations console](operations-console.md). Large binary
+objects use [S3-compatible object storage](object-storage.md), including signed
+URLs, multipart uploads, versioning, and the Group-limited external-provider
+configuration. The `buckets` resource remains the small data-plane record
+store described in [the data plane](data-plane.md).
+
+Web, Bot, and one-off Job services may declare persistent volumes as described
+under [Available flows](#available-flows). PostgreSQL can select its private
+transaction-mode PgBouncer only at Resource creation; switching an existing
+database is intentionally not an in-place operation. These are local host
+features, not HA, multi-node, or managed-provider guarantees.
 
 ## Operational boundary
 

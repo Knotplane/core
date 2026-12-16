@@ -455,7 +455,7 @@ function BindingForm({
   const resource = resources.some((item) => item.id === target.id);
   const targetName = name(target);
   const suggested = resource
-    ? target.type === "postgresql"
+    ? ["postgresql", "mysql", "mariadb"].includes(text(target.type))
       ? "DATABASE_URL"
       : "REDIS_URL"
     : `${targetName
@@ -556,7 +556,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
     repositoryUrl?: string;
     requestId: number;
   } | null>(null);
-  const [newResourceType, setNewResourceType] = useState<"postgresql" | "valkey">("postgresql");
+  const [newResourceType, setNewResourceType] = useState<"postgresql" | "mysql" | "mariadb" | "valkey">("postgresql");
   const [notice, setNotice] = useState<{ message: string; error?: boolean } | null>(
     afterSetup ? { message: "管理者を登録しました" } : null,
   );
@@ -1229,13 +1229,22 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
                     method: "POST",
                     body: {
                       environmentId: environment.id,
-                      resources: [{ name: form.get("name"), type: form.get("type") }],
+                      resources: [{
+                        name: form.get("name"),
+                        type: form.get("type"),
+                        ...(form.get("type") === "postgresql" && form.get("pool") === "on" ? { pool: "pgbouncer" } : {}),
+                      }],
                     },
                   });
                 } else {
                   await api("/resources", {
                     method: "POST",
-                    body: { environmentId: environment.id, name: form.get("name"), type: form.get("type") },
+                    body: {
+                      environmentId: environment.id,
+                      name: form.get("name"),
+                      type: form.get("type"),
+                      ...(form.get("type") === "postgresql" && form.get("pool") === "on" ? { pool: "pgbouncer" } : {}),
+                    },
                   });
                 }
                 closeModal();
@@ -1258,12 +1267,20 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
                     <select
                       name="type"
                       value={newResourceType}
-                      onChange={(event) => setNewResourceType(event.target.value as "postgresql" | "valkey")}
+                      onChange={(event) => setNewResourceType(event.target.value as "postgresql" | "mysql" | "mariadb" | "valkey")}
                     >
                       <option value="postgresql">PostgreSQL</option>
+                      <option value="mysql">MySQL</option>
+                      <option value="mariadb">MariaDB</option>
                       <option value="valkey">Redis互換（Valkey）</option>
                     </select>
                   </label>
+                  {newResourceType === "postgresql" ? (
+                    <label className="check">
+                      <input name="pool" type="checkbox" />
+                      PgBouncerを経由して接続プールを使う
+                    </label>
+                  ) : null}
                 </>
               }
             </SimpleForm>
@@ -1337,6 +1354,28 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
                 >
                   <span>Redis互換（Valkey）</span>
                   <small>キャッシュとキュー</small>
+                </button>
+                <button
+                  type="button"
+                  data-create="mysql"
+                  onClick={() => {
+                    setNewResourceType("mysql");
+                    setModal("resource");
+                  }}
+                >
+                  <span>MySQL</span>
+                  <small>永続リレーショナルDB</small>
+                </button>
+                <button
+                  type="button"
+                  data-create="mariadb"
+                  onClick={() => {
+                    setNewResourceType("mariadb");
+                    setModal("resource");
+                  }}
+                >
+                  <span>MariaDB</span>
+                  <small>永続リレーショナルDB</small>
                 </button>
               </div>
             </>

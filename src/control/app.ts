@@ -13,7 +13,7 @@ import {
 import type { AgentClient } from "./agent-client.ts";
 import type { Reconciler } from "./reconciler.ts";
 import type { ResourceReconciler } from "./resource-reconciler.ts";
-import type { Store } from "./store.ts";
+import type { SessionPrincipal, Store, TeamRole } from "./store.ts";
 import type { ResourceStore, ResourceType } from "./resources.ts";
 import type { DesiredState } from "./types.ts";
 import { serviceSpec } from "./service-spec.ts";
@@ -25,6 +25,11 @@ import { Backups } from "./backups.ts";
 import { ApprovalRequired, Platform } from "./platform.ts";
 import { collectRpcUsage, rpcUsage } from "./rpc-runtime.ts";
 import { PasskeyError, PasskeyManager } from "./passkeys.ts";
+import { receiveInboundWebhook, receiveProviderWebhook } from "./automation.ts";
+import { auditMetadata, exportOtlpMetrics, prometheusMetrics } from "./observability.ts";
+import { boundedUtf8, jsonContentType } from "./body.ts";
+import { handleSignedRequest } from "./s3-storage.ts";
+import { executeConsole, openConsoleTunnel } from "./console.ts";
 
 interface AppDependencies {
   store: Store;
@@ -148,6 +153,48 @@ function requireAuth(request: Request, store: Store): Response | null {
   return store.validSession(sessionId(request))
     ? null
     : error("Authentication required", 401);
+}
+function currentPrincipal(request: Request, store: Store): SessionPrincipal | null {
+  return store.sessionPrincipal(sessionId(request));
+}
+function requireOwner(request: Request, store: Store): Response | null {
+  const principal = currentPrincipal(request, store);
+  if (!principal) return error("Authentication required", 401);
+  return principal.owner ? null : error("Owner access is required", 403);
+}
+function requireScope(
+  request: Request,
+  store: Store,
+  minimum: TeamRole | "owner",
+  projectId: string | null | undefined,
+  environmentId?: string | null,
+): Response | null {
+  const principal = currentPrincipal(request, store);
+  if (!principal) return error("Authentication required", 401);
+  if (!projectId || !store.canAccess(principal, minimum, projectId, environmentId))
+    return error("You do not have permission for this scope", 403);
+  return null;
+}
+function requireEnvironmentScope(
+  request: Request,
+  store: Store,
+  minimum: TeamRole | "owner",
+  environmentId: string,
+): Response | null {
+  const principal = currentPrincipal(request, store);
+  if (!principal) return error("Authentication required", 401);
+  return store.canAccessEnvironment(principal, minimum, environmentId)
+    ? null
+    : error("You do not have permission for this environment", 403);
+}
+function requireServiceScope(
+  request: Request,
+  store: Store,
+  minimum: TeamRole | "owner",
+  serviceId: string,
+): Response | null {
+  const environmentId = store.serviceEnvironmentId(serviceId);
+  return environmentId ? requireEnvironmentScope(request, store, minimum, environmentId) : error("Service not found", 404);
 }
 
 function directWriteDenied(store: Store, environmentId: string): Response | null {
@@ -295,6 +342,45 @@ export function createApp(dependencies: AppDependencies): Hono {
     );
     return context.json({ authenticated: true });
   });
+  app.post("/api/v1/team/login", async (context) => {
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    if (limited(context.req.raw)) return error("Too many login attempts", 429);
+    const body = await jsonBody(context.req.raw);
+    const email = typeof body?.email === "string" ? body.email : "";
+    const password = typeof body?.password === "string" ? body.password : "";
+    const principal = await store.authenticateTeam(email, (stored) => verifyPassword(password, stored));
+    if (!principal) return error("Invalid credentials", 401);
+    const session = store.createSession(principal.userId, sessionTtlMs);
+    context.header("set-cookie", sessionCookie(session, secureCookie(context.req.raw, passkeys)));
+    return context.json({ authenticated: true, user: { email: principal.email, displayName: principal.displayName } });
+  });
+  app.post("/api/v1/team/invitations/redeem", async (context) => {
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    if (limited(context.req.raw)) return error("Too many invitation attempts", 429);
+    const body = await jsonBody(context.req.raw);
+    const token = typeof body?.token === "string" ? body.token : "";
+    const password = typeof body?.password === "string" ? body.password : "";
+    const displayName = typeof body?.displayName === "string" ? body.displayName : undefined;
+    if (password.length < 12 || password.length > 1024) return error("Password must be between 12 and 1024 characters");
+    try {
+      const activeInvitation = store.activeInvitation(token);
+      if (!activeInvitation) return error("Invitation is invalid or expired", 409);
+      const sessionPrincipal = currentPrincipal(context.req.raw, store);
+      let verifiedExistingUserId: string | undefined;
+      if (store.teamUserExists(activeInvitation.email)) {
+        const sameMember = sessionPrincipal?.email?.toLowerCase() === activeInvitation.email;
+        const passwordMember = sameMember ? sessionPrincipal : await store.authenticateTeam(activeInvitation.email, (stored) => verifyPassword(password, stored));
+        if (!passwordMember) return error("Existing member authentication is required", 401);
+        verifiedExistingUserId = passwordMember.userId;
+      }
+      const redeemed = store.redeemInvitation(token, await hashPassword(password), displayName, verifiedExistingUserId);
+      const session = store.createSession(redeemed.user.userId, sessionTtlMs);
+      context.header("set-cookie", sessionCookie(session, secureCookie(context.req.raw, passkeys)));
+      return context.json({ authenticated: true, invitation: redeemed.invitation }, 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Invitation could not be redeemed", 409);
+    }
+  });
   app.post("/api/v1/logout", async (context) => {
     if (!sameOrigin(context.req.raw, passkeys)) {
       return error("Cross-origin request rejected", 403);
@@ -303,8 +389,50 @@ export function createApp(dependencies: AppDependencies): Hono {
     context.header("set-cookie", expireSessionCookie(secureCookie(context.req.raw, passkeys)));
     return context.body(null, 204);
   });
+  app.get("/api/v1/team", (context) => {
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    if (!principal.owner) return error("Team administration requires the owner", 403);
+    return context.json({ members: store.memberships(), invitations: store.invitations() });
+  });
+  app.post("/api/v1/team/invitations", async (context) => {
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    if (!principal.owner) return error("Team administration requires the owner", 403);
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const email = typeof body?.email === "string" ? body.email : "";
+    const role = body?.role;
+    const projectId = typeof body?.projectId === "string" ? body.projectId : null;
+    const environmentId = typeof body?.environmentId === "string" ? body.environmentId : null;
+    const expiresAt = typeof body?.expiresAt === "number" ? body.expiresAt : undefined;
+    if (role !== "admin" && role !== "developer" && role !== "viewer") return error("Invitation role is invalid");
+    try {
+      const result = store.createInvitation({ email, role, projectId, environmentId, expiresAt });
+      // The plaintext token is intentionally returned exactly once. It is not
+      // persisted, included in state, or written to audit records.
+      return context.json(result, 201);
+    } catch (failure) { return error(failure instanceof Error ? failure.message : "Invitation could not be created", 409); }
+  });
+  app.delete("/api/v1/team/invitations/:id", (context) => {
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    if (!principal.owner) return error("Team administration requires the owner", 403);
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    return store.revokeInvitation(context.req.param("id")) ? context.body(null, 204) : error("Invitation not found", 404);
+  });
+  app.delete("/api/v1/team/members/:userId", async (context) => {
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    if (!principal.owner) return error("Team administration requires the owner", 403);
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const projectId = typeof body?.projectId === "string" ? body.projectId : "";
+    const environmentId = typeof body?.environmentId === "string" ? body.environmentId : null;
+    return store.revokeMembership(context.req.param("userId"), projectId, environmentId) ? context.body(null, 204) : error("Membership not found", 404);
+  });
   app.get("/api/v1/passkeys", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!passkeys) return error("Passkeys are not configured", 503);
     const owner = store.owner();
@@ -312,7 +440,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     return context.json({ passkeys: passkeys.list(owner.id) });
   });
   app.post("/api/v1/passkeys/registration/options", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!samePasskeyOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     if (!passkeys) return error("Passkeys are not configured", 503);
@@ -328,7 +456,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/passkeys/registration/verify", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!samePasskeyOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     if (!passkeys) return error("Passkeys are not configured", 503);
@@ -372,7 +500,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.delete("/api/v1/passkeys/:id", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!samePasskeyOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     if (!passkeys) return error("Passkeys are not configured", 503);
@@ -383,18 +511,68 @@ export function createApp(dependencies: AppDependencies): Hono {
     return passkeys.revoke(owner.id, context.req.param("id")) ? context.body(null, 204) : error("Passkey not found", 404);
   });
   app.get("/api/v1/state", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
-    if (denied) return denied;
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    const visible = store.visibleEnvironmentIds(principal);
+    const visibleProjects = store.visibleProjectIds(principal);
+    const state = store.state();
     return context.json({
       agentOnline: await agent.healthy(),
       localHttpsPort: Number.parseInt(process.env.KNOTPLANE_HTTPS_PORT ?? "8443", 10),
       sitesUrl: process.env.KNOTPLANE_SITES_URL ?? "http://sites.localhost:4311",
-      ...store.state(),
-      resources: resources.listResources(),
-      changes: changes.list(),
-      gitConnections: github.list(),
-      backups: backups.list(),
+      projects: principal.owner
+        ? state.projects
+        : state.projects.filter((project) => visibleProjects.has(project.id)),
+      environments: state.environments.filter((environment) => visible.has(environment.id)),
+      services: state.services.filter((service) => visible.has(service.environmentId)),
+      activityEvents: state.activityEvents.filter((event) => visible.has(event.environmentId)),
+      resources: resources.listResources().filter((resource) => visible.has(resource.environmentId)),
+      // Change, provider-connection and backup records can contain an
+      // unrelated environment identifier in their metadata. Do not expose
+      // them to a scoped account until each model has a scope-aware query.
+      changes: principal.owner ? changes.list() : [],
+      gitConnections: principal.owner ? github.list() : [],
+      backups: principal.owner ? backups.list() : [],
     });
+  });
+  app.get("/api/v1/observability/metrics", (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    return new Response(prometheusMetrics(store), { headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8", "cache-control": "no-store" } });
+  });
+  app.get("/api/v1/observability/audit", (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const requested = Number.parseInt(context.req.query("limit") ?? "100", 10);
+    return context.json({ events: auditMetadata(store, Number.isInteger(requested) ? requested : 100) });
+  });
+  app.post("/api/v1/observability/metrics/export", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    try { return context.json(await exportOtlpMetrics(store)); }
+    catch { return error("Metrics export failed", 502); }
+  });
+  // Exchange an authenticated Knotplane/team session for a deliberately
+  // short-lived route token. This is the trusted-login/SSO boundary: no
+  // dashboard cookie is ever forwarded through public service ingress.
+  app.post("/api/v1/route-access/token", async (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const policyId = typeof body?.policyId === "string" ? body.policyId : "";
+    if (!/^[0-9a-f-]{36}$/i.test(policyId)) return error("Route policy is invalid", 400);
+    const policy = store.db.prepare("SELECT environment_id,group_id FROM route_access_policies WHERE id=? AND mode='member'").get(policyId) as { environment_id: string; group_id: string } | undefined;
+    if (!policy) return error("Route policy not found", 404);
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal || !store.canAccessEnvironment(principal, "viewer", policy.environment_id)) return error("You do not have permission for this environment", 403);
+    try {
+      return context.json(await platform.executeOwner("access", "issue", {
+        environmentId: policy.environment_id, groupId: policy.group_id, policyId,
+        userId: principal.userId, ...(body?.ttlSeconds === undefined ? {} : { ttlSeconds: body.ttlSeconds }),
+      }));
+    } catch (failure) { return error(platformError(failure), 409); }
   });
   app.post("/api/v1/platform/:domain/:action", async (context) => {
     const domain = context.req.param("domain"), action = context.req.param("action");
@@ -410,6 +588,8 @@ export function createApp(dependencies: AppDependencies): Hono {
       }
       const denied = requireAuth(context.req.raw, store);
       if (denied) return denied;
+      const principal = currentPrincipal(context.req.raw, store);
+      if (!principal?.owner) return error("Platform administration requires the owner", 403);
       if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
       return context.json(await platform.executeOwner(domain, action, body));
     } catch (failure) {
@@ -418,8 +598,9 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/projects", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
-    if (denied) return denied;
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    if (!principal.owner) return error("Only the owner can create projects", 403);
     if (!sameOrigin(context.req.raw)) {
       return error("Cross-origin request rejected", 403);
     }
@@ -433,13 +614,13 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.get("/api/v1/projects/:id/variables", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireScope(context.req.raw, store, "viewer", context.req.param("id"));
     if (denied) return denied;
     try { return context.json(store.sharedVariables.metadata("project", context.req.param("id"))); }
     catch { return error("Project variables were not found", 404); }
   });
   app.post("/api/v1/projects/:id/variables", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireScope(context.req.raw, store, "admin", context.req.param("id"));
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -447,8 +628,6 @@ export function createApp(dependencies: AppDependencies): Hono {
     catch (failure) { return error(failure instanceof Error ? failure.message : "Could not update project variables", 409); }
   });
   app.post("/api/v1/environments", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
-    if (denied) return denied;
     if (!sameOrigin(context.req.raw)) {
       return error("Cross-origin request rejected", 403);
     }
@@ -462,6 +641,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (!projectId || !name) {
       return error("A projectId and environment name are required");
     }
+    const denied = requireScope(context.req.raw, store, "admin", projectId);
+    if (denied) return denied;
     try {
       return context.json(store.createEnvironment(projectId, name, {
         protected: body?.protected === true,
@@ -476,13 +657,13 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.get("/api/v1/environments/:id/variables", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireEnvironmentScope(context.req.raw, store, "viewer", context.req.param("id"));
     if (denied) return denied;
     try { return context.json(store.sharedVariables.metadata("environment", context.req.param("id"))); }
     catch { return error("Environment variables were not found", 404); }
   });
   app.post("/api/v1/environments/:id/variables", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireEnvironmentScope(context.req.raw, store, "admin", context.req.param("id"));
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -490,11 +671,12 @@ export function createApp(dependencies: AppDependencies): Hono {
     catch (failure) { return error(failure instanceof Error ? failure.message : "Could not update environment variables", 409); }
   });
   app.post("/api/v1/changes", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
-    if (denied) return denied;
-    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
     if (!body) return error("A JSON request body is required");
+    const environmentId = typeof body.environmentId === "string" ? body.environmentId : "";
+    const denied = requireEnvironmentScope(context.req.raw, store, "developer", environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     try {
       return context.json(changes.plan(body), 201);
     } catch (failure) {
@@ -502,11 +684,13 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/changes/sync", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
-    if (denied) return denied;
-    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
     if (!body) return error("A JSON request body is required");
+    const target = typeof body.environmentId === "string" ? body.environmentId : "";
+    const source = typeof body.sourceEnvironmentId === "string" ? body.sourceEnvironmentId : "";
+    const denied = requireEnvironmentScope(context.req.raw, store, "developer", target) ?? requireEnvironmentScope(context.req.raw, store, "viewer", source);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     try {
       return context.json(changes.planSelectedSync(body), 201);
     } catch (failure) {
@@ -514,13 +698,13 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.get("/api/v1/changes/:id", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     const change = changes.get(context.req.param("id"));
     return change ? context.json(change) : error("Change not found", 404);
   });
   app.post("/api/v1/changes/:id/:action", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const action = context.req.param("action");
@@ -534,7 +718,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/backups", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -549,13 +733,13 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.get("/api/v1/backups/:id", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     const job = backups.get(context.req.param("id"));
     return job ? context.json(job) : error("Backup not found", 404);
   });
   app.post("/api/v1/backups/:id/restore", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -571,7 +755,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/previews", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -583,7 +767,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/previews/:id/close", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     try {
@@ -595,7 +779,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/git/connections", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -607,7 +791,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/git/connections/:id/disconnect", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     try {
@@ -618,7 +802,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/git/connections/:id/watch-paths", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -631,14 +815,48 @@ export function createApp(dependencies: AppDependencies): Hono {
       return error(message, message === "GitHub connection not found" ? 404 : 400);
     }
   });
+  // These routes deliberately receive the exact request bytes. Provider
+  // signatures protect the public boundary, so no browser session or Origin
+  // header is involved and failures remain deliberately generic.
+  app.post("/api/v1/webhooks/mail/provider", async (context) => {
+    try {
+      if (!jsonContentType(context.req.raw))
+        return error("Mail webhook rejected", 401);
+      const raw = await boundedUtf8(context.req.raw, 256 * 1024, "Mail webhook");
+      receiveProviderWebhook(store, raw, context.req.header("x-knotplane-signature"));
+      return context.body(null, 204);
+    } catch { return error("Mail webhook rejected", 401); }
+  });
+  app.post("/api/v1/webhooks/mail/inbound", async (context) => {
+    try {
+      if (!jsonContentType(context.req.raw))
+        return error("Mail webhook rejected", 401);
+      const raw = await boundedUtf8(context.req.raw, 256 * 1024, "Mail webhook");
+      receiveInboundWebhook(store, raw, context.req.header("x-knotplane-signature"));
+      return context.body(null, 204);
+    } catch { return error("Mail webhook rejected", 401); }
+  });
+  // Object uploads intentionally have no cookie or Origin requirement: the
+  // short-lived URL signature is the caller's sole capability. The storage
+  // module binds that signature to method, store, object key and multipart
+  // identifiers before it ever reads the request body.
+  app.get("/api/v1/s3/:store", (context) =>
+    handleSignedRequest(store, context.req.raw, context.req.param("store")),
+  );
+  app.all("/api/v1/s3/:store/*", (context) => {
+    const storeId = context.req.param("store");
+    const pathname = new URL(context.req.raw.url).pathname;
+    const prefix = `/api/v1/s3/${storeId}/`;
+    return handleSignedRequest(store, context.req.raw, storeId, pathname.startsWith(prefix) ? pathname.slice(prefix.length) : "");
+  });
   app.post("/api/v1/webhooks/github/:id", (context) => github.webhook(context.req.param("id"), context.req.raw));
   app.get("/api/v1/github-app", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     return context.json(githubApp.status());
   });
   app.post("/api/v1/github-app/manifest", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -651,7 +869,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/github-app/callback", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -663,7 +881,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/github-app/configure", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -677,7 +895,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/github-app/disconnect", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     try {
@@ -691,7 +909,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.get("/api/v1/github-app/repositories", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     try {
       return context.json({ repositories: await githubApp.repositories() });
@@ -700,7 +918,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/github-app/connections", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -726,7 +944,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/github-app/import", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
     if (!githubAppOriginAllowed(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -808,8 +1026,6 @@ export function createApp(dependencies: AppDependencies): Hono {
     return github.appWebhook(context.req.raw, secret);
   });
   app.post("/api/v1/services", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
-    if (denied) return denied;
     if (!sameOrigin(context.req.raw)) {
       return error("Cross-origin request rejected", 403);
     }
@@ -825,6 +1041,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (!environmentId || !name || !spec) {
       return error("A valid service spec is required");
     }
+    const denied = requireEnvironmentScope(context.req.raw, store, "developer", environmentId);
+    if (denied) return denied;
     const writeDenied = directWriteDenied(store, environmentId);
     if (writeDenied) return writeDenied;
     const key = context.req.header("idempotency-key")?.slice(0, 128) ?? null;
@@ -840,8 +1058,6 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/resources", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
-    if (denied) return denied;
     if (!sameOrigin(context.req.raw)) {
       return error("Cross-origin request rejected", 403);
     }
@@ -853,14 +1069,17 @@ export function createApp(dependencies: AppDependencies): Hono {
       /^[0-9a-f-]{36}$/,
     );
     const name = stringField(body.name, "name", /^[a-z][a-z0-9-]{0,62}$/);
-    const type = body.type === "postgresql" || body.type === "valkey"
+    const type = body.type === "postgresql" || body.type === "mysql" || body.type === "mariadb" || body.type === "valkey"
       ? body.type
       : null;
-    if (!environmentId || !name || !type) {
+    const pool = body.pool === undefined ? undefined : body.pool === "pgbouncer" && type === "postgresql" ? "pgbouncer" : null;
+    if (!environmentId || !name || !type || pool === null) {
       return error(
         "A valid environmentId, resource name and type are required",
       );
     }
+    const denied = requireEnvironmentScope(context.req.raw, store, "admin", environmentId);
+    if (denied) return denied;
     const writeDenied = directWriteDenied(store, environmentId);
     if (writeDenied) return writeDenied;
     try {
@@ -868,6 +1087,7 @@ export function createApp(dependencies: AppDependencies): Hono {
         environmentId,
         name,
         type as ResourceType,
+        pool ? { pool } : {},
       );
       void resourceReconciler.reconcileOne();
       return context.json(result, 202);
@@ -881,7 +1101,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/services/:id/deploy", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireServiceScope(context.req.raw, store, "developer", context.req.param("id"));
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) {
       return error("Cross-origin request rejected", 403);
@@ -915,7 +1135,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/services/:id/rollback", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireServiceScope(context.req.raw, store, "developer", context.req.param("id"));
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) {
       return error("Cross-origin request rejected", 403);
@@ -937,7 +1157,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.get("/api/v1/services/:id/logs", (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireServiceScope(context.req.raw, store, "viewer", context.req.param("id"));
     if (denied) return denied;
     const tail = Number.parseInt(context.req.query("tail") ?? "100", 10);
     if (!Number.isInteger(tail) || tail < 1 || tail > 1_000) {
@@ -960,8 +1180,40 @@ export function createApp(dependencies: AppDependencies): Hono {
         )
       );
   });
+  app.post("/api/v1/services/:id/console", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const writeDenied = serviceDirectWriteDenied(store, context.req.param("id"));
+    if (writeDenied) return writeDenied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    try {
+      const actor = currentPrincipal(context.req.raw, store);
+      return context.json(await executeConsole(store, agent, context.req.param("id"), body, actor ? `owner:${actor.userId}` : "owner"));
+    } catch (failure) {
+      store.auditEvent("owner", "console.failed", context.req.param("id"), null);
+      return error(failure instanceof Error ? failure.message : "Console command failed", 409);
+    }
+  });
+  app.post("/api/v1/services/:id/tunnel", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const writeDenied = serviceDirectWriteDenied(store, context.req.param("id"));
+    if (writeDenied) return writeDenied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body) return error("A JSON request body is required");
+    try {
+      const actor = currentPrincipal(context.req.raw, store);
+      return context.json(await openConsoleTunnel(store, agent, context.req.param("id"), body, actor ? `owner:${actor.userId}` : "owner"));
+    } catch (failure) {
+      store.auditEvent("owner", "console.tunnel_failed", context.req.param("id"), null);
+      return error(failure instanceof Error ? failure.message : "Console tunnel failed", 409);
+    }
+  });
   app.get("/api/v1/services/:id/rpc/usage", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireServiceScope(context.req.raw, store, "viewer", context.req.param("id"));
     if (denied) return denied;
     const serviceId = context.req.param("id");
     const scope = store.logScopeFor(serviceId);
@@ -980,7 +1232,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/services/:id/rpc/plan", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireServiceScope(context.req.raw, store, "developer", context.req.param("id"));
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) return error("Cross-origin request rejected", 403);
     const body = await jsonBody(context.req.raw);
@@ -1003,7 +1255,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     }
   });
   app.post("/api/v1/services/:id/desired", async (context) => {
-    const denied = requireAuth(context.req.raw, store);
+    const denied = requireServiceScope(context.req.raw, store, "developer", context.req.param("id"));
     if (denied) return denied;
     if (!sameOrigin(context.req.raw)) {
       return error("Cross-origin request rejected", 403);
@@ -1035,14 +1287,25 @@ export function createApp(dependencies: AppDependencies): Hono {
     const denied = requireAuth(context.req.raw, store);
     if (denied) return denied;
     const operation = store.getOperation(context.req.param("id"));
-    if (operation) return context.json(operation);
+    if (operation) {
+      const scopeDenied = requireServiceScope(context.req.raw, store, "viewer", operation.serviceId);
+      return scopeDenied ?? context.json(operation);
+    }
     const resourceOperation = store.db
       .prepare(
-        "SELECT id, resource_id, state, error, attempts, next_attempt_at, created_at, updated_at FROM resource_operations WHERE id = ?",
+        `SELECT o.id, o.resource_id, o.state, o.error, o.attempts, o.next_attempt_at, o.created_at, o.updated_at,
+          r.environment_id
+         FROM resource_operations o JOIN resources r ON r.id = o.resource_id WHERE o.id = ?`,
       )
       .get(context.req.param("id")) as Record<string, unknown> | undefined;
-    return resourceOperation
-      ? context.json({
+    if (!resourceOperation) return error("Operation not found", 404);
+    const scopeDenied = requireEnvironmentScope(
+      context.req.raw,
+      store,
+      "viewer",
+      String(resourceOperation.environment_id),
+    );
+    return scopeDenied ?? context.json({
         id: String(resourceOperation.id),
         resourceId: String(resourceOperation.resource_id),
         state: String(resourceOperation.state),
@@ -1051,8 +1314,7 @@ export function createApp(dependencies: AppDependencies): Hono {
         nextAttemptAt: Number(resourceOperation.next_attempt_at),
         createdAt: Number(resourceOperation.created_at),
         updatedAt: Number(resourceOperation.updated_at),
-      })
-      : error("Operation not found", 404);
+      });
   });
   app.get("/*", async (context) => {
     const requested = context.req.path;

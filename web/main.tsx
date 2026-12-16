@@ -45,7 +45,7 @@ type SessionContextValue = {
 };
 
 const SessionContext = createContext<SessionContextValue | null>(null);
-const platformTabs = new Set(["overview", "data", "automation", "runtime", "recovery", "scale"]);
+const platformTabs = new Set(["overview", "observability", "team", "routes", "config", "media", "events", "ai", "data", "automation", "runtime", "recovery", "scale"]);
 
 function useSession() {
   const value = useContext(SessionContext);

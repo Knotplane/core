@@ -73,6 +73,34 @@ test("rejects unsafe, duplicate, colliding, Dockerfile, and invalid image inputs
   assert.equal(called, false);
 });
 
+test("passes build secrets through BuildKit files, never arguments or environment values", async () => {
+  let secretPath = "";
+  let temporaryRoot = "";
+  const restore = setRailpackCommandRunnerForTests(async (command) => {
+    temporaryRoot = command.cwd;
+    if (command.file === "/usr/local/bin/railpack") {
+      await writeFile(command.args[3]!, "{}", { mode: 0o600 });
+      return;
+    }
+    const index = command.args.indexOf("--secret");
+    assert.ok(index >= 0);
+    const argument = command.args[index + 1]!;
+    assert.match(argument, /^id=NPM_TOKEN,src=/);
+    secretPath = argument.slice("id=NPM_TOKEN,src=".length);
+    assert.equal(await readFile(secretPath, "utf8"), "build-secret-value");
+    assert.equal(command.args.join(" ").includes("build-secret-value"), false);
+    assert.equal(Object.values(command.env).join(" ").includes("build-secret-value"), false);
+  });
+  try {
+    await buildWithRailpack([source()], "knotplane/demo:secrets", [{ id: "NPM_TOKEN", value: "build-secret-value" }]);
+  } finally {
+    restore();
+  }
+  assert.ok(secretPath);
+  assert.equal(existsSync(secretPath), false);
+  assert.equal(existsSync(temporaryRoot), false);
+});
+
 test("hides command failures and removes staged source plus Docker configuration", async () => {
   let temporaryRoot = "";
   const restore = setRailpackCommandRunnerForTests(async (command) => {

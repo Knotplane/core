@@ -2,13 +2,22 @@ import type { AgentClient } from "./agent-client.ts";
 import type { Store } from "./store.ts";
 import { collectRpcUsage } from "./rpc-runtime.ts";
 import type { GitHubSource, PreparedGitHubSource } from "./github-source.ts";
+import {
+  hasRoutePolicies,
+  publicRouteTarget,
+  synchronizeService,
+} from "./route-policies.ts";
 
 export class Reconciler {
   private active = false;
   private readonly store: Store;
   private readonly agent: AgentClient;
   private readonly githubSource: GitHubSource | null;
-  constructor(store: Store, agent: AgentClient, githubSource: GitHubSource | null = null) {
+  constructor(
+    store: Store,
+    agent: AgentClient,
+    githubSource: GitHubSource | null = null,
+  ) {
     this.store = store;
     this.agent = agent;
     this.githubSource = githubSource;
@@ -26,18 +35,23 @@ export class Reconciler {
       }
       let environment: Record<string, string> = {};
       if (operation.kind === "restart") {
-        if (service.desired !== "running" || service.state !== "running" || !service.containerId) {
-          this.store.failOperation(operation, "Only a running service with an active container can be restarted");
+        if (
+          service.desired !== "running" || service.state !== "running" ||
+          !service.containerId
+        ) {
+          this.store.failOperation(
+            operation,
+            "Only a running service with an active container can be restarted",
+          );
           return;
         }
       } else if (service.desired === "running") {
         try {
           environment = this.store.runtimeFor(service);
         } catch (error) {
-          const message =
-            error instanceof Error
-              ? error.message
-              : "Runtime bindings are unavailable";
+          const message = error instanceof Error
+            ? error.message
+            : "Runtime bindings are unavailable";
           if (/^(Binding|Service link) .+ is unavailable$/.test(message)) {
             this.store.deferOperation(operation, message);
             return;
@@ -52,12 +66,32 @@ export class Reconciler {
       if (!this.store.startOperation(operation.id)) return;
       let githubSource: PreparedGitHubSource | null = null;
       try {
+        let policyEnabled = hasRoutePolicies(this.store, service.id);
+        let policyTarget = policyEnabled
+          ? publicRouteTarget(this.store, service.id)
+          : undefined;
+        if (service.desired === "running" && policyEnabled && !policyTarget) {
+          await synchronizeService(this.store, this.agent, service);
+          policyEnabled = hasRoutePolicies(this.store, service.id);
+          policyTarget = policyEnabled
+            ? publicRouteTarget(this.store, service.id)
+            : undefined;
+          if (!policyTarget) {
+            throw new Error("Route policy proxy target is unavailable");
+          }
+        }
         // A restart uses its existing image. Downloads happen only for a new
         // desired running revision and are cleaned up as soon as Agent returns.
         if (operation.kind !== "restart" && service.desired === "running") {
-          if (this.githubSource) githubSource = await this.githubSource.prepare(service);
-          if (service.spec.source.kind === "git" && this.store.requiresGitHubAppSource(service.id) && !githubSource)
+          if (this.githubSource) {
+            githubSource = await this.githubSource.prepare(service);
+          }
+          if (
+            service.spec.source.kind === "git" &&
+            this.store.requiresGitHubAppSource(service.id) && !githubSource
+          ) {
             throw new Error("GitHub App source connection is unavailable");
+          }
         }
         const input = {
           instanceId: this.store.instanceId(),
@@ -65,7 +99,9 @@ export class Reconciler {
           environmentId: service.environmentId,
           serviceId: service.id,
           revisionId: service.revisionId,
-          ...(isPrivateServiceName(service.name) ? { serviceName: service.name } : {}),
+          ...(isPrivateServiceName(service.name)
+            ? { serviceName: service.name }
+            : {}),
           source: githubSource?.source ?? service.spec.source,
           kind: service.spec.kind,
           ...(service.spec.port === undefined
@@ -74,15 +110,33 @@ export class Reconciler {
           domains: service.spec.domains,
           env: environment,
           limits: service.spec.limits,
-          ...(operation.kind === "restart" || operation.kind === "rollback" || !service.spec.preDeploy?.length
+          ...(service.spec.volumes?.length
+            ? { volumes: service.spec.volumes }
+            : {}),
+          ...(policyTarget ? { publicRouteTarget: policyTarget } : {}),
+          ...(operation.kind === "restart" || operation.kind === "rollback" ||
+              !service.spec.preDeploy?.length
             ? {}
             : { preDeploy: service.spec.preDeploy }),
+          ...(service.spec.command?.length
+            ? { command: service.spec.command }
+            : {}),
           ...(githubSource ? { githubArchive: githubSource.archive } : {}),
           desired: service.desired,
         };
         const result = operation.kind === "restart"
-          ? await this.agent.restart({ ...input, containerId: service.containerId! })
+          ? await this.agent.restart({
+            ...input,
+            containerId: service.containerId!,
+          })
           : await this.agent.reconcile(input);
+        // Keep the existing policy proxy serving the prior healthy revision
+        // while the normal reconciler starts the candidate. Only after it is
+        // ready and Traefik still targets the proxy do we atomically replace
+        // the proxy with one aimed at this revision.
+        if (policyEnabled) {
+          await synchronizeService(this.store, this.agent, service);
+        }
         this.store.completeOperation(operation, result);
       } catch (error) {
         this.store.failOperation(

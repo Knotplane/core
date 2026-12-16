@@ -7,6 +7,8 @@ export type DockerResponse = {
 
 export interface DockerTransport {
   request(method: string, path: string, body?: unknown): Promise<DockerResponse>;
+  /** Used only for Docker's registry auth transport header. */
+  requestWithHeaders?(method: string, path: string, body: unknown, headers: Record<string, string>): Promise<DockerResponse>;
   requestBuffer?(method: string, path: string, body?: unknown, contentType?: string, maximumBytes?: number): Promise<{ status: number; body: Buffer }>;
 }
 
@@ -30,6 +32,14 @@ export class UnixDockerTransport implements DockerTransport {
   }
 
   async request(method: string, path: string, body?: unknown): Promise<DockerResponse> {
+    return this.requestInternal(method, path, body);
+  }
+
+  async requestWithHeaders(method: string, path: string, body: unknown, headers: Record<string, string>): Promise<DockerResponse> {
+    return this.requestInternal(method, path, body, headers);
+  }
+
+  private async requestInternal(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<DockerResponse> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
 
     return new Promise((resolve, reject) => {
@@ -38,9 +48,10 @@ export class UnixDockerTransport implements DockerTransport {
           socketPath: this.socketPath,
           method,
           path,
-          headers: payload
-            ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
-            : undefined,
+          headers: {
+            ...(payload ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)) } : {}),
+            ...(headers ?? {}),
+          },
           timeout: this.timeoutMs,
         },
         (response) => {

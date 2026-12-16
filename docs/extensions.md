@@ -42,6 +42,50 @@ removed. It never issues create, update, or delete requests to the provider.
 The endpoint and token never appear in state, audit records, or the returned
 inspection metadata.
 
+A manifest may additionally declare `provider: { manage: true }`. Owner-only
+`plugins/provision`, `plugins/providerUpdate`, and `plugins/providerDelete`
+then call the same encrypted connection endpoint with a bounded JSON request.
+The endpoint must be HTTPS, must be in
+`KNOTPLANE_PROVIDER_MANAGE_HOSTS`, follows no redirects, and times out after
+ten seconds. A create response must contain an `externalRef`. Connections made
+by `plugins/connect` are always `imported`, while provisioning creates a
+`managed` connection. Knotplane refuses to update or delete imported resources
+through a Provider API. A successful managed delete detaches the local record
+and erases the endpoint token.
+
+Before a managed create leaves Knotplane, Control stores one encrypted pending
+intent keyed by the Plugin, Environment, Group, connection name, and a digest
+of its configuration and payload. A retry with the same content reuses the
+intent's `Idempotency-Key` HTTP header; a request with different content for
+the same pending name is rejected before it reaches the provider. The provider
+must treat that header as an idempotency key and return the same `externalRef`
+when replaying a create after a client timeout or lost response. On success,
+the managed connection and completed intent are recorded atomically. Deleting
+then re-creating a managed connection creates a fresh intent and key. Pending
+request material remains encrypted and is never returned in state, audit, or
+errors.
+
+Managed deletes follow the same durable pattern. Before Control contacts a
+provider it stores an encrypted delete intent bound to the exact local
+connection ID, external reference, and delete payload, then sends that
+intent's fixed `Idempotency-Key`. A lost response, Control restart, or local
+SQLite failure leaves the connection attached and the delete intent pending;
+retrying the identical delete resumes with the same key. While deletion is
+pending, update and create/re-create for that name are rejected. Provider
+success detaches the exact old connection, clears its create intent, and marks
+the delete intent completed in one SQLite transaction. A delayed replay for an
+old connection cannot detach a newer connection with the same name.
+Only a pending delete intent retains its encrypted provider configuration and
+payload. Completion irreversibly tombstones those fields (and the obsolete
+external reference) in the same transaction; startup applies that repair to
+completed intents created by earlier Control versions. A completed replay
+therefore needs no credential decryption.
+
+Provider inspection, lifecycle, and remote AI-planner responses are bounded
+while streaming even when `Content-Length` is missing or false. Knotplane
+rejects malformed lengths, cancels oversized streams before retaining them,
+requires valid UTF-8 JSON, and follows no redirect.
+
 ## MCP and AI
 
 `mcp/list` advertises the small tool catalog. `mcp/inspect` supports only

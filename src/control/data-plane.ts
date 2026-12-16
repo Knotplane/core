@@ -1152,7 +1152,7 @@ function snapshot(
       throw new Error("Snapshot restore requires a fresh target group");
     assertFreshTargetGroup(ctx, targetGroupId);
     const parsed = JSON.parse(item.manifest_json) as unknown;
-    const snapshot = Array.isArray(parsed) ? { resources: parsed, runtime: { workers: [], sessions: [] } as RuntimeSnapshot } : object(parsed, "snapshot");
+    const snapshot = Array.isArray(parsed) ? { resources: parsed, runtime: { workers: [], sessions: [], functions: [], bindings: [] } as RuntimeSnapshot } : object(parsed, "snapshot");
     const manifest = (Array.isArray(snapshot.resources) ? snapshot.resources : []) as Array<{
       domain: string;
       name: string;

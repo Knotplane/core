@@ -7,6 +7,9 @@ import { ResourceReconciler, validatePostgresBackupRequest, validateResourceReco
 import { execute as runtimeExecute } from "./runtime.ts";
 import { execute as recoveryExecute } from "./recovery.ts";
 import { execute as scalingExecute } from "./scaling.ts";
+import { execute as routePoliciesExecute } from "./route-policies.ts";
+import { ServiceConsole, consoleTunnelPort } from "./console.ts";
+import { executeMedia } from "./media.ts";
 
 const maximumBodyBytes = 64 * 1024;
 const maximumPlatformBodyBytes = 2 * 1024 * 1024;
@@ -40,11 +43,13 @@ export function platformExecutor(docker: UnixDockerTransport): PlatformExecute {
     if (domain === "runtime") return runtimeExecute(docker, action, input);
     if (domain === "recovery") return recoveryExecute(docker, action, input);
     if (domain === "scaling") return scalingExecute(docker, action, input);
+    if (domain === "media") return executeMedia(docker, action, input);
+    if (domain === "route-policies") return routePoliciesExecute(docker, action, input);
     throw new Error("Unsupported platform agent domain");
   };
 }
 
-export function createAgentServer(reconciler: Reconciler, resources?: ResourceReconciler, platform?: PlatformExecute): http.Server {
+export function createAgentServer(reconciler: Reconciler, resources?: ResourceReconciler, platform?: PlatformExecute, console?: ServiceConsole): http.Server {
   return http.createServer(async (request, response) => {
     try {
       const method = request.method ?? "";
@@ -80,6 +85,16 @@ export function createAgentServer(reconciler: Reconciler, resources?: ResourceRe
         if (!resources) throw new Error("Resource reconciler is unavailable");
         const input = validatePostgresBackupRequest(await readJson(request), "restore");
         respond(response, 200, await resources.restorePostgres(input));
+        return;
+      }
+      if (method === "POST" && pathname === "/console") {
+        if (!console) throw new Error("Service console is unavailable");
+        respond(response, 200, await console.execute(await readJson(request)));
+        return;
+      }
+      if (method === "POST" && pathname === "/console/tunnel") {
+        if (!console) throw new Error("Service console is unavailable");
+        respond(response, 200, await console.openTunnel(await readJson(request)));
         return;
       }
       const platformRoute = pathname.match(/^\/platform\/([a-z][a-z0-9-]{0,62})\/([a-z][A-Za-z0-9-]{0,62})$/);
@@ -142,14 +157,16 @@ async function main(): Promise<void> {
   const docker = new UnixDockerTransport(dockerSocket, 10 * 60_000);
   const reconciler = new Reconciler(docker);
   const platform = platformExecutor(docker);
+  const console = new ServiceConsole(docker);
   const server = createAgentServer(reconciler, new ResourceReconciler(docker, {
     dataDirectory,
     backupDirectory: process.env.KNOTPLANE_BACKUP_DIRECTORY ?? "/backups",
-  }), platform);
+  }), platform, console);
   const wakePort = Number.parseInt(process.env.KNOTPLANE_WAKE_PORT ?? "4321", 10);
   if (!Number.isInteger(wakePort) || wakePort < 1 || wakePort > 65_535)
     throw new Error("KNOTPLANE_WAKE_PORT is invalid");
   const wakeServer = createWakeServer(platform);
+  const tunnelServer = console.createTunnelServer();
   server.once("error", (error) => {
     process.stderr.write(`Agent listener failed: ${error.message}\n`);
     process.exitCode = 1;
@@ -165,8 +182,17 @@ async function main(): Promise<void> {
   // Compose does not publish this port. Only an owned proxy attached to the
   // management network can call it, and every call requires a random token.
   wakeServer.listen(wakePort, "0.0.0.0");
+  tunnelServer.once("error", (error) => {
+    process.stderr.write(`Console tunnel listener failed: ${error.message}\n`);
+    process.exitCode = 1;
+  });
+  // Compose maps this listener to the host loopback interface only. It accepts
+  // a short-lived capability token before forwarding any bytes.
+  tunnelServer.listen(consoleTunnelPort, "0.0.0.0");
   const shutdown = (): void => {
-    wakeServer.close(() => server.close(() => process.exit(0)));
+    tunnelServer.close(() => wakeServer.close(() => server.close(() => {
+      void console.close().finally(() => process.exit(0));
+    })));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

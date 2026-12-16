@@ -271,6 +271,73 @@ test("agent provisions a labelled persistent PostgreSQL resource without ports",
   assert.equal(payload.HostConfig.PortBindings, undefined);
 });
 
+test("an explicit PostgreSQL pool creates an owned private PgBouncer without changing default direct resources", async () => {
+  const docker = new FakeDocker();
+  await new ResourceReconciler(docker).reconcile({ ...agentRequest, poolEnabled: true });
+  const creates = docker.calls.filter((call) => call.path.startsWith("/containers/create"));
+  assert.equal(creates.length, 2);
+  const database = creates[0]?.body as { NetworkingConfig: { EndpointsConfig: Record<string, { Aliases: string[] }> } };
+  const pool = creates[1]?.body as { Image: string; Env: string[]; Labels: Record<string, string>; NetworkingConfig: { EndpointsConfig: Record<string, { Aliases: string[] }> }; Healthcheck?: { Test?: string[] }; HostConfig: { PortBindings?: unknown } };
+  const databaseAlias = Object.values(database.NetworkingConfig.EndpointsConfig)[0]?.Aliases?.[0];
+  assert.match(databaseAlias ?? "", /^kpdb-[a-f0-9]{32}$/);
+  assert.ok((databaseAlias?.length ?? 0) <= 63, "backing database alias must remain a valid DNS label");
+  assert.equal(pool.Image, "edoburu/pgbouncer:v1.24.1-p1");
+  assert.equal(pool.Labels["io.knotplane.resource-role"], "pool");
+  assert.ok(pool.Env.some((value) => value.startsWith("DATABASE_URL=postgresql://app_")));
+  assert.ok(pool.Env.includes("AUTH_TYPE=scram-sha-256"), "PgBouncer must preserve PostgreSQL SCRAM authentication");
+  assert.deepEqual(Object.values(pool.NetworkingConfig.EndpointsConfig)[0]?.Aliases, [`knotplane-resource-${ids.resourceId}`]);
+  assert.ok(pool.Env.some((value) => value.includes(`@${databaseAlias}:5432/`)), "pool must target only the backing database alias");
+  assert.match(pool.Healthcheck?.Test?.[1] ?? "", new RegExp(`-U ${agentRequest.credentials.applicationUser} -d ${agentRequest.credentials.database}`));
+  assert.equal(pool.HostConfig.PortBindings, undefined);
+  assert.throws(() => validateResourceReconcileRequest({ ...agentRequest, type: "mysql", poolEnabled: true }), /PgBouncer/);
+});
+
+test("agent provisions private MySQL and MariaDB resources with their own data volume", async () => {
+  for (const [type, image] of [["mysql", "mysql:8.4"], ["mariadb", "mariadb:11.4"]] as const) {
+    const docker = new FakeDocker();
+    const result = await new ResourceReconciler(docker).reconcile({ ...agentRequest, type });
+    assert.deepEqual(result, { containerId: "c1", state: "running" });
+    const create = docker.calls.find((call) => call.path.startsWith("/containers/create"));
+    const payload = create?.body as { Image: string; Env: string[]; HostConfig: { Mounts: Array<{ Target: string }>; PortBindings?: unknown } };
+    assert.equal(payload.Image, image);
+    assert.ok(payload.Env.some((entry) => entry.startsWith("MYSQL_ROOT_PASSWORD=")));
+    assert.ok(payload.Env.some((entry) => entry.startsWith("MYSQL_USER=app_")));
+    assert.deepEqual(payload.HostConfig.Mounts.map((mount) => mount.Target), ["/var/lib/mysql"]);
+    assert.equal(payload.HostConfig.PortBindings, undefined);
+  }
+});
+
+test("resolves MySQL-family resources through a private mysql URL", () => {
+  const { store, db, dir } = fixtureStore();
+  try {
+    for (const type of ["mysql", "mariadb"] as const) {
+      const resource = store.createResource(ids.environmentId, `${type}-db`, type);
+      store.completeResource(resource.resourceId, "running", `container-${type}`);
+      db.prepare("INSERT OR IGNORE INTO services(id) VALUES (?)").run(`service-${type}`);
+      store.saveServiceRuntime(`service-${type}`, ids.environmentId, {}, { DB: resource.resourceId });
+      const runtime = store.resolveServiceRuntime(`service-${type}`, ids.environmentId);
+      assert.match(runtime.environment.DB, /^mysql:\/\//);
+      assert.equal(runtime.bindings.DB, type);
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("persists PgBouncer opt-in only for a new PostgreSQL resource", () => {
+  const { store, db, dir } = fixtureStore();
+  try {
+    const resource = store.createResource(ids.environmentId, "pooled-db", "postgresql", { pool: "pgbouncer" });
+    assert.equal(store.listResources()[0]?.pool, "pgbouncer");
+    assert.equal(store.resourceRuntime(resource.resourceId)?.poolEnabled, true);
+    assert.throws(() => store.createResource(ids.environmentId, "bad-pool", "mysql", { pool: "pgbouncer" }), /PostgreSQL/);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test("a new opt-in PostgreSQL resource enables resource-local WAL archiving", async () => {
   const docker = new FakeDocker();
   await new ResourceReconciler(docker).reconcile({ ...agentRequest, pitrEnabled: true });

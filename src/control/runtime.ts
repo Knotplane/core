@@ -49,6 +49,64 @@ function code(value: unknown): string {
   if (decoded.length === 0 || decoded.length > maxCodeBytes || decoded.toString("base64url") !== valueText) throw new Error("code is invalid");
   return valueText;
 }
+type SourceLanguage = "javascript" | "typescript";
+
+function sourceLanguage(value: unknown): SourceLanguage {
+  if (value === undefined || value === "javascript") return "javascript";
+  if (value === "typescript") return "typescript";
+  throw new Error("language is invalid");
+}
+
+function matchingParen(source: string, open: number): number {
+  let depth = 0;
+  for (let index = open; index < source.length; index += 1) {
+    if (source[index] === "(") depth += 1;
+    if (source[index] === ")" && --depth === 0) return index;
+  }
+  throw new Error("TypeScript runtime source has an unclosed parameter list");
+}
+
+/** Runtime images deliberately have no package resolver. TypeScript is limited
+ * to one exported handler and is reduced to the same JavaScript expression the
+ * isolated Node runner already executes. */
+function compileTrustedTypeScript(source: string): string {
+  if (/\b(?:import|require|enum|namespace|declare)\b|^\s*@/m.test(source))
+    throw new Error("TypeScript runtime source may not import modules or declare runtime constructs");
+  let compiled = source.trim().replace(/^export\s+default\s+/, "");
+  if (compiled === source.trim()) throw new Error("TypeScript runtime source must use export default");
+  compiled = compiled.replace(/(?:^|\n)\s*(?:export\s+)?(?:type|interface)\s+[A-Za-z_$][\w$]*(?:\s*<[^>{}]*>)?\s*(?:=[^;]*;|\{[^{}]*\}\s*)/g, "\n");
+  const open = compiled.indexOf("(");
+  if (open < 0) throw new Error("TypeScript runtime source must declare one handler");
+  const close = matchingParen(compiled, open);
+  const parameters = compiled.slice(open + 1, close).split(",").map((parameter) => {
+    const equals = parameter.indexOf("=");
+    const typed = equals < 0 ? parameter : parameter.slice(0, equals);
+    const defaultValue = equals < 0 ? "" : parameter.slice(equals);
+    const colon = typed.indexOf(":");
+    return (colon < 0 ? typed : typed.slice(0, colon).replace(/\?\s*$/, "")) + defaultValue;
+  }).join(",");
+  compiled = compiled.slice(0, open + 1) + parameters + compiled.slice(close);
+  const afterParameters = open + 1 + parameters.length + 1;
+  const arrow = compiled.indexOf("=>", afterParameters);
+  const brace = compiled.indexOf("{", afterParameters);
+  const boundary = /^(?:async\s+)?\(/.test(compiled.trim()) ? arrow : brace;
+  if (boundary < 0) throw new Error("TypeScript runtime source must be a function handler");
+  if (/^\s*:\s*/.test(compiled.slice(afterParameters, boundary)))
+    compiled = compiled.slice(0, afterParameters) + compiled.slice(boundary);
+  if (!/^(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(compiled.trim()))
+    throw new Error("TypeScript runtime source must export one function handler");
+  return compiled;
+}
+
+function compiledCode(value: unknown, languageValue: unknown): { code: string; language: SourceLanguage } {
+  const language = sourceLanguage(languageValue);
+  const encoded = code(value);
+  if (language === "javascript") return { code: encoded, language };
+  const compiled = compileTrustedTypeScript(Buffer.from(encoded, "base64url").toString("utf8"));
+  const bytes = Buffer.from(compiled);
+  if (bytes.length === 0 || bytes.length > maxCodeBytes) throw new Error("TypeScript runtime source is too large after compilation");
+  return { code: bytes.toString("base64url"), language };
+}
 function expiry(value: unknown): number {
   return Date.now() + integer(value, 3_600, 60, 86_400, "expiresInSeconds") * 1_000;
 }
@@ -60,6 +118,12 @@ function runtimeLimits(input: Row) {
     pids: integer(input.pids, 32, 8, 64, "pids"),
     outputBytes: integer(input.outputBytes, 32 * 1024, 128, 256 * 1024, "outputBytes"),
   };
+}
+function runtimeMetric(result: Row, name: "cpuTimeMs" | "memoryBytes" | "networkBytes"): number | null {
+  if (result.metrics === undefined || result.metrics === null || typeof result.metrics !== "object" || Array.isArray(result.metrics)) return null;
+  const value = (result.metrics as Row)[name];
+  if (!Number.isSafeInteger(value) || (value as number) < 0) return null;
+  return value as number;
 }
 function encryptCode(context: PlatformContext, encoded: string): string {
   return context.store.vault.encrypt({ code: encoded });
@@ -88,7 +152,7 @@ export function install(store: Store): void {
     );
     CREATE TABLE IF NOT EXISTS runtime_revisions (
       id TEXT PRIMARY KEY, worker_id TEXT NOT NULL REFERENCES runtime_workers(id) ON DELETE CASCADE,
-      code_secret TEXT NOT NULL, code_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+      code_secret TEXT NOT NULL, code_sha256 TEXT NOT NULL, language TEXT NOT NULL DEFAULT 'javascript', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS runtime_sessions (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, environment_id TEXT NOT NULL, group_id TEXT NOT NULL,
@@ -119,7 +183,7 @@ export function install(store: Store): void {
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, environment_id TEXT NOT NULL, group_id TEXT NOT NULL,
       worker_id TEXT REFERENCES runtime_workers(id), revision_id TEXT REFERENCES runtime_revisions(id), session_id TEXT REFERENCES runtime_sessions(id),
       kind TEXT NOT NULL, status TEXT NOT NULL, request_key TEXT UNIQUE, input_hash TEXT NOT NULL DEFAULT '', started_at INTEGER NOT NULL, completed_at INTEGER,
-      duration_ms INTEGER, output_json TEXT, error TEXT
+      duration_ms INTEGER, cpu_time_ms INTEGER, memory_bytes INTEGER, network_bytes INTEGER, output_json TEXT, error TEXT
     );
     CREATE TABLE IF NOT EXISTS runtime_functions (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, environment_id TEXT NOT NULL, group_id TEXT NOT NULL,
@@ -139,6 +203,10 @@ export function install(store: Store): void {
   try { store.db.exec("ALTER TABLE runtime_bindings ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''"); } catch { /* existing local databases already have it */ }
   try { store.db.exec("ALTER TABLE runtime_bindings ADD COLUMN target_resource_id TEXT NOT NULL DEFAULT ''"); } catch { /* existing local databases already have it */ }
   try { store.db.exec("ALTER TABLE runtime_workers ADD COLUMN max_concurrent INTEGER NOT NULL DEFAULT 1"); } catch { /* existing local databases already have it */ }
+  try { store.db.exec("ALTER TABLE runtime_revisions ADD COLUMN language TEXT NOT NULL DEFAULT 'javascript'"); } catch { /* existing local databases already have it */ }
+  try { store.db.exec("ALTER TABLE runtime_runs ADD COLUMN cpu_time_ms INTEGER"); } catch { /* existing local databases already have it */ }
+  try { store.db.exec("ALTER TABLE runtime_runs ADD COLUMN memory_bytes INTEGER"); } catch { /* existing local databases already have it */ }
+  try { store.db.exec("ALTER TABLE runtime_runs ADD COLUMN network_bytes INTEGER"); } catch { /* existing local databases already have it */ }
   if (recoveredStores.has(store)) return;
   recoveredStores.add(store);
   // Agent containers are labelled with this Store's instance id and are
@@ -204,12 +272,12 @@ async function workers(context: PlatformContext, action: string, input: Row): Pr
     if (!context.owner) throw new Error("Only the environment owner can register trusted runtime code");
     if (input.trusted !== true) throw new Error("Only explicitly trusted code can create a runtime worker");
     const name = string(input.name, "name", 63); if (!namePattern.test(name)) throw new Error("name is invalid");
-    const expiresAt = expiry(input.expiresInSeconds); const now = Date.now(); const workerId = randomUUID(); const revisionId = randomUUID(); const source = code(input.code);
+    const expiresAt = expiry(input.expiresInSeconds); const now = Date.now(); const workerId = randomUUID(); const revisionId = randomUUID(); const source = compiledCode(input.code, input.language);
     const limits = runtimeLimits(input); const maxConcurrent = integer(input.maxConcurrent, 1, 1, 8, "maxConcurrent"); const groups = activeGroup(context);
     context.store.db.exec("SAVEPOINT knotplane_runtime_worker");
     try {
       context.store.db.prepare("INSERT INTO runtime_workers(id,project_id,environment_id,group_id,name,status,trusted,current_revision_id,max_concurrent,expires_at,created_at,updated_at) VALUES (?, ?, ?, ?, ?, 'ready', 1, ?, ?, ?, ?, ?)").run(workerId, context.projectId, context.environmentId, context.groupId, name, revisionId, maxConcurrent, expiresAt, now, now);
-      context.store.db.prepare("INSERT INTO runtime_revisions(id,worker_id,code_secret,code_sha256,created_at,expires_at) VALUES (?, ?, ?, ?, ?, ?)").run(revisionId, workerId, encryptCode(context, source), createHash("sha256").update(Buffer.from(source, "base64url")).digest("hex"), now, expiresAt);
+      context.store.db.prepare("INSERT INTO runtime_revisions(id,worker_id,code_secret,code_sha256,language,created_at,expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(revisionId, workerId, encryptCode(context, source.code), createHash("sha256").update(Buffer.from(source.code, "base64url")).digest("hex"), source.language, now, expiresAt);
       groups.addMember(context.groupId, "workers", workerId, "owned");
       context.store.db.exec("RELEASE SAVEPOINT knotplane_runtime_worker");
     } catch (error) { context.store.db.exec("ROLLBACK TO SAVEPOINT knotplane_runtime_worker; RELEASE SAVEPOINT knotplane_runtime_worker"); throw error; }
@@ -219,8 +287,8 @@ async function workers(context: PlatformContext, action: string, input: Row): Pr
   if (action === "revision") {
     if (!context.owner) throw new Error("Only the environment owner can register trusted runtime code");
     if (status(current.status) === "closed") throw new Error("Runtime worker is closed");
-    const revisionId = randomUUID(); const source = code(input.code); const now = Date.now();
-    context.store.db.prepare("INSERT INTO runtime_revisions(id,worker_id,code_secret,code_sha256,created_at,expires_at) VALUES (?, ?, ?, ?, ?, ?)").run(revisionId, workerId, encryptCode(context, source), createHash("sha256").update(Buffer.from(source, "base64url")).digest("hex"), now, Number(current.expires_at));
+    const revisionId = randomUUID(); const source = compiledCode(input.code, input.language); const now = Date.now();
+    context.store.db.prepare("INSERT INTO runtime_revisions(id,worker_id,code_secret,code_sha256,language,created_at,expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(revisionId, workerId, encryptCode(context, source.code), createHash("sha256").update(Buffer.from(source.code, "base64url")).digest("hex"), source.language, now, Number(current.expires_at));
     context.store.db.prepare("UPDATE runtime_workers SET current_revision_id = ?, updated_at = ? WHERE id = ?").run(revisionId, now, workerId);
     return { workerId, revisionId, expiresAt: Number(current.expires_at) };
   }
@@ -268,7 +336,7 @@ async function runWorker(context: PlatformContext, current: Row, input: Row, ses
     const completedAt = Date.now(); const durationMs = Number.isSafeInteger(result.durationMs) ? Number(result.durationMs) : completedAt - startedAt;
     const output = resultStatus === "succeeded" ? JSON.stringify(result.output ?? null) : null;
     const error = resultStatus === "succeeded" ? null : typeof result.output === "string" ? result.output.slice(0, 1024) : "Runtime execution failed";
-    context.store.db.prepare("UPDATE runtime_runs SET status = ?, completed_at = ?, duration_ms = ?, output_json = ?, error = ? WHERE id = ?").run(resultStatus, completedAt, durationMs, output, error, runId);
+    context.store.db.prepare("UPDATE runtime_runs SET status = ?, completed_at = ?, duration_ms = ?, cpu_time_ms = ?, memory_bytes = ?, network_bytes = ?, output_json = ?, error = ? WHERE id = ?").run(resultStatus, completedAt, durationMs, runtimeMetric(result, "cpuTimeMs"), runtimeMetric(result, "memoryBytes"), runtimeMetric(result, "networkBytes"), output, error, runId);
     if (resultStatus === "succeeded") {
       bindingIntent = prepareWorkerBindingIntent(context, String(current.id), result.output);
       toolIntent = prepareWorkerAppToolIntent(result.output);
@@ -302,6 +370,7 @@ async function sessions(context: PlatformContext, action: string, input: Row): P
   if (action === "close") return closeSession(context, session);
   if (action === "files") return sessionFiles(context, session, input);
   if (action === "preview") return previewSession(context, session, input);
+  if (action === "httpPreview") return previewSandboxHttp(context, session, input);
   if (action === "publishDynamic") return publishDynamicSession(context, session, input);
   if (action === "sandbox") return runSandbox(context, session, input);
   if (action === "run") {
@@ -355,7 +424,7 @@ async function runSandbox(context: PlatformContext, session: Row, input: Row): P
     const exitCode = Number.isInteger(result.exitCode) ? Number(result.exitCode) : null;
     const artifactPath = storeSandboxOutput(context, sessionId, runId, stdout);
     const generated = resultStatus === "succeeded" ? storeSandboxArtifacts(context, sessionId, runId, artifacts, result.artifacts) : [];
-    context.store.db.prepare("UPDATE runtime_runs SET status = ?, completed_at = ?, duration_ms = ?, output_json = ?, error = ? WHERE id = ?").run(resultStatus, completedAt, durationMs, JSON.stringify({ command, stdout, exitCode, artifactPath, artifacts: generated }), resultStatus === "succeeded" ? null : stdout.slice(0, 1024) || "Sandbox command failed", runId);
+    context.store.db.prepare("UPDATE runtime_runs SET status = ?, completed_at = ?, duration_ms = ?, cpu_time_ms = ?, memory_bytes = ?, network_bytes = ?, output_json = ?, error = ? WHERE id = ?").run(resultStatus, completedAt, durationMs, runtimeMetric(result, "cpuTimeMs"), runtimeMetric(result, "memoryBytes"), runtimeMetric(result, "networkBytes"), JSON.stringify({ command, stdout, exitCode, artifactPath, artifacts: generated }), resultStatus === "succeeded" ? null : stdout.slice(0, 1024) || "Sandbox command failed", runId);
   } catch (error) {
     context.store.db.prepare("UPDATE runtime_runs SET status = 'failed', completed_at = ?, duration_ms = ?, error = ? WHERE id = ?").run(Date.now(), Date.now() - startedAt, error instanceof Error ? error.message.slice(0, 1024) : "Sandbox execution failed", runId);
   }
@@ -522,6 +591,14 @@ async function previewSession(context: PlatformContext, session: Row, input: Row
   if (["closed", "expired"].includes(status(session.status))) throw new Error("Runtime session is unavailable");
   const sessionId = String(session.id);
   const files = previewFiles(context, sessionId, input);
+  return publishPreviewFiles(context, session, files);
+}
+
+/** The one public surface for both static Session files and a captured
+ * localhost preview response. It always uses the separate cookie-free Sites
+ * origin and expires with the Session. */
+async function publishPreviewFiles(context: PlatformContext, session: Row, files: Record<string, string>): Promise<unknown> {
+  const sessionId = String(session.id);
   const existing = context.store.db.prepare("SELECT site_id FROM runtime_session_previews WHERE session_id = ?").get(sessionId) as { site_id?: unknown } | undefined;
   const dataPlane = await import("./data-plane.ts");
   // Runtime previews can be requested before the data-plane module is first
@@ -541,6 +618,65 @@ async function previewSession(context: PlatformContext, session: Row, input: Row
   const published = await dataPlane.execute(context, "sites", "publish", { resourceId: siteId, expectedRevision: revision, files }) as { urlPath: string; revision: number };
   context.store.db.prepare("UPDATE runtime_session_previews SET updated_at = ? WHERE session_id = ?").run(Date.now(), sessionId);
   return { sessionId, siteId, revision: published.revision, urlPath: published.urlPath, expiresAt: Number(session.expires_at) };
+}
+
+function previewTextHtml(value: Buffer): string {
+  const text = value.toString("utf8");
+  return `<!doctype html><meta charset="utf-8"><title>Sandbox preview</title><pre>${text.replace(/[&<>]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[character]!)}</pre>`;
+}
+
+async function previewSandboxHttp(context: PlatformContext, session: Row, input: Row): Promise<unknown> {
+  if (!context.owner) throw new Error("Only the environment owner can publish a sandbox HTTP preview");
+  if (!["ready", "running", "paused"].includes(status(session.status))) throw new Error("Runtime session is unavailable");
+  if (!session.worker_id) throw new Error("Sandbox HTTP preview requires a trusted session worker");
+  const current = worker(context, String(session.worker_id));
+  if (Number(current.trusted) !== 1 || status(current.status) !== "ready" || Number(current.expires_at) <= Date.now())
+    throw new Error("Sandbox HTTP preview requires an active trusted worker");
+  const revisionId = String(current.current_revision_id);
+  const revision = context.store.db.prepare("SELECT expires_at FROM runtime_revisions WHERE id = ? AND worker_id = ?").get(revisionId, String(current.id)) as { expires_at?: unknown } | undefined;
+  if (!revision || Number(revision.expires_at) <= Date.now()) throw new Error("Sandbox HTTP preview revision is unavailable");
+  const command = sandboxCommand(input.command);
+  const port = integer(input.port, 3_000, 1_024, 65_535, "port");
+  const path = string(input.path ?? "/", "path", 160);
+  if (!/^\/(?!.*(?:^|\/)\.\.?)(?:[A-Za-z0-9][A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,158})?$/.test(path)) throw new Error("path is invalid");
+  const limits = {
+    timeoutMs: integer(input.timeoutMs, 5_000, 250, 10_000, "timeoutMs"),
+    startupMs: integer(input.startupMs, 1_000, 100, 5_000, "startupMs"),
+    memoryMB: integer(input.memoryMB, 192, 64, 512, "memoryMB"),
+    cpuMillis: integer(input.cpuMillis, 500, 25, 1_000, "cpuMillis"),
+    pids: integer(input.pids, 48, 8, 64, "pids"),
+    outputBytes: integer(input.outputBytes, 128 * 1024, 128, 256 * 1024, "outputBytes"),
+  };
+  if (limits.startupMs > limits.timeoutMs) throw new Error("startupMs cannot exceed timeoutMs");
+  const sessionId = String(session.id); const runId = randomUUID(); const startedAt = Date.now();
+  const running = context.store.db.prepare("SELECT count(*) AS count FROM runtime_runs WHERE environment_id = ? AND group_id = ? AND status = 'running'").get(context.environmentId, context.groupId) as { count: number };
+  if (running.count >= 8) throw new Error("Runtime group concurrency limit exceeded");
+  const inputHash = createHash("sha256").update(JSON.stringify({ command, port, path, limits, files: sessionFileFingerprint(context, sessionId), revisionId })).digest("hex");
+  context.store.db.prepare("INSERT INTO runtime_runs(id,project_id,environment_id,group_id,worker_id,revision_id,session_id,kind,status,request_key,input_hash,started_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'sandbox-preview', 'running', NULL, ?, ?)").run(runId, context.projectId, context.environmentId, context.groupId, String(current.id), revisionId, sessionId, inputHash, startedAt);
+  try {
+    const result = await context.agent.platform("runtime", "sandbox-preview", {
+      runId, sessionId, workerId: String(current.id), revisionId, groupId: context.groupId, instanceId: context.store.instanceId(), trusted: true,
+      command, port, path, files: sandboxFilePayload(context, sessionId), ...limits,
+    }) as Row;
+    const resultStatus = String(result.status) === "succeeded" ? "succeeded" : String(result.status) === "timed_out" ? "timed_out" : "failed";
+    const completedAt = Date.now(); const durationMs = Number.isSafeInteger(result.durationMs) ? Number(result.durationMs) : completedAt - startedAt;
+    if (resultStatus !== "succeeded") {
+      const error = typeof result.error === "string" ? result.error.slice(0, 1_024) : "Sandbox HTTP preview failed";
+      context.store.db.prepare("UPDATE runtime_runs SET status = ?, completed_at = ?, duration_ms = ?, cpu_time_ms = ?, memory_bytes = ?, network_bytes = ?, output_json = NULL, error = ? WHERE id = ?").run(resultStatus, completedAt, durationMs, runtimeMetric(result, "cpuTimeMs"), runtimeMetric(result, "memoryBytes"), runtimeMetric(result, "networkBytes"), error, runId);
+      throw new Error(error);
+    }
+    const body = base64urlBytes(string(result.body, "Sandbox HTTP preview response", Math.ceil(limits.outputBytes * 4 / 3) + 8), "Sandbox HTTP preview response", limits.outputBytes);
+    const contentType = string(result.contentType, "Sandbox HTTP preview contentType", 32).toLowerCase();
+    if (!['text/html', 'text/plain'].includes(contentType)) throw new Error("Sandbox HTTP preview response is not publishable");
+    const html = contentType === "text/html" ? body.toString("utf8") : previewTextHtml(body);
+    const published = await publishPreviewFiles(context, session, { "index.html": Buffer.from(html).toString("base64url") });
+    context.store.db.prepare("UPDATE runtime_runs SET status = 'succeeded', completed_at = ?, duration_ms = ?, cpu_time_ms = ?, memory_bytes = ?, network_bytes = ?, output_json = ?, error = NULL WHERE id = ?").run(completedAt, durationMs, runtimeMetric(result, "cpuTimeMs"), runtimeMetric(result, "memoryBytes"), runtimeMetric(result, "networkBytes"), JSON.stringify({ port, path, bytes: body.length, contentType }), runId);
+    return { ...published as Record<string, unknown>, runId, port, path, contentType, bytes: body.length };
+  } catch (error) {
+    const stored = context.store.db.prepare("SELECT status FROM runtime_runs WHERE id = ?").get(runId) as { status?: unknown } | undefined;
+    if (stored?.status === "running") context.store.db.prepare("UPDATE runtime_runs SET status = 'failed', completed_at = ?, duration_ms = ?, error = ? WHERE id = ?").run(Date.now(), Date.now() - startedAt, error instanceof Error ? error.message.slice(0, 1_024) : "Sandbox HTTP preview failed", runId);
+    throw error;
+  }
 }
 
 function previewFiles(context: PlatformContext, sessionId: string, input: Row): Record<string, string> {
@@ -805,35 +941,41 @@ export function prepareWorkerAppToolIntent(output: unknown): AppToolIntent | nul
 }
 
 export type RuntimeSnapshot = {
-  workers: Array<{ name: string; expiresAt: number; status: "ready" | "paused"; maxConcurrent: number; codeSecret: string; codeSha256: string }>;
+  workers: Array<{ name: string; expiresAt: number; status: "ready" | "paused"; maxConcurrent: number; codeSecret: string; codeSha256: string; language: SourceLanguage }>;
   sessions: Array<{ name: string; expiresAt: number; status: "ready" | "paused" | "completed"; workerName: string | null; files: Array<{ path: string; contentSecret: string; bytes: number; revision: number }> }>;
+  functions: Array<{ name: string; workerName: string }>;
+  bindings: Array<{ name: string; workerName: string; targetDomain: string; targetAction: string; targetResourceName: string; expiresAt: number }>;
 };
 
-/** Encrypted source and files only. Bindings, functions, run inputs, output, grants, and capabilities are intentionally excluded. */
+/** Source, runtime declarations, and session files are carried into a fresh
+ * Group. Grants, capabilities, run inputs, output, and credentials stay out
+ * of the manifest. */
 export function snapshotArtifacts(context: PlatformContext): RuntimeSnapshot {
   install(context.store); expire(context);
-  const workers = context.store.db.prepare("SELECT w.*, r.code_secret, r.code_sha256 FROM runtime_workers w JOIN runtime_revisions r ON r.id = w.current_revision_id WHERE w.environment_id = ? AND w.group_id = ? AND w.status IN ('ready','paused') AND w.expires_at > ? ORDER BY w.name").all(context.environmentId, context.groupId, Date.now()) as Row[];
+  const workers = context.store.db.prepare("SELECT w.*, r.code_secret, r.code_sha256, r.language FROM runtime_workers w JOIN runtime_revisions r ON r.id = w.current_revision_id WHERE w.environment_id = ? AND w.group_id = ? AND w.status IN ('ready','paused') AND w.expires_at > ? ORDER BY w.name").all(context.environmentId, context.groupId, Date.now()) as Row[];
   return {
-    workers: workers.map((worker) => ({ name: String(worker.name), expiresAt: Number(worker.expires_at), status: status(worker.status) as "ready" | "paused", maxConcurrent: integer(worker.max_concurrent, 1, 1, 8, "maxConcurrent"), codeSecret: String(worker.code_secret), codeSha256: String(worker.code_sha256) })),
+    workers: workers.map((worker) => ({ name: String(worker.name), expiresAt: Number(worker.expires_at), status: status(worker.status) as "ready" | "paused", maxConcurrent: integer(worker.max_concurrent, 1, 1, 8, "maxConcurrent"), codeSecret: String(worker.code_secret), codeSha256: String(worker.code_sha256), language: sourceLanguage(worker.language) })),
     sessions: (context.store.db.prepare("SELECT s.*, w.name AS worker_name FROM runtime_sessions s LEFT JOIN runtime_workers w ON w.id = s.worker_id WHERE s.environment_id = ? AND s.group_id = ? AND s.status IN ('ready','paused','completed') AND s.expires_at > ? ORDER BY s.name").all(context.environmentId, context.groupId, Date.now()) as Row[])
       .map((session) => ({ name: String(session.name), expiresAt: Number(session.expires_at), status: status(session.status) as "ready" | "paused" | "completed", workerName: session.worker_name === null ? null : String(session.worker_name), files: (context.store.db.prepare("SELECT path,content_secret,bytes,revision FROM runtime_session_files WHERE session_id = ? ORDER BY path").all(String(session.id)) as Row[]).map((file) => ({ path: String(file.path), contentSecret: String(file.content_secret), bytes: Number(file.bytes), revision: Number(file.revision) })) })),
+    functions: (context.store.db.prepare("SELECT f.name,w.name AS worker_name FROM runtime_functions f JOIN runtime_workers w ON w.id = f.worker_id WHERE f.environment_id = ? AND f.group_id = ? AND w.status IN ('ready','paused') AND w.expires_at > ? ORDER BY f.name").all(context.environmentId, context.groupId, Date.now()) as Row[]).map((fn) => ({ name: String(fn.name), workerName: String(fn.worker_name) })),
+    bindings: (context.store.db.prepare("SELECT b.name,w.name AS worker_name,b.target_domain,b.target_action,r.name AS target_resource_name,b.expires_at FROM runtime_bindings b JOIN runtime_workers w ON w.id = b.worker_id JOIN platform_data_resources r ON r.id = b.target_resource_id WHERE b.environment_id = ? AND b.group_id = ? AND b.revoked_at IS NULL AND b.expires_at > ? AND w.status IN ('ready','paused') AND w.expires_at > ? AND (r.expires_at IS NULL OR r.expires_at > ?) ORDER BY b.name").all(context.environmentId, context.groupId, Date.now(), Date.now(), Date.now()) as Row[]).map((binding) => ({ name: String(binding.name), workerName: String(binding.worker_name), targetDomain: String(binding.target_domain), targetAction: String(binding.target_action), targetResourceName: String(binding.target_resource_name), expiresAt: Number(binding.expires_at) })),
   };
 }
 
-export function restoreSnapshotArtifacts(context: PlatformContext, snapshot: unknown): { workers: number; sessions: number } {
+export function restoreSnapshotArtifacts(context: PlatformContext, snapshot: unknown): { workers: number; sessions: number; functions: number; bindings: number } {
   if (!context.owner) throw new Error("Only the environment owner can restore trusted runtime code");
-  install(context.store); const value = record(snapshot); const workers = Array.isArray(value.workers) ? value.workers : []; const sessions = Array.isArray(value.sessions) ? value.sessions : [];
-  const workerByName = new Map<string, string>(); let restoredWorkers = 0, restoredSessions = 0; const now = Date.now(); const groups = new Groups(context.store);
+  install(context.store); const value = record(snapshot); const workers = Array.isArray(value.workers) ? value.workers : []; const sessions = Array.isArray(value.sessions) ? value.sessions : []; const functions = Array.isArray(value.functions) ? value.functions : []; const bindings = Array.isArray(value.bindings) ? value.bindings : [];
+  const workerByName = new Map<string, string>(); let restoredWorkers = 0, restoredSessions = 0, restoredFunctions = 0, restoredBindings = 0; const now = Date.now(); const groups = new Groups(context.store);
   const targetGroup = groups.get(context.groupId);
   if (!targetGroup || targetGroup.environmentId !== context.environmentId || targetGroup.state !== "active") throw new Error("Snapshot target group is unavailable");
   context.store.db.exec("SAVEPOINT runtime_snapshot_restore");
   try {
     for (const raw of workers) {
       const item = record(raw); const name = string(item.name, "worker name", 63); if (!namePattern.test(name)) throw new Error("worker name is invalid"); const expiresAt = futureSnapshotExpiry(item.expiresAt, now, "worker expiry");
-      const source = decryptCode(context, string(item.codeSecret, "worker source", Math.ceil(maxCodeBytes * 4 / 3) + 512)); const codeSecret = encryptCode(context, source); const codeSha256 = string(item.codeSha256, "worker hash", 64); if (!/^[a-f0-9]{64}$/.test(codeSha256)) throw new Error("worker hash is invalid");
+      const source = decryptCode(context, string(item.codeSecret, "worker source", Math.ceil(maxCodeBytes * 4 / 3) + 512)); const codeSecret = encryptCode(context, source); const codeSha256 = string(item.codeSha256, "worker hash", 64); const language = sourceLanguage(item.language); if (!/^[a-f0-9]{64}$/.test(codeSha256)) throw new Error("worker hash is invalid");
       const workerId = randomUUID(), revisionId = randomUUID(), state = item.status === "paused" ? "paused" : "ready", maxConcurrent = integer(item.maxConcurrent, 1, 1, 8, "maxConcurrent");
       context.store.db.prepare("INSERT INTO runtime_workers(id,project_id,environment_id,group_id,name,status,trusted,current_revision_id,max_concurrent,expires_at,created_at,updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)").run(workerId, context.projectId, context.environmentId, context.groupId, name, state, revisionId, maxConcurrent, expiresAt, now, now);
-      context.store.db.prepare("INSERT INTO runtime_revisions(id,worker_id,code_secret,code_sha256,created_at,expires_at) VALUES (?, ?, ?, ?, ?, ?)").run(revisionId, workerId, codeSecret, codeSha256, now, expiresAt);
+      context.store.db.prepare("INSERT INTO runtime_revisions(id,worker_id,code_secret,code_sha256,language,created_at,expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(revisionId, workerId, codeSecret, codeSha256, language, now, expiresAt);
       groups.addMember(context.groupId, "workers", workerId, "owned");
       workerByName.set(name, workerId); restoredWorkers += 1;
     }
@@ -846,9 +988,23 @@ export function restoreSnapshotArtifacts(context: PlatformContext, snapshot: unk
       groups.addMember(context.groupId, "sessions", sessionId, "owned");
       restoredSessions += 1;
     }
+    for (const raw of functions) {
+      const item = record(raw); const name = string(item.name, "function name", 63); const workerName = string(item.workerName, "function workerName", 63); const workerId = workerByName.get(workerName);
+      if (!namePattern.test(name) || !workerId) throw new Error("Snapshot function is invalid");
+      context.store.db.prepare("INSERT INTO runtime_functions(id,project_id,environment_id,group_id,name,worker_id,created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(randomUUID(), context.projectId, context.environmentId, context.groupId, name, workerId, now);
+      restoredFunctions += 1;
+    }
+    for (const raw of bindings) {
+      const item = record(raw); const name = string(item.name, "binding name", 63); const workerName = string(item.workerName, "binding workerName", 63); const targetDomain = string(item.targetDomain, "binding targetDomain", 32); const targetAction = string(item.targetAction, "binding targetAction", 32); const targetResourceName = string(item.targetResourceName, "binding targetResourceName", 63); const workerId = workerByName.get(workerName); const expiresAt = futureSnapshotExpiry(item.expiresAt, now, "binding expiry");
+      if (!namePattern.test(name) || !workerId || !bindingActions[targetDomain]?.has(targetAction)) throw new Error("Snapshot binding is invalid");
+      const resource = context.store.db.prepare("SELECT id FROM platform_data_resources WHERE environment_id = ? AND group_id = ? AND domain = ? AND name = ? AND (expires_at IS NULL OR expires_at > ?)").get(context.environmentId, context.groupId, targetDomain, targetResourceName, now) as { id?: unknown } | undefined;
+      if (!resource || typeof resource.id !== "string") throw new Error("Snapshot binding target is unavailable");
+      context.store.db.prepare("INSERT INTO runtime_bindings(id,project_id,environment_id,group_id,name,worker_id,target_domain,target_action,target_resource_id,revoked_at,expires_at,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)").run(randomUUID(), context.projectId, context.environmentId, context.groupId, name, workerId, targetDomain, targetAction, resource.id, expiresAt, now);
+      restoredBindings += 1;
+    }
     context.store.db.exec("RELEASE SAVEPOINT runtime_snapshot_restore");
   } catch (error) { context.store.db.exec("ROLLBACK TO SAVEPOINT runtime_snapshot_restore; RELEASE SAVEPOINT runtime_snapshot_restore"); throw error; }
-  return { workers: restoredWorkers, sessions: restoredSessions };
+  return { workers: restoredWorkers, sessions: restoredSessions, functions: restoredFunctions, bindings: restoredBindings };
 }
 
 /** Group deletion happens after grants are revoked. Only this group's owned runtime metadata is removed. */

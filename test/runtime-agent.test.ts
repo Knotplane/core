@@ -41,6 +41,26 @@ test("agent runtime denies untrusted source and limits cleanup to its instance",
   await assert.rejects(() => execute(docker, "gc", { before: Date.now() }), /instanceId/);
 });
 
+test("agent runtime reports Docker measurements only when the daemon provides stats", async () => {
+  const base = input(); let inspections = 0; let stats = 0;
+  const docker: DockerTransport = {
+    request: async (method, path) => {
+      if (path.startsWith("/images/") && method === "GET") return { status: 200, body: {} };
+      if (path.startsWith("/containers/create")) return { status: 201, body: { Id: "metered-container" } };
+      if (path.includes("/stats?")) {
+        stats += 1;
+        return { status: 200, body: { cpu_stats: { cpu_usage: { total_usage: stats * 4_000_000 } }, memory_stats: { usage: stats * 100 }, networks: { none: { rx_bytes: stats * 5, tx_bytes: stats * 7 } } } };
+      }
+      if (path.endsWith("/json")) return { status: 200, body: { State: inspections++ === 0 ? { Running: true } : { Running: false, ExitCode: 0 } } };
+      return { status: 204, body: {} };
+    },
+    requestBuffer: async () => ({ status: 200, body: frame('{"ok":true}') }),
+  };
+  const result = await execute(docker, "run", base) as { status: string; metrics?: { cpuTimeMs?: number; memoryBytes?: number; networkBytes?: number } };
+  assert.equal(result.status, "succeeded");
+  assert.deepEqual(result.metrics, { cpuTimeMs: 4, memoryBytes: 200, networkBytes: 12 });
+});
+
 test("sandbox executes only a bounded trusted npm argv in an isolated ephemeral container", async () => {
   const base = input(); const calls: Array<{ method: string; path: string; body?: unknown }> = []; let inspections = 0;
   const docker: DockerTransport = {
@@ -62,4 +82,24 @@ test("sandbox executes only a bounded trusted npm argv in an isolated ephemeral 
   await assert.rejects(() => execute(docker, "sandbox", { runId: base.runId, sessionId: crypto.randomUUID(), groupId: base.groupId, instanceId: base.instanceId, trusted: true, command: ["sh", "-c", "id"], artifacts: ["dist/index.html"] }), /approved/);
   await assert.rejects(() => execute(docker, "sandbox", { runId: base.runId, sessionId: crypto.randomUUID(), groupId: base.groupId, instanceId: base.instanceId, trusted: true, command: ["node", "-e", "process.exit()"], artifacts: ["dist/index.html"] }), /approved/);
   await assert.rejects(() => execute(docker, "sandbox", { runId: base.runId, sessionId: crypto.randomUUID(), groupId: base.groupId, instanceId: base.instanceId, trusted: false, command: ["npm", "run", "test"], artifacts: ["dist/index.html"] }), /trusted/);
+});
+
+test("trusted sandbox HTTP previews fetch only container-local loopback without publishing a host port", async () => {
+  const base = input(); const calls: Array<{ method: string; path: string; body?: unknown }> = []; let inspections = 0;
+  const docker: DockerTransport = {
+    request: async (method, path, body) => {
+      calls.push({ method, path, body });
+      if (path.startsWith("/images/") && method === "GET") return { status: 200, body: {} };
+      if (path.startsWith("/containers/create")) return { status: 201, body: { Id: "sandbox-preview-container" } };
+      if (path.endsWith("/json")) return { status: 200, body: { State: inspections++ === 0 ? { Running: true } : { Running: false, ExitCode: 0 } } };
+      return { status: 204, body: {} };
+    },
+    requestBuffer: async () => ({ status: 200, body: frame(`__KNOTPLANE_HTTP_PREVIEW__${JSON.stringify({ statusCode: 200, contentType: "text/html; charset=utf-8", body: Buffer.from("<h1>Preview</h1>").toString("base64url") })}`) }),
+  };
+  const result = await execute(docker, "sandbox-preview", { runId: base.runId, sessionId: crypto.randomUUID(), workerId: base.workerId, revisionId: base.revisionId, groupId: base.groupId, instanceId: base.instanceId, trusted: true, command: ["node", "server.mjs"], port: 3_000, path: "/", files: { "server.mjs": Buffer.from("// trusted").toString("base64url") } }) as { status: string; body: string };
+  assert.equal(result.status, "succeeded"); assert.equal(Buffer.from(result.body, "base64url").toString("utf8"), "<h1>Preview</h1>");
+  const created = calls.find((call) => call.path.startsWith("/containers/create"))?.body as Record<string, unknown>;
+  assert.equal(created.NetworkDisabled, true); assert.equal("ExposedPorts" in created, false);
+  const host = created.HostConfig as Record<string, unknown>; assert.equal(host.NetworkMode, "none"); assert.equal("PortBindings" in host, false);
+  await assert.rejects(() => execute(docker, "sandbox-preview", { runId: base.runId, sessionId: crypto.randomUUID(), workerId: base.workerId, revisionId: base.revisionId, groupId: base.groupId, instanceId: base.instanceId, trusted: false, command: ["node", "server.mjs"], port: 3_000, path: "/", files: {} }), /trusted/);
 });

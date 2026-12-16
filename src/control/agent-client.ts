@@ -1,6 +1,7 @@
 import { request } from "node:http";
 import type { DesiredState, ServiceSpec } from "./types.ts";
 import type { ResourceCredentials, ResourceType } from "./resources.ts";
+import type { ConsoleCommandInput, ConsoleCommandResult, ConsoleTunnelInput, ConsoleTunnelResult } from "../agent/console.ts";
 
 export interface GitHubArchiveInput { id: string; sha256: string; }
 
@@ -18,6 +19,9 @@ interface ReconcileInput {
   env: Record<string, string>;
   limits: ServiceSpec["limits"];
   preDeploy?: string[];
+  command?: string[];
+  volumes?: ServiceSpec["volumes"];
+  publicRouteTarget?: string;
   /** A short-lived Control-owned archive. No token or remote URL reaches Agent. */
   githubArchive?: GitHubArchiveInput;
   desired: DesiredState;
@@ -41,6 +45,7 @@ interface ResourceReconcileInput {
   name: string;
   credentials: ResourceCredentials;
   pitrEnabled?: boolean;
+  poolEnabled?: boolean;
   desired: DesiredState;
 }
 export interface PostgresBackupInput {
@@ -198,5 +203,11 @@ export class AgentClient {
       undefined,
       this.timeoutMs,
     );
+  }
+  console(input: ConsoleCommandInput): Promise<ConsoleCommandResult> {
+    return unixRequest<ConsoleCommandResult>(this.socketPath, "POST", "/console", input, this.timeoutMs);
+  }
+  tunnel(input: ConsoleTunnelInput): Promise<ConsoleTunnelResult> {
+    return unixRequest<ConsoleTunnelResult>(this.socketPath, "POST", "/console/tunnel", input, this.timeoutMs);
   }
 }

@@ -4,7 +4,7 @@ import path from "node:path";
 import { DockerApiError, decodeDockerStdoutStream, dockerRequest, type DockerTransport } from "./docker.ts";
 import { assertStreamSucceeded } from "./delivery.ts";
 
-export type ManagedResourceType = "postgresql" | "valkey";
+export type ManagedResourceType = "postgresql" | "mysql" | "mariadb" | "valkey";
 export type ManagedResourceRequest = {
   instanceId: string;
   projectId: string;
@@ -22,6 +22,8 @@ export type ManagedResourceRequest = {
   };
   /** Immutable at first start. Existing PostgreSQL resources are never altered. */
   pitrEnabled?: boolean;
+  /** Explicit PostgreSQL-only connection pool, immutable after provisioning. */
+  poolEnabled?: boolean;
 };
 
 export type ManagedResourceResult = { containerId: string | null; state: "running" | "stopped" };
@@ -43,6 +45,7 @@ const labelPrefix = "io.knotplane.";
 const managedLabel = `${labelPrefix}managed`;
 const postgresBackupMagic = "KNOTPLANE_PG_BACKUP_V1";
 const defaultBackupLimit = 64 * 1024 * 1024;
+const pgbouncerImage = "edoburu/pgbouncer:v1.24.1-p1";
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -51,8 +54,14 @@ function record(value: unknown): Record<string, unknown> | null {
 function segment(value: string): string { return encodeURIComponent(value).replace(/%2F/g, "%2F"); }
 function query(value: unknown): string { return encodeURIComponent(JSON.stringify(value)); }
 function resourceContainerName(id: string): string { return `knotplane-resource-${id}`; }
+function resourceDatabaseContainerName(id: string, pooled: boolean): string { return pooled ? `knotplane-resource-db-${id}` : resourceContainerName(id); }
 function resourceVolumeName(id: string): string { return `knotplane-resource-${id}`; }
 function environmentNetworkName(id: string): string { return `knotplane-env-${id}`; }
+/** Docker DNS labels are limited to 63 chars. Keep the backing DB separate
+ * from the public resource alias so pooled application traffic cannot bypass
+ * PgBouncer through the database container's name. */
+function resourceDatabaseAlias(id: string): string { return `kpdb-${id.replaceAll("-", "")}`; }
+function resourcePublicAlias(id: string): string { return `knotplane-resource-${id}`; }
 
 export function validateResourceReconcileRequest(value: unknown): ManagedResourceRequest {
   const input = record(value);
@@ -61,7 +70,7 @@ export function validateResourceReconcileRequest(value: unknown): ManagedResourc
     if (typeof input[key] !== "string" || !uuidPattern.test(input[key])) throw new Error(`${key} must be a UUID`);
   }
   if (typeof input.name !== "string" || !namePattern.test(input.name)) throw new Error("name is invalid");
-  if (input.type !== "postgresql" && input.type !== "valkey") throw new Error("type is unsupported");
+  if (input.type !== "postgresql" && input.type !== "mysql" && input.type !== "mariadb" && input.type !== "valkey") throw new Error("type is unsupported");
   if (input.desired !== "running" && input.desired !== "stopped") throw new Error("desired must be running or stopped");
   const credentials = record(input.credentials);
   if (!credentials || typeof credentials.adminPassword !== "string" || !credentialPattern.test(credentials.adminPassword)
@@ -69,6 +78,8 @@ export function validateResourceReconcileRequest(value: unknown): ManagedResourc
     || typeof credentials.applicationUser !== "string" || !applicationUserPattern.test(credentials.applicationUser)
     || typeof credentials.database !== "string" || !databasePattern.test(credentials.database)) throw new Error("credentials are invalid");
   if (input.pitrEnabled !== undefined && input.pitrEnabled !== true && input.pitrEnabled !== false) throw new Error("pitrEnabled is invalid");
+  if (input.poolEnabled !== undefined && input.poolEnabled !== true && input.poolEnabled !== false) throw new Error("poolEnabled is invalid");
+  if (input.poolEnabled === true && input.type !== "postgresql") throw new Error("PgBouncer is available only for PostgreSQL resources");
   return input as unknown as ManagedResourceRequest;
 }
 
@@ -162,8 +173,14 @@ export class ResourceReconciler {
 
   private async reconcileOne(request: ManagedResourceRequest): Promise<ManagedResourceResult> {
     const existing = await this.findContainers(request);
+    const pool = request.poolEnabled ? await this.findPoolContainers(request) : [];
     if (existing.length > 1) throw new Error("Multiple Knotplane containers exist for this resource");
+    if (pool.length > 1) throw new Error("Multiple Knotplane PgBouncer containers exist for this resource");
     if (request.desired === "stopped") {
+      if (pool[0]) {
+        const poolInspection = await this.inspect(pool[0].Id, request, "pool");
+        if (poolInspection.State?.Running) await this.stop(poolInspection.Id);
+      }
       if (!existing[0]) return { containerId: null, state: "stopped" };
       const inspection = await this.inspect(existing[0].Id, request);
       if (inspection.State?.Running) await this.stop(inspection.Id);
@@ -177,26 +194,31 @@ export class ResourceReconciler {
     if (!inspection.State?.Running) await this.start(inspection.Id);
     await this.waitForHealthy(inspection.Id, request.type);
     if (request.type === "postgresql") await this.ensurePostgresApplicationRole(inspection.Id, request);
+    if (request.poolEnabled) await this.ensurePool(request, pool[0]);
     return { containerId: inspection.Id, state: "running" };
   }
 
-  private labels(request: ManagedResourceRequest): Record<string, string> {
+  private labels(request: ManagedResourceRequest, role: "database" | "pool" = "database"): Record<string, string> {
     return {
       [managedLabel]: "true", [`${labelPrefix}kind`]: "resource", [`${labelPrefix}resource-type`]: request.type,
       [`${labelPrefix}instance-id`]: request.instanceId, [`${labelPrefix}project-id`]: request.projectId,
       [`${labelPrefix}environment-id`]: request.environmentId, [`${labelPrefix}resource-id`]: request.resourceId,
       [`${labelPrefix}revision-id`]: request.revisionId,
+      [`${labelPrefix}resource-role`]: role,
     };
   }
 
-  private owned(labels: Record<string, string> | undefined, request: ManagedResourceRequest): boolean {
-    const expected = this.labels(request);
+  private owned(labels: Record<string, string> | undefined, request: ManagedResourceRequest, role: "database" | "pool" = "database"): boolean {
+    const expected = this.labels(request, role);
     return labels?.[managedLabel] === "true" && labels[`${labelPrefix}kind`] === "resource"
       && labels[`${labelPrefix}instance-id`] === expected[`${labelPrefix}instance-id`]
       && labels[`${labelPrefix}project-id`] === expected[`${labelPrefix}project-id`]
       && labels[`${labelPrefix}environment-id`] === expected[`${labelPrefix}environment-id`]
       && labels[`${labelPrefix}resource-id`] === expected[`${labelPrefix}resource-id`]
-      && labels[`${labelPrefix}resource-type`] === expected[`${labelPrefix}resource-type`];
+      && labels[`${labelPrefix}resource-type`] === expected[`${labelPrefix}resource-type`]
+      && (role === "database"
+        ? (labels[`${labelPrefix}resource-role`] === undefined || labels[`${labelPrefix}resource-role`] === "database")
+        : labels[`${labelPrefix}resource-role`] === "pool");
   }
 
   private async findContainers(request: ManagedResourceRequest): Promise<DockerContainer[]> {
@@ -205,9 +227,15 @@ export class ResourceReconciler {
     return result.filter((item) => this.owned((item as DockerContainer).Labels, request)) as DockerContainer[];
   }
 
-  private async inspect(id: string, request: ManagedResourceRequest): Promise<Inspection> {
+  private async findPoolContainers(request: ManagedResourceRequest): Promise<DockerContainer[]> {
+    const result = await dockerRequest(this.docker, "GET", `/containers/json?all=true&filters=${query({ label: [`${managedLabel}=true`, `${labelPrefix}resource-id=${request.resourceId}`, `${labelPrefix}instance-id=${request.instanceId}`, `${labelPrefix}resource-role=pool`] })}`);
+    if (!Array.isArray(result)) throw new Error("Docker returned an invalid container list");
+    return result.filter((item) => this.owned((item as DockerContainer).Labels, request, "pool")) as DockerContainer[];
+  }
+
+  private async inspect(id: string, request: ManagedResourceRequest, role: "database" | "pool" = "database"): Promise<Inspection> {
     const result = await dockerRequest(this.docker, "GET", `/containers/${segment(id)}/json`) as Inspection;
-    if (!this.owned(result.Config?.Labels, request)) throw new Error("Refusing to operate on a container whose Knotplane ownership labels do not match");
+    if (!this.owned(result.Config?.Labels, request, role)) throw new Error("Refusing to operate on a container whose Knotplane ownership labels do not match");
     return result;
   }
 
@@ -247,10 +275,10 @@ export class ResourceReconciler {
   }
 
   private async createOrFind(request: ManagedResourceRequest): Promise<DockerContainer> {
-    const name = resourceContainerName(request.resourceId);
+    const name = resourceDatabaseContainerName(request.resourceId, request.poolEnabled === true);
     const network = environmentNetworkName(request.environmentId);
-    const image = request.type === "postgresql" ? "postgres:16-alpine" : "valkey/valkey:8-alpine";
-    const volumeTarget = request.type === "postgresql" ? "/var/lib/postgresql/data" : "/data";
+    const image = request.type === "postgresql" ? "postgres:16-alpine" : request.type === "mysql" ? "mysql:8.4" : request.type === "mariadb" ? "mariadb:11.4" : "valkey/valkey:8-alpine";
+    const volumeTarget = request.type === "postgresql" ? "/var/lib/postgresql/data" : request.type === "mysql" || request.type === "mariadb" ? "/var/lib/mysql" : "/data";
     await this.ensureImage(image);
     // PGDATA is already initialized by the official entrypoint with the right
     // ownership. New resources opt into an immutable, resource-local WAL
@@ -260,6 +288,17 @@ export class ResourceReconciler {
       Image: image, Labels: this.labels(request), Env: ["POSTGRES_USER=knotplane_admin", `POSTGRES_PASSWORD=${request.credentials.adminPassword}`, "POSTGRES_DB=postgres"],
       ...(request.pitrEnabled ? { Cmd: ["postgres", "-c", "wal_level=replica", "-c", "archive_mode=on", "-c", "archive_timeout=60", "-c", `archive_command=mkdir -p ${archiveDirectory} && test ! -f ${archiveDirectory}/%f && cp %p ${archiveDirectory}/%f`] } : {}),
       Healthcheck: { Test: ["CMD-SHELL", "pg_isready -U knotplane_admin -d postgres"], Interval: 5_000_000_000, Timeout: 3_000_000_000, Retries: 12 },
+      HostConfig: { NetworkMode: network, Mounts: [{ Type: "volume", Source: resourceVolumeName(request.resourceId), Target: volumeTarget }] },
+      NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: [request.poolEnabled ? resourceDatabaseAlias(request.resourceId) : resourcePublicAlias(request.resourceId)] } } },
+    } : request.type === "mysql" || request.type === "mariadb" ? {
+      Image: image, Labels: this.labels(request),
+      Env: [
+        `MYSQL_ROOT_PASSWORD=${request.credentials.adminPassword}`,
+        `MYSQL_DATABASE=${request.credentials.database}`,
+        `MYSQL_USER=${request.credentials.applicationUser}`,
+        `MYSQL_PASSWORD=${request.credentials.applicationPassword}`,
+      ],
+      Healthcheck: { Test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent"], Interval: 5_000_000_000, Timeout: 3_000_000_000, Retries: 12 },
       HostConfig: { NetworkMode: network, Mounts: [{ Type: "volume", Source: resourceVolumeName(request.resourceId), Target: volumeTarget }] },
       NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: [`knotplane-resource-${request.resourceId}`] } } },
     } : {
@@ -290,6 +329,49 @@ export class ResourceReconciler {
     }
     const output = await dockerRequest(this.docker, "POST", `/images/create?fromImage=${encodeURIComponent(image)}`);
     assertStreamSucceeded(output);
+  }
+
+  private async ensurePool(request: ManagedResourceRequest, existing?: DockerContainer): Promise<void> {
+    if (request.type !== "postgresql" || request.poolEnabled !== true)
+      throw new Error("PgBouncer requires an opted-in PostgreSQL resource");
+    let container = existing;
+    if (!container) {
+      await this.ensureImage(pgbouncerImage);
+      const network = environmentNetworkName(request.environmentId);
+      const databaseHost = resourceDatabaseAlias(request.resourceId);
+      const databaseUrl = `postgresql://${encodeURIComponent(request.credentials.applicationUser)}:${encodeURIComponent(request.credentials.applicationPassword)}@${databaseHost}:5432/${request.credentials.database}`;
+      try {
+        const created = await dockerRequest(this.docker, "POST", `/containers/create?name=${encodeURIComponent(`${resourceContainerName(request.resourceId)}-pool`)}`, {
+          Image: pgbouncerImage,
+          Labels: this.labels(request, "pool"),
+          // The image renders configuration itself.  These values stay in the
+          // agent-to-Docker call and are never returned by the control API.
+          Env: [
+            `DATABASE_URL=${databaseUrl}`,
+            // postgres:16 initializes passwords with SCRAM. The image defaults
+            // to md5, which generates an unusable server credential even when
+            // its healthcheck can reach the local PgBouncer listener.
+            "AUTH_TYPE=scram-sha-256",
+            "POOL_MODE=transaction",
+            "DEFAULT_POOL_SIZE=20",
+            "MAX_CLIENT_CONN=100",
+          ],
+          Healthcheck: { Test: ["CMD-SHELL", `pg_isready -h 127.0.0.1 -p 5432 -U ${request.credentials.applicationUser} -d ${request.credentials.database}`], Interval: 5_000_000_000, Timeout: 3_000_000_000, Retries: 12 },
+          HostConfig: { NetworkMode: network },
+          NetworkingConfig: { EndpointsConfig: { [network]: { Aliases: [resourcePublicAlias(request.resourceId)] } } },
+        }) as { Id?: unknown };
+        if (typeof created.Id !== "string") throw new Error("Docker did not return a PgBouncer container ID");
+        container = { Id: created.Id, Labels: this.labels(request, "pool") };
+      } catch (error) {
+        if (!(error instanceof DockerApiError) || error.status !== 409) throw error;
+        const found = await this.findPoolContainers(request);
+        if (found.length !== 1) throw new Error("PgBouncer container name conflict is not owned by this resource");
+        container = found[0];
+      }
+    }
+    const inspection = await this.inspect(container.Id, request, "pool");
+    if (!inspection.State?.Running) await this.start(inspection.Id);
+    await this.waitForHealthy(inspection.Id, "postgresql");
   }
 
   private async start(id: string): Promise<void> {

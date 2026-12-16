@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import {
   ImageDelivery,
   privateGitMirrorOptionsFromEnvironment,
   remoteGitContext,
+  secretPolicyFromEnvironment,
   TraefikRoutePublisher,
   validateBuild,
 } from "../src/agent/delivery.ts";
@@ -19,7 +20,8 @@ import { githubBuildContext, githubArchiveContextFromGzip } from "../src/agent/g
 class FakeDocker implements DockerTransport {
   readonly calls: Array<{ method: string; path: string }> = [];
   readonly buffers: Array<{ method: string; path: string; body: Buffer; contentType?: string }> = [];
-  async request(method: string, path: string): Promise<DockerResponse> {
+  readonly headers: Array<Record<string, string>> = [];
+  async request(method: string, path: string, _body?: unknown): Promise<DockerResponse> {
     this.calls.push({ method, path });
     if (path.startsWith("/images/") && path.endsWith("/json")) {
       return {
@@ -34,6 +36,10 @@ class FakeDocker implements DockerTransport {
       return { status: 200, body: "" };
     }
     return { status: 500, body: { message: "unexpected" } };
+  }
+  async requestWithHeaders(method: string, path: string, body: unknown, headers: Record<string, string>): Promise<DockerResponse> {
+    this.headers.push(headers);
+    return this.request(method, path, body);
   }
   async requestBuffer(method: string, path: string, body?: unknown, contentType?: string) {
     this.buffers.push({ method, path, body: Buffer.isBuffer(body) ? body : Buffer.alloc(0), contentType });
@@ -86,6 +92,32 @@ test("builds a bounded public HTTPS Git context and returns the immutable image 
     decodeURIComponent(docker.calls[0].path),
     /remote=https:\/\/github.com\/acme\/demo.git#9f1e2d3:apps\/web/,
   );
+});
+
+test("passes private registry authentication only in Docker's auth header", async () => {
+  const docker = new FakeDocker();
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-registry-policy-"));
+  try {
+    await chmod(directory, 0o700);
+    const usernameFile = join(directory, "username");
+    const passwordFile = join(directory, "password");
+    const policyFile = join(directory, "policy.json");
+    await writeFile(usernameFile, "robot\n", { mode: 0o600 });
+    await writeFile(passwordFile, "very-secret-token\n", { mode: 0o600 });
+    await writeFile(policyFile, JSON.stringify({ registries: [{ serviceId: "c9ad69e5-5609-4d29-a462-31436b2b9e2f", registry: "registry.example", usernameFile, passwordFile }] }), { mode: 0o600 });
+    const policy = secretPolicyFromEnvironment({ KNOTPLANE_AGENT_SECRET_POLICY_FILE: policyFile });
+    const delivery = new ImageDelivery(docker, undefined, { registryCredentials: policy?.credentials("c9ad69e5-5609-4d29-a462-31436b2b9e2f") });
+    await delivery.pull("registry.example/team/app:1.0.0");
+    assert.deepEqual(policy?.credentials("d342bb18-a1ec-49c2-b9da-bc53a83b7af9"), []);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+  assert.equal(docker.headers.length, 1);
+  const header = docker.headers[0]?.["x-registry-auth"];
+  assert.ok(header);
+  const decoded = Buffer.from(header!, "base64").toString("utf8");
+  assert.deepEqual(JSON.parse(decoded), { username: "robot", password: "very-secret-token", serveraddress: "registry.example" });
+  assert.ok(!docker.calls.some((call) => call.path.includes("very-secret-token")));
 });
 
 test("rejects unsupported build sources with the control-plane grammar", () => {
@@ -424,6 +456,21 @@ test("publishes and removes a one-service Traefik config", async () => {
   await assert.rejects(
     readFile(join(directory, `service-${serviceId}.yml`), "utf8"),
   );
+});
+
+test("DNS-01 wildcard routes are confined to the dedicated preview suffix", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-dns01-routes-"));
+  try {
+    const publisher = new TraefikRoutePublisher(directory, 0, "previews.example.test");
+    const serviceId = "cc641b9a-d1b1-4ec5-9f7c-5b63e5422af8";
+    await publisher.publish({ serviceId, hostnames: ["pr-42.previews.example.test"], target: "knotplane-revision-cc641b9ad1b14ec59f7c5b63e5422af8", port: 3000, certificateResolver: "preview-dns01", dns01PreviewSuffix: "previews.example.test" });
+    const content = await readFile(join(directory, `service-${serviceId}.yml`), "utf8");
+    assert.match(content, /main: previews\.example\.test/);
+    assert.match(content, /'\*\.previews\.example\.test'/);
+    await assert.rejects(() => publisher.publish({ serviceId, hostnames: ["admin.example.test"], target: "knotplane-revision-cc641b9ad1b14ec59f7c5b63e5422af8", port: 3000, certificateResolver: "preview-dns01", dns01PreviewSuffix: "previews.example.test" }), /preview suffix/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("holds the configured propagation grace after an atomic route update", async () => {

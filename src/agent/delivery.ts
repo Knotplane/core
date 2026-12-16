@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { dockerRequest, type DockerTransport } from "./docker.ts";
@@ -7,7 +8,7 @@ import {
   githubArchiveFiles,
   githubBuildContextFromFiles,
 } from "./github-archive.ts";
-import { buildWithRailpack, type RailpackFile } from "./railpack.ts";
+import { buildDockerfileWithBuildkit, buildWithRailpack, type BuildSecret, type RailpackFile } from "./railpack.ts";
 import {
   validateP0GitRef,
   validateP0GitUrl,
@@ -39,8 +40,13 @@ export type PrivateGitMirrorOptions = {
 
 export type ImageDeliveryOptions = {
   /** Explicit test-only override; production uses the pinned Railpack runner. */
-  railpackBuild?: (files: readonly RailpackFile[], image: string) => Promise<void>;
+  railpackBuild?: (files: readonly RailpackFile[], image: string, secrets?: readonly BuildSecret[]) => Promise<void>;
+  registryCredentials?: readonly RegistryCredential[];
+  buildSecrets?: readonly BuildSecret[];
 };
+
+/** Registry credentials are process-local Agent configuration, never Service spec. */
+export type RegistryCredential = { registry: string; username: string; password: string };
 
 const privateGitRepositoryPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
 const fullCommitSha = /^[a-f0-9]{40}$/;
@@ -52,6 +58,7 @@ export type Route = {
   port: number;
   target: string;
   certificateResolver?: string;
+  dns01PreviewSuffix?: string;
 };
 
 function query(parameters: Record<string, string>): string {
@@ -99,22 +106,39 @@ export function validateBuild(build: TrustedGitBuild): TrustedGitBuild {
 export class ImageDelivery {
   private readonly docker: DockerTransport;
   private readonly privateGit: PrivateGitMirrorOptions | null;
-  private readonly railpackBuild: (files: readonly RailpackFile[], image: string) => Promise<void>;
+  private readonly railpackBuild: (files: readonly RailpackFile[], image: string, secrets?: readonly BuildSecret[]) => Promise<void>;
+  private readonly registryCredentials: ReadonlyMap<string, RegistryCredential>;
+  private readonly buildSecrets: readonly BuildSecret[];
 
   constructor(docker: DockerTransport, privateGit?: PrivateGitMirrorOptions, options: ImageDeliveryOptions = {}) {
     this.docker = docker;
     this.privateGit = privateGit ? validatePrivateGitMirrorOptions(privateGit) : null;
     this.railpackBuild = options.railpackBuild ?? buildWithRailpack;
+    this.registryCredentials = new Map((options.registryCredentials ?? []).map((credential) => {
+      const validated = validateRegistryCredential(credential);
+      return [validated.registry, validated] as const;
+    }));
+    this.buildSecrets = validateBuildSecrets(options.buildSecrets ?? []);
   }
 
   async pull(image: string): Promise<BuiltImage> {
     validateP0ImageReference(image);
     const reference = splitImageReference(image);
-    const output = await dockerRequest(
-      this.docker,
-      "POST",
-      `/images/create?${query(reference)}`,
-    );
+    const path = `/images/create?${query(reference)}`;
+    const credential = this.registryCredentials.get(imageRegistry(image));
+    let output: unknown;
+    if (credential) {
+      if (!this.docker.requestWithHeaders)
+        throw new Error("Docker transport does not support private registry authentication");
+      const response = await this.docker.requestWithHeaders("POST", path, undefined, {
+        "x-registry-auth": Buffer.from(JSON.stringify({ username: credential.username, password: credential.password, serveraddress: credential.registry })).toString("base64"),
+      });
+      if (response.status < 200 || response.status >= 300)
+        throw new Error(`Docker registry pull returned ${response.status}`);
+      output = response.body;
+    } else {
+      output = await dockerRequest(this.docker, "POST", path);
+    }
     assertStreamSucceeded(output);
     return this.inspect(image);
   }
@@ -169,6 +193,10 @@ export class ImageDelivery {
     const files = await githubArchiveFiles(archiveDirectory, archive, build.subdirectory);
     const dockerfile = selectDockerfile(files);
     if (dockerfile) {
+      if (this.buildSecrets.length > 0) {
+        await buildDockerfileWithBuildkit(files, build.image, this.buildSecrets);
+        return this.inspect(build.image);
+      }
       const context = githubBuildContextFromFiles(files);
       validateTarContext(context);
       if (!this.docker.requestBuffer)
@@ -184,7 +212,7 @@ export class ImageDelivery {
         throw new Error(`Docker build returned ${output.status}`);
       assertStreamSucceeded(output.body.toString("utf8"));
     } else {
-      await this.railpackBuild(files, build.image);
+      await this.railpackBuild(files, build.image, this.buildSecrets);
     }
     return this.inspect(build.image);
   }
@@ -196,6 +224,10 @@ export class ImageDelivery {
     } catch {
       return false;
     }
+  }
+
+  scoped(options: Pick<ImageDeliveryOptions, "registryCredentials" | "buildSecrets">): ImageDelivery {
+    return new ImageDelivery(this.docker, this.privateGit ?? undefined, options);
   }
 
   async inspect(image: string): Promise<BuiltImage> {
@@ -216,6 +248,99 @@ export class ImageDelivery {
       : null;
     return { image, imageId: result.Id, digest };
   }
+}
+
+function imageRegistry(image: string): string {
+  const first = image.split("/", 1)[0] ?? "";
+  return first.includes(".") || first.includes(":") || first === "localhost" ? first.toLowerCase() : "docker.io";
+}
+
+function validateRegistryCredential(value: RegistryCredential): RegistryCredential {
+  if (!value || typeof value.registry !== "string" || !/^(?:localhost|[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)(?::[0-9]{1,5})?$/i.test(value.registry) ||
+    typeof value.username !== "string" || value.username.length < 1 || value.username.length > 256 || /[\0\r\n]/.test(value.username) ||
+    typeof value.password !== "string" || value.password.length < 1 || value.password.length > 4096 || /[\0\r\n]/.test(value.password))
+    throw new Error("Private registry credentials are invalid");
+  return { registry: value.registry.toLowerCase(), username: value.username, password: value.password };
+}
+
+function validateBuildSecrets(value: readonly BuildSecret[]): BuildSecret[] {
+  if (!Array.isArray(value) || value.length > 32) throw new Error("Build secrets are invalid");
+  const output = value.map((secret) => {
+    if (!secret || typeof secret.id !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,62}$/.test(secret.id) ||
+      typeof secret.value !== "string" || secret.value.length < 1 || secret.value.length > 16_384 || /\0/.test(secret.value))
+      throw new Error("Build secrets are invalid");
+    return { id: secret.id, value: secret.value };
+  });
+  if (new Set(output.map((secret) => secret.id)).size !== output.length) throw new Error("Build secrets must use unique IDs");
+  return output;
+}
+
+type SecretPolicyFile = {
+  registries?: Array<{ serviceId: string; registry: string; usernameFile: string; passwordFile: string }>;
+  buildSecrets?: Array<{ serviceId: string; id: string; file: string }>;
+};
+
+/**
+ * Loads only an operator-mounted, mode-0600 policy file. Each credential and
+ * BuildKit secret is resolved for one service ID, so a service cannot borrow a
+ * different service's registry identity or build secret.
+ */
+export class AgentSecretPolicy {
+  private readonly registries = new Map<string, RegistryCredential[]>();
+  private readonly secrets = new Map<string, BuildSecret[]>();
+
+  constructor(value: SecretPolicyFile) {
+    const registries = value.registries ?? [];
+    const secrets = value.buildSecrets ?? [];
+    if (!Array.isArray(registries) || !Array.isArray(secrets) || registries.length > 100 || secrets.length > 100)
+      throw new Error("Agent secret policy is invalid");
+    for (const item of registries) {
+      if (!item || !uuidServiceId(item.serviceId) || typeof item.registry !== "string" || typeof item.usernameFile !== "string" || typeof item.passwordFile !== "string")
+        throw new Error("Agent secret policy is invalid");
+      const credential = validateRegistryCredential({ registry: item.registry, username: readSecretFile(item.usernameFile), password: readSecretFile(item.passwordFile) });
+      const entries = this.registries.get(item.serviceId) ?? [];
+      if (entries.some((entry) => entry.registry === credential.registry)) throw new Error("Agent secret policy has duplicate service registry credentials");
+      entries.push(credential); this.registries.set(item.serviceId, entries);
+    }
+    for (const item of secrets) {
+      if (!item || !uuidServiceId(item.serviceId) || typeof item.id !== "string" || typeof item.file !== "string")
+        throw new Error("Agent secret policy is invalid");
+      const entries = this.secrets.get(item.serviceId) ?? [];
+      if (entries.some((entry) => entry.id === item.id)) throw new Error("Agent secret policy has duplicate build secret IDs");
+      entries.push({ id: item.id, value: readSecretFile(item.file, true) }); this.secrets.set(item.serviceId, entries);
+    }
+    for (const values of this.secrets.values()) validateBuildSecrets(values);
+  }
+
+  credentials(serviceId: string): readonly RegistryCredential[] { return this.registries.get(serviceId) ?? []; }
+  buildSecrets(serviceId: string): readonly BuildSecret[] { return this.secrets.get(serviceId) ?? []; }
+}
+
+export function secretPolicyFromEnvironment(environment: NodeJS.ProcessEnv = process.env): AgentSecretPolicy | null {
+  const file = environment.KNOTPLANE_AGENT_SECRET_POLICY_FILE;
+  if (!file) return null;
+  const raw = readSecretFile(file, true);
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error("KNOTPLANE_AGENT_SECRET_POLICY_FILE is invalid"); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("KNOTPLANE_AGENT_SECRET_POLICY_FILE is invalid");
+  return new AgentSecretPolicy(value as SecretPolicyFile);
+}
+
+function uuidServiceId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function readSecretFile(file: string, preserveTrailingNewline = false): string {
+  if (!isAbsolute(file)) throw new Error("Agent secret policy files must use absolute paths");
+  const metadata = lstatSync(file);
+  if (!metadata.isFile() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || metadata.size < 1 || metadata.size > 16_384)
+    throw new Error("Agent secret policy file permissions are invalid");
+  const checked = statSync(file);
+  if (!checked.isFile() || checked.dev !== metadata.dev || checked.ino !== metadata.ino)
+    throw new Error("Agent secret policy file changed during validation");
+  const value = readFileSync(file, "utf8");
+  if (value.includes("\0")) throw new Error("Agent secret policy file is invalid");
+  return preserveTrailingNewline ? value : value.replace(/\r?\n$/, "");
 }
 
 function selectDockerfile(files: readonly RailpackFile[]): "Dockerfile" | "dockerfile" | null {
@@ -446,10 +571,12 @@ export function validateTarContext(archive: Buffer): void {
 export class TraefikRoutePublisher {
   private readonly directory: string;
   private readonly propagationGraceMs: number;
+  private readonly dns01PreviewSuffix: string | null;
 
-  constructor(directory: string, propagationGraceMs = 1_250) {
+  constructor(directory: string, propagationGraceMs = 1_250, dns01PreviewSuffix = process.env.KNOTPLANE_DNS01_PREVIEW_SUFFIX) {
     this.directory = directory;
     this.propagationGraceMs = propagationGraceMs;
+    this.dns01PreviewSuffix = dns01PreviewSuffix ? normalizePreviewSuffix(dns01PreviewSuffix) : null;
   }
 
   async publish(route: Route): Promise<void> {
@@ -513,6 +640,10 @@ export class TraefikRoutePublisher {
       route.certificateResolver !== undefined &&
       !/^[a-z][a-z0-9-]{0,62}$/i.test(route.certificateResolver)
     ) throw new Error("Certificate resolver is invalid");
+    if (route.dns01PreviewSuffix !== undefined && route.dns01PreviewSuffix !== this.dns01PreviewSuffix)
+      throw new Error("DNS-01 route scope is invalid");
+    if (this.dns01PreviewSuffix && route.certificateResolver && route.hostnames.some((hostname) => !hostname.toLowerCase().endsWith(`.${this.dns01PreviewSuffix}`)))
+      throw new Error("DNS-01 hosts must stay under the configured preview suffix");
   }
 
   private toYaml(route: Route): string {
@@ -531,7 +662,7 @@ export class TraefikRoutePublisher {
       "      service: " + name,
       "      tls:" +
       (route.certificateResolver
-        ? "\n        certResolver: " + route.certificateResolver
+        ? "\n        certResolver: " + route.certificateResolver + (this.dns01PreviewSuffix ? `\n        domains:\n          - main: ${this.dns01PreviewSuffix}\n            sans:\n              - '*.${this.dns01PreviewSuffix}'` : "")
         : " {}"),
       "  services:",
       `    ${name}:`,
@@ -550,11 +681,18 @@ export function routeFingerprint(route: Route): string {
       route.hostnames.map((hostname) => hostname.toLowerCase()).sort().join(
         "\n",
       )
-    }\n${route.port}\n${route.target}\n${route.certificateResolver ?? ""}`,
+    }\n${route.port}\n${route.target}\n${route.certificateResolver ?? ""}\n${route.dns01PreviewSuffix ?? ""}`,
   ).digest("hex");
 }
 
 function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
     .test(value);
+}
+
+function normalizePreviewSuffix(value: string): string {
+  const normalized = value.toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (!hostnamePattern.test(normalized) || normalized === "localhost")
+    throw new Error("KNOTPLANE_DNS01_PREVIEW_SUFFIX is invalid");
+  return normalized;
 }

@@ -57,7 +57,8 @@ test("runtime usage reports group/session outcomes, current stored bytes, and on
     store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, 'encrypted-not-disclosed', ?, 1, ?)").run(firstSession, "result.txt", 5, 1_100);
     store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, 'another-secret', ?, 1, ?)").run(secondSession, "report.txt", 7, 1_100);
     store.db.prepare("INSERT INTO runtime_session_files(session_id,path,content_secret,bytes,revision,updated_at) VALUES (?, ?, 'foreign-secret', ?, 1, ?)").run(otherSession, "other.txt", 99, 1_100);
-    addRun(store, scope, { sessionId: firstSession, kind: "sandbox", status: "succeeded", startedAt: 100, durationMs: 9, output: '{"token":"never-disclose"}' });
+    const meteredRun = addRun(store, scope, { sessionId: firstSession, kind: "sandbox", status: "succeeded", startedAt: 100, durationMs: 9, output: '{"token":"never-disclose"}' });
+    store.db.prepare("UPDATE runtime_runs SET cpu_time_ms = ?, memory_bytes = ?, network_bytes = ? WHERE id = ?").run(6, 512, 9, meteredRun);
     addRun(store, scope, { sessionId: secondSession, kind: "worker", status: "failed", startedAt: 200, durationMs: 4, error: "never-disclose" });
     addRun(store, scope, { sessionId: secondSession, kind: "dynamic-site", status: "running", startedAt: 300 });
     addRun(store, { ...scope, groupId: otherGroup.id }, { sessionId: otherSession, kind: "worker", status: "succeeded", startedAt: 400, durationMs: 99, output: "other-group-secret" });
@@ -66,7 +67,7 @@ test("runtime usage reports group/session outcomes, current stored bytes, and on
       groupId: string; runs: number; durationMs: number; succeeded: number; failed: number; running: number; storedBytes: number; storedFiles: number;
       recentRuns: Array<{ kind: string; status: string; sessionId?: string }>;
       sessions: Array<{ sessionId: string; storedBytes: number; runs: number }>;
-      measurements: Record<string, { available: boolean }>;
+      measurements: Record<string, { available: boolean; value?: number; aggregation?: string }>;
     };
     assert.equal(report.groupId, group.id);
     assert.deepEqual(
@@ -81,9 +82,9 @@ test("runtime usage reports group/session outcomes, current stored bytes, and on
     ].sort((a, b) => a.sessionId.localeCompare(b.sessionId)));
     assert.equal(report.measurements.wallTimeMs?.available, true);
     assert.equal(report.measurements.storedBytes?.available, true);
-    assert.equal(report.measurements.cpuTimeMs?.available, false);
-    assert.equal(report.measurements.memoryBytes?.available, false);
-    assert.equal(report.measurements.networkBytes?.available, false);
+    assert.deepEqual(report.measurements.cpuTimeMs, { available: true, value: 6, sampledRuns: 1, source: "Docker runtime stats" });
+    assert.deepEqual(report.measurements.memoryBytes, { available: true, value: 512, sampledRuns: 1, aggregation: "peak", source: "Docker runtime stats" });
+    assert.deepEqual(report.measurements.networkBytes, { available: true, value: 9, sampledRuns: 1, source: "Docker runtime stats" });
     assert.equal(JSON.stringify(report).includes("never-disclose"), false);
     assert.equal(JSON.stringify(report).includes("encrypted-not-disclosed"), false);
 

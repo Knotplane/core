@@ -15,8 +15,14 @@ const modules: Record<string, string> = {
   workers: "runtime", sessions: "runtime", functions: "runtime", usage: "runtime", bindings: "runtime",
   "app-tools": "app-tools",
   scale: "scaling", plugins: "extensions", mcp: "extensions",
+  s3: "s3-storage",
+  access: "route-policies", "rate-limits": "route-policies", "http-cache": "route-policies",
+  streams: "event-streams", pipelines: "event-streams", analytics: "event-streams",
+  secrets: "config-services", flags: "config-services",
+  "ai-gateway": "ai-services", vectors: "ai-services",
+  images: "media-tools", browser: "media-tools",
 };
-const readActions = new Set(["list", "get", "status", "logs", "listRecords", "getRow", "usage", "inspect"]);
+const readActions = new Set(["list", "get", "status", "logs", "listRecords", "getRow", "usage", "inspect", "listObjects", "versions"]);
 
 export class Platform {
   readonly groups: Groups;
@@ -47,7 +53,7 @@ export class Platform {
     if (environment.protected && !this.isReadAction(domain, action)) throw new Error("Capability writes to protected environments require owner approval");
     const grant = this.groups.authorize(token, environmentId, groupId, domain + "." + action, audience);
     if (!grant) throw new Error("Capability is invalid, expired, revoked, or out of scope");
-    return this.dispatch({ ...this.deps, environmentId, projectId: environment.projectId, groupId, owner: false }, domain, action, input);
+    return this.dispatch({ ...this.deps, environmentId, projectId: environment.projectId, groupId, owner: false, audience: grant.audience }, domain, action, input);
   }
   async tick(): Promise<void> {
     this.groups.expire();
@@ -92,7 +98,12 @@ export class Platform {
     return result;
   }
   private isReadAction(domain: string, action: string): boolean {
-    return readActions.has(action) || (domain === "app-tools" && action === "invoke");
+    return readActions.has(action) || (domain === "app-tools" && action === "invoke") ||
+      (domain === "analytics" && action === "query") ||
+      (domain === "flags" && action === "evaluate") ||
+      (domain === "vectors" && (action === "search" || action === "query")) ||
+      (domain === "access" && action === "issue") ||
+      (domain === "secrets" && action === "read");
   }
   private async workerAppToolTarget(context: PlatformContext, input: Record<string, unknown>, result: unknown) {
     if (typeof input.workerId !== "string") return null;
@@ -178,7 +189,7 @@ export class Platform {
         // Scaling needs the Agent and ordinary reconciler to remove its wake
         // proxy before it releases the durable policy. The other adapters are
         // local control-plane data cleanup only.
-        if (task.adapter === "scaling")
+        if (task.adapter === "scaling" || task.adapter === "route-policies")
           await (cleanup as (deps: PlatformDeps, id: string) => unknown)(this.deps, task.groupId);
         else
           await (cleanup as (store: PlatformDeps["store"], id: string) => unknown)(this.deps.store, task.groupId);

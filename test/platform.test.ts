@@ -90,7 +90,11 @@ test("expired and deleted groups deny immediately while cleanup retries durably"
     groups.delete(explicit.id);
     assert.equal(groups.get(explicit.id), null);
     assert.equal(groups.authorize(explicitCapability.token, environment.id, explicit.id, "documents.list", "operator"), null);
-    assert.equal(groups.cleanupState(explicit.id).length, 6);
+    assert.deepEqual(
+      groups.cleanupState(explicit.id).map((item) => item.adapter).sort(),
+      ["ai-services", "app-tools", "automation", "config-services", "data-plane", "event-streams", "extensions", "media-tools", "route-policies", "runtime", "s3-storage", "scaling"],
+      "a newly deleted Group queues every registered cleanup adapter",
+    );
 
     groups.noteCleanupAttempt(source.id, "runtime");
     groups.failCleanup(source.id, "runtime", new Error("transient adapter failure"));
@@ -110,35 +114,26 @@ test("expired and deleted groups deny immediately while cleanup retries durably"
   }
 });
 
-test("existing cleanup tables migrate before a scale lifecycle task is queued", () => {
+test("existing cleanup tables retain completed work and queue newly registered adapters", () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-platform-cleanup-migration-"));
   const store = new Store(directory);
   try {
-    // Simulate a database created before the scaling adapter existed, with a
-    // Group whose old cleanup work was already marked complete.
+    // Simulate the six-adapter layout that existed before object storage.
     const initial = new Groups(store);
     const project = store.createProject("Cleanup migration");
     const environment = store.createEnvironment(project.id, "Development");
     const group = initial.create(environment.id, { name: "legacy" });
-    const serviceId = store.createService(environment.id, "web", {
-      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3000,
-      domains: ["legacy-cleanup.test"], variables: {}, bindings: {}, limits: {},
-    }, null).serviceId;
-    installScaling(store);
-    store.db.prepare("INSERT INTO scale_policies(service_id, project_id, environment_id, group_id, revision_id, replicas, idle_ms, updated_at) VALUES (?, ?, ?, ?, '', 1, NULL, ?)").run(serviceId, project.id, environment.id, group.id, Date.now());
-    store.db.exec("DROP TABLE platform_group_cleanup; CREATE TABLE platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN ('data-plane','automation','runtime','extensions')), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter));");
+    store.db.exec("DROP TABLE platform_group_cleanup; CREATE TABLE platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN ('data-plane','automation','runtime','extensions','scaling','app-tools')), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter));");
     store.db.prepare("UPDATE platform_groups SET state = 'deleted' WHERE id = ?").run(group.id);
-    for (const adapter of ["data-plane", "automation", "runtime", "extensions"])
+    for (const adapter of ["data-plane", "automation", "runtime", "extensions", "scaling", "app-tools"])
       store.db.prepare("INSERT INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) VALUES (?, ?, 'completed', 1, NULL, ?, ?)").run(group.id, adapter, Date.now(), Date.now());
 
     const groups = new Groups(store);
-    assert.deepEqual(groups.cleanupState(group.id), [
-      { adapter: "automation", state: "completed", attempts: 1 },
-      { adapter: "data-plane", state: "completed", attempts: 1 },
-      { adapter: "extensions", state: "completed", attempts: 1 },
-      { adapter: "runtime", state: "completed", attempts: 1 },
-      { adapter: "scaling", state: "pending", attempts: 0 },
-    ]);
+    const migrated = new Map(groups.cleanupState(group.id).map((item) => [item.adapter, item]));
+    for (const adapter of ["app-tools", "automation", "data-plane", "extensions", "runtime", "scaling"] as const)
+      assert.deepEqual(migrated.get(adapter), { adapter, state: "completed", attempts: 1 });
+    for (const adapter of ["s3-storage", "route-policies", "event-streams", "config-services", "ai-services", "media-tools"] as const)
+      assert.deepEqual(migrated.get(adapter), { adapter, state: "pending", attempts: 0 });
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

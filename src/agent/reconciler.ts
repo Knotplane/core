@@ -8,8 +8,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   ImageDelivery,
-  TraefikRoutePublisher,
   privateGitMirrorOptionsFromEnvironment,
+  secretPolicyFromEnvironment,
+  TraefikRoutePublisher,
 } from "./delivery.ts";
 import type { GitHubArchiveReference } from "./github-archive.ts";
 import {
@@ -17,12 +18,13 @@ import {
   validateP0ImageReference,
   validateP0ServiceSource,
 } from "../source-validation.ts";
+import type { ServiceVolume } from "../control/types.ts";
 
 export type DesiredState = "running" | "stopped";
 
 export type ServiceSource = P0ServiceSource;
 
-export type ServiceKind = "web" | "bot";
+export type ServiceKind = "web" | "bot" | "job";
 
 export type ServiceLimits = {
   cpu?: number;
@@ -50,6 +52,10 @@ export type ReconcileRequest = {
   env?: Record<string, string>;
   limits?: ServiceLimits;
   preDeploy?: PreDeploy;
+  command?: string[];
+  volumes?: ServiceVolume[];
+  /** Agent-owned public ingress proxy alias; never used for private DNS. */
+  publicRouteTarget?: string;
   /** Digest-bound GitHub App tarball staged by the Control service. */
   githubArchive?: GitHubArchiveReference;
   /** Scaling may reuse only an already-deployed primary for this App source. */
@@ -79,8 +85,16 @@ type DockerContainer = {
 type DockerInspection = {
   Id: string;
   Config?: { Image?: string; Labels?: Record<string, string> };
-  State?: { Running?: boolean; ExitCode?: number; Health?: { Status?: string } };
-  NetworkSettings?: { Networks?: Record<string, { IPAddress?: string; Aliases?: string[] }> };
+  State?: {
+    Running?: boolean;
+    Status?: string;
+    StartedAt?: string;
+    ExitCode?: number;
+    Health?: { Status?: string };
+  };
+  NetworkSettings?: {
+    Networks?: Record<string, { IPAddress?: string; Aliases?: string[] }>;
+  };
 };
 
 const labelPrefix = "io.knotplane.";
@@ -94,6 +108,8 @@ const privateServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const preDeployMarkerDirectory = "pre-deploy";
 const fullCommitShaPattern = /^[a-f0-9]{40}$/;
 const archiveDigestPattern = /^[a-f0-9]{64}$/;
+const volumeNamePattern = /^[a-z][a-z0-9-]{0,62}$/;
+const mountPathPattern = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
 
 type PreDeployMarker = {
   status: "running" | "succeeded" | "failed";
@@ -130,8 +146,8 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     throw new Error("Provide a source or a legacy image, not both");
   }
   const kind = input.kind ?? (usingLegacyImage ? "bot" : "web");
-  if (kind !== "web" && kind !== "bot") {
-    throw new Error("kind must be web or bot");
+  if (kind !== "web" && kind !== "bot" && kind !== "job") {
+    throw new Error("kind must be web, bot, or job");
   }
   const port = input.port;
   if (
@@ -145,16 +161,43 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     throw new Error("web services require a port");
   }
   const domains = validateDomains(input.domains);
-  if (input.serviceName !== undefined &&
-    (typeof input.serviceName !== "string" || !privateServiceNamePattern.test(input.serviceName))) {
+  if (kind === "job" && (port !== undefined || domains.length > 0)) {
+    throw new Error("job services cannot define a public port or domains");
+  }
+  if (
+    input.serviceName !== undefined &&
+    (typeof input.serviceName !== "string" ||
+      !privateServiceNamePattern.test(input.serviceName))
+  ) {
     throw new Error("serviceName must be a lowercase DNS label");
+  }
+  if (
+    input.publicRouteTarget !== undefined &&
+    (typeof input.publicRouteTarget !== "string" ||
+      !privateServiceNamePattern.test(input.publicRouteTarget))
+  ) {
+    throw new Error("publicRouteTarget must be a lowercase DNS label");
   }
   const env = validateEnvironment(input.env);
   const limits = validateLimits(input.limits);
   const preDeploy = validatePreDeploy(input.preDeploy);
+  const command = input.command === undefined
+    ? undefined
+    : validatePreDeploy(input.command);
+  if (
+    (kind === "job" && !command) || (kind !== "job" && command !== undefined) ||
+    (kind === "job" && preDeploy !== undefined)
+  ) {
+    throw new Error("job services require command and cannot define preDeploy");
+  }
+  const volumes = validateVolumes(input.volumes);
   const githubArchive = validateGitHubArchive(input.githubArchive, source);
-  if (input.githubAppSource !== undefined && typeof input.githubAppSource !== "boolean")
+  if (
+    input.githubAppSource !== undefined &&
+    typeof input.githubAppSource !== "boolean"
+  ) {
     throw new Error("githubAppSource is invalid");
+  }
   if (input.desired !== "running" && input.desired !== "stopped") {
     throw new Error("desired must be running or stopped");
   }
@@ -167,19 +210,68 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     env,
     limits,
     ...(preDeploy ? { preDeploy } : {}),
+    ...(command ? { command } : {}),
+    ...(volumes.length ? { volumes } : {}),
     ...(githubArchive ? { githubArchive } : {}),
     ...(input.githubAppSource === true ? { githubAppSource: true } : {}),
   } as unknown as ReconcileRequest;
 }
 
-function validateGitHubArchive(value: unknown, source: ServiceSource): GitHubArchiveReference | undefined {
+function validateVolumes(value: unknown): ServiceVolume[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 16) {
+    throw new Error("volumes must contain up to 16 named volumes");
+  }
+  const output: ServiceVolume[] = [];
+  for (const item of value) {
+    const volume = asObject(item);
+    if (
+      !volume || typeof volume.name !== "string" ||
+      !volumeNamePattern.test(volume.name) ||
+      typeof volume.mountPath !== "string" ||
+      !mountPathPattern.test(volume.mountPath) ||
+      volume.mountPath === "/" || volume.mountPath.includes("//") ||
+      (volume.readOnly !== undefined && typeof volume.readOnly !== "boolean")
+    ) {
+      throw new Error("volumes contains an invalid named mount");
+    }
+    output.push({
+      name: volume.name,
+      mountPath: volume.mountPath,
+      ...(volume.readOnly === true ? { readOnly: true } : {}),
+    });
+  }
+  if (
+    new Set(output.map((volume) => volume.name)).size !== output.length ||
+    new Set(output.map((volume) => volume.mountPath)).size !== output.length
+  ) {
+    throw new Error("volumes must use unique names and mount paths");
+  }
+  return output;
+}
+
+function validateGitHubArchive(
+  value: unknown,
+  source: ServiceSource,
+): GitHubArchiveReference | undefined {
   if (value === undefined) return undefined;
   const archive = asObject(value);
-  if (!archive || typeof archive.id !== "string" || !uuidPattern.test(archive.id) ||
-    typeof archive.sha256 !== "string" || !archiveDigestPattern.test(archive.sha256))
+  if (
+    !archive || typeof archive.id !== "string" ||
+    !uuidPattern.test(archive.id) ||
+    typeof archive.sha256 !== "string" ||
+    !archiveDigestPattern.test(archive.sha256)
+  ) {
     throw new Error("githubArchive is invalid");
-  if (source.kind !== "git" || !source.ref || !fullCommitShaPattern.test(source.ref))
-    throw new Error("githubArchive requires a Git source pinned to a full commit SHA");
+  }
+  if (
+    source.kind !== "git" || !source.ref ||
+    !fullCommitShaPattern.test(source.ref)
+  ) {
+    throw new Error(
+      "githubArchive requires a Git source pinned to a full commit SHA",
+    );
+  }
   return { id: archive.id, sha256: archive.sha256 };
 }
 
@@ -190,8 +282,10 @@ function validatePreDeploy(value: unknown): PreDeploy | undefined {
   }
   let length = 0;
   for (const argument of value) {
-    if (typeof argument !== "string" || argument.length === 0 ||
-      argument.length > 1_024 || /[\u0000\r\n]/.test(argument)) {
+    if (
+      typeof argument !== "string" || argument.length === 0 ||
+      argument.length > 1_024 || /[\u0000\r\n]/.test(argument)
+    ) {
       throw new Error("preDeploy contains an invalid command argument");
     }
     length += argument.length;
@@ -204,11 +298,19 @@ function validatePreDeploy(value: unknown): PreDeploy | undefined {
 
 export function validateRestartRequest(value: unknown): RestartRequest {
   const input = asObject(value);
-  if (!input || typeof input.containerId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input.containerId))
+  if (
+    !input || typeof input.containerId !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input.containerId)
+  ) {
     throw new Error("containerId must identify an existing container");
+  }
   const request = validateReconcileRequest(input);
-  if (request.desired !== "running")
+  if (request.desired !== "running") {
     throw new Error("A manual restart requires a running desired state");
+  }
+  if (request.kind === "job") {
+    throw new Error("A one-off Job cannot be restarted");
+  }
   return { ...request, containerId: input.containerId };
 }
 
@@ -289,7 +391,8 @@ function needsPrivateDns(request: ReconcileRequest): boolean {
     const rpc = JSON.parse(raw) as Record<string, unknown>;
     const provider = asObject(rpc.provider);
     return rpc.service === request.serviceName && provider !== null &&
-      Number.isInteger(provider.port) && Number(provider.port) >= 1024 && Number(provider.port) <= 65_535;
+      Number.isInteger(provider.port) && Number(provider.port) >= 1024 &&
+      Number(provider.port) <= 65_535;
   } catch {
     return false;
   }
@@ -331,6 +434,7 @@ function labels(
     [`${labelPrefix}environment-id`]: request.environmentId,
     [`${labelPrefix}service-id`]: request.serviceId,
     [`${labelPrefix}revision-id`]: request.revisionId,
+    ...(request.kind === "job" ? { [`${labelPrefix}job-state`]: "v2" } : {}),
     ...(imageId ? { [`${labelPrefix}image-id`]: imageId } : {}),
     ...(imageDigest ? { [`${labelPrefix}image-digest`]: imageDigest } : {}),
   };
@@ -342,6 +446,8 @@ function hasServiceOwnership(
 ): boolean {
   return labelsToInspect?.[managedLabel] === "true" &&
     labelsToInspect[`${labelPrefix}pre-deploy`] !== "true" &&
+    labelsToInspect[`${labelPrefix}console-tunnel`] !== "true" &&
+    labelsToInspect[`${labelPrefix}route-policy-proxy`] !== "true" &&
     labelsToInspect[`${labelPrefix}instance-id`] === request.instanceId &&
     labelsToInspect[`${labelPrefix}project-id`] === request.projectId &&
     labelsToInspect[`${labelPrefix}environment-id`] === request.environmentId &&
@@ -367,6 +473,8 @@ function serviceMatches(
 ): boolean {
   return labelsToInspect?.[managedLabel] === "true" &&
     labelsToInspect[`${labelPrefix}pre-deploy`] !== "true" &&
+    labelsToInspect[`${labelPrefix}console-tunnel`] !== "true" &&
+    labelsToInspect[`${labelPrefix}route-policy-proxy`] !== "true" &&
     labelsToInspect[`${labelPrefix}instance-id`] === request.instanceId &&
     labelsToInspect[`${labelPrefix}service-id`] === request.serviceId;
 }
@@ -394,6 +502,44 @@ function dockerPathSegment(value: string): string {
   return encodeURIComponent(value).replace(/%2F/g, "%2F");
 }
 
+function serviceVolumeName(serviceId: string, volumeName: string): string {
+  return `knotplane-volume-${serviceId.replaceAll("-", "")}-${volumeName}`;
+}
+
+function volumeLabels(
+  request: ReconcileRequest,
+  volumeName: string,
+): Record<string, string> {
+  return {
+    [managedLabel]: "true",
+    [`${labelPrefix}instance-id`]: request.instanceId,
+    [`${labelPrefix}project-id`]: request.projectId,
+    [`${labelPrefix}environment-id`]: request.environmentId,
+    [`${labelPrefix}service-id`]: request.serviceId,
+    [`${labelPrefix}volume-name`]: volumeName,
+  };
+}
+
+function labelsMatch(
+  actual: Record<string, string> | undefined,
+  expected: Record<string, string>,
+): boolean {
+  return Object.entries(expected).every(([key, value]) =>
+    actual?.[key] === value
+  );
+}
+
+function jobFinished(state: DockerInspection["State"]): boolean {
+  const startedAt = state?.StartedAt;
+  // Docker's Go time.Time zero value is year one, not year zero. Treat both
+  // forms defensively as never started: an exited container with either must
+  // fail closed rather than be recorded as a completed immutable Job.
+  const zeroStartedAt = /^(?:0000-00-00|0001-01-01)T00:00:00(?:\.0+)?Z?$/;
+  return state?.Status === "exited" && typeof startedAt === "string" &&
+    startedAt.length > 0 && !zeroStartedAt.test(startedAt) &&
+    typeof state.ExitCode === "number";
+}
+
 export class Reconciler {
   private readonly serviceLocks = new Map<string, Promise<void>>();
   private readonly pending = new Map<string, Promise<ReconcileResult>>();
@@ -403,22 +549,34 @@ export class Reconciler {
   private readonly stateDirectory: string;
   private readonly githubArchiveDirectory: string;
   private readonly preDeployTimeoutMs: number;
+  private readonly secretPolicy = secretPolicyFromEnvironment();
 
   constructor(
     docker: DockerTransport,
     routeDirectory = process.env.KNOTPLANE_ROUTE_DIRECTORY ?? ".data/routes",
     stateDirectory = process.env.DATA_DIR ?? ".data",
-    preDeployTimeoutMs = Number.parseInt(process.env.KNOTPLANE_PRE_DEPLOY_TIMEOUT_MS ?? "60000", 10),
-    githubArchiveDirectory = process.env.KNOTPLANE_GITHUB_BUILD_DIRECTORY ?? join(dirname(process.env.AGENT_SOCKET ?? join(stateDirectory, "agent.sock")), "github-builds"),
+    preDeployTimeoutMs = Number.parseInt(
+      process.env.KNOTPLANE_PRE_DEPLOY_TIMEOUT_MS ?? "60000",
+      10,
+    ),
+    githubArchiveDirectory = process.env.KNOTPLANE_GITHUB_BUILD_DIRECTORY ??
+      join(
+        dirname(process.env.AGENT_SOCKET ?? join(stateDirectory, "agent.sock")),
+        "github-builds",
+      ),
   ) {
     this.docker = docker;
-    this.delivery = new ImageDelivery(docker, privateGitMirrorOptionsFromEnvironment());
+    this.delivery = new ImageDelivery(
+      docker,
+      privateGitMirrorOptionsFromEnvironment(),
+    );
     this.routes = new TraefikRoutePublisher(routeDirectory);
     this.stateDirectory = stateDirectory;
     this.githubArchiveDirectory = githubArchiveDirectory;
-    this.preDeployTimeoutMs = Number.isSafeInteger(preDeployTimeoutMs) && preDeployTimeoutMs >= 0
-      ? preDeployTimeoutMs
-      : 60_000;
+    this.preDeployTimeoutMs =
+      Number.isSafeInteger(preDeployTimeoutMs) && preDeployTimeoutMs >= 0
+        ? preDeployTimeoutMs
+        : 60_000;
   }
 
   reconcile(request: ReconcileRequest): Promise<ReconcileResult> {
@@ -449,7 +607,9 @@ export class Reconciler {
     if (duplicate) return duplicate;
     const key = `${request.instanceId}:${request.serviceId}`;
     const previous = this.serviceLocks.get(key) ?? Promise.resolve();
-    const work = previous.catch(() => undefined).then(() => this.restartOne(request));
+    const work = previous.catch(() => undefined).then(() =>
+      this.restartOne(request)
+    );
     const tail = work.then(() => undefined, () => undefined);
     this.serviceLocks.set(key, tail);
     this.pending.set(requestKey, work);
@@ -544,14 +704,36 @@ export class Reconciler {
       await this.ensureIngressEnvironmentNetwork(request);
     }
     const image = await this.materializeImage(request, container);
+    await this.ensureVolumes(request);
+    if (request.kind === "job") {
+      return this.runJob(
+        request,
+        container,
+        image.image,
+        image.imageId,
+        image.digest,
+      );
+    }
     if (!hadCurrentRevision && request.preDeploy) {
       await this.runPreDeploy(request, image.imageId);
     }
     let stoppedBotContainers: string[] = [];
+    let stoppedVolumeContainers: string[] = [];
     let startedCandidate = false;
     try {
       if (request.kind === "bot") {
         await this.routes.unpublish(request.serviceId);
+      }
+      // A named volume is persistent across revisions.  Docker would permit
+      // two revisions to mount it read-write, so fence every prior revision
+      // before a candidate with a writable declaration can start.  The old
+      // containers remain available for the catch path below.
+      if (this.hasWritableVolume(request)) {
+        stoppedVolumeContainers = await this.stopOtherRunningContainers(
+          containers,
+          request,
+          request.revisionId,
+        );
       }
       if (request.kind === "bot") {
         stoppedBotContainers = await this.stopOtherRunningContainers(
@@ -584,9 +766,13 @@ export class Reconciler {
           serviceId: request.serviceId,
           hostnames: request.domains ?? [],
           port: request.port as number,
-          target: revisionTarget(request.revisionId),
+          target: request.publicRouteTarget ??
+            revisionTarget(request.revisionId),
           ...(process.env.KNOTPLANE_ACME_RESOLVER
             ? { certificateResolver: process.env.KNOTPLANE_ACME_RESOLVER }
+            : {}),
+          ...(process.env.KNOTPLANE_DNS01_PREVIEW_SUFFIX
+            ? { dns01PreviewSuffix: process.env.KNOTPLANE_DNS01_PREVIEW_SUFFIX }
             : {}),
         });
         await this.stopOtherRunningContainers(
@@ -618,6 +804,9 @@ export class Reconciler {
       if (request.kind === "bot") {
         await this.restartContainers(stoppedBotContainers);
       }
+      if (stoppedVolumeContainers.length > 0) {
+        await this.restartContainers(stoppedVolumeContainers);
+      }
       if (
         request.kind === "web" && !hadCurrentRevision && !startedCandidate &&
         container
@@ -639,14 +828,20 @@ export class Reconciler {
     );
   }
 
-  private readPreDeployMarker(request: ReconcileRequest): PreDeployMarker | null {
+  private readPreDeployMarker(
+    request: ReconcileRequest,
+  ): PreDeployMarker | null {
     const path = this.preDeployMarkerPath(request);
     if (!existsSync(path)) return null;
     try {
-      const marker = JSON.parse(readFileSync(path, "utf8")) as Partial<PreDeployMarker>;
+      const marker = JSON.parse(readFileSync(path, "utf8")) as Partial<
+        PreDeployMarker
+      >;
       if (
-        (marker.status !== "running" && marker.status !== "succeeded" && marker.status !== "failed") ||
-        marker.instanceId !== request.instanceId || marker.serviceId !== request.serviceId ||
+        (marker.status !== "running" && marker.status !== "succeeded" &&
+          marker.status !== "failed") ||
+        marker.instanceId !== request.instanceId ||
+        marker.serviceId !== request.serviceId ||
         marker.revisionId !== request.revisionId
       ) throw new Error("invalid marker");
       return marker as PreDeployMarker;
@@ -675,7 +870,10 @@ export class Reconciler {
     }
   }
 
-  private updatePreDeployMarker(request: ReconcileRequest, status: "succeeded" | "failed"): void {
+  private updatePreDeployMarker(
+    request: ReconcileRequest,
+    status: "succeeded" | "failed",
+  ): void {
     const marker: PreDeployMarker = {
       status,
       instanceId: request.instanceId,
@@ -693,7 +891,10 @@ export class Reconciler {
     }
   }
 
-  private async runPreDeploy(request: ReconcileRequest, imageId: string): Promise<void> {
+  private async runPreDeploy(
+    request: ReconcileRequest,
+    imageId: string,
+  ): Promise<void> {
     const marker = this.readPreDeployMarker(request);
     if (marker) {
       await this.cleanupPreDeployContainers(request);
@@ -704,7 +905,9 @@ export class Reconciler {
     let containerId: string | null = null;
     try {
       const networkName = environmentNetworkName(request.environmentId);
-      const environment = Object.entries(request.env ?? {}).map(([key, value]) => `${key}=${value}`);
+      const environment = Object.entries(request.env ?? {}).map((
+        [key, value],
+      ) => `${key}=${value}`);
       const created = await dockerRequest(
         this.docker,
         "POST",
@@ -714,20 +917,36 @@ export class Reconciler {
           Entrypoint: request.preDeploy,
           Cmd: [],
           ...(environment.length > 0 ? { Env: environment } : {}),
-          Labels: { ...labels(request, imageId), [`${labelPrefix}pre-deploy`]: "true" },
+          Labels: {
+            ...labels(request, imageId),
+            [`${labelPrefix}pre-deploy`]: "true",
+          },
           HostConfig: {
             NetworkMode: networkName,
             RestartPolicy: { Name: "no" },
-            ...(request.limits?.cpu ? { NanoCpus: Math.round(request.limits.cpu * 1_000_000_000) } : {}),
-            ...(request.limits?.memoryMB ? { Memory: request.limits.memoryMB * 1024 * 1024 } : {}),
+            ...(this.mounts(request).length
+              ? { Mounts: this.mounts(request) }
+              : {}),
+            ...(request.limits?.cpu
+              ? { NanoCpus: Math.round(request.limits.cpu * 1_000_000_000) }
+              : {}),
+            ...(request.limits?.memoryMB
+              ? { Memory: request.limits.memoryMB * 1024 * 1024 }
+              : {}),
             ...(request.limits?.pids ? { PidsLimit: request.limits.pids } : {}),
           },
           NetworkingConfig: { EndpointsConfig: { [networkName]: {} } },
         },
       ) as { Id?: unknown };
-      if (typeof created.Id !== "string") throw new Error("Pre-deploy did not complete safely");
+      if (typeof created.Id !== "string") {
+        throw new Error("Pre-deploy did not complete safely");
+      }
       containerId = created.Id;
-      await dockerRequest(this.docker, "POST", `/containers/${dockerPathSegment(containerId)}/start`);
+      await dockerRequest(
+        this.docker,
+        "POST",
+        `/containers/${dockerPathSegment(containerId)}/start`,
+      );
       const deadline = Date.now() + this.preDeployTimeoutMs;
       for (;;) {
         const inspection = await dockerRequest(
@@ -742,21 +961,30 @@ export class Reconciler {
           }
           throw new Error("Pre-deploy did not complete safely");
         }
-        if (Date.now() >= deadline) throw new Error("Pre-deploy did not complete safely");
-        await new Promise<void>((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
+        if (Date.now() >= deadline) {
+          throw new Error("Pre-deploy did not complete safely");
+        }
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now())))
+        );
       }
     } catch {
       this.updatePreDeployMarker(request, "failed");
       throw new Error("Pre-deploy did not complete safely");
     } finally {
       if (containerId) {
-        await this.docker.request("DELETE", `/containers/${dockerPathSegment(containerId)}?force=true&v=true`).catch(() => undefined);
+        await this.docker.request(
+          "DELETE",
+          `/containers/${dockerPathSegment(containerId)}?force=true&v=true`,
+        ).catch(() => undefined);
       }
     }
   }
 
   /** Remove only abandoned command containers that still have this exact scope. */
-  private async cleanupPreDeployContainers(request: ReconcileRequest): Promise<void> {
+  private async cleanupPreDeployContainers(
+    request: ReconcileRequest,
+  ): Promise<void> {
     const filters = {
       label: [
         `${managedLabel}=true`,
@@ -788,12 +1016,23 @@ export class Reconciler {
 
   private async restartOne(request: RestartRequest): Promise<ReconcileResult> {
     const containers = await this.findServiceContainers(request);
-    const candidate = containers.find((item) => item.Id === request.containerId);
-    if (!candidate || candidate.Labels?.[`${labelPrefix}revision-id`] !== request.revisionId)
-      throw new Error("The running container is no longer the current managed revision");
+    const candidate = containers.find((item) =>
+      item.Id === request.containerId
+    );
+    if (
+      !candidate ||
+      candidate.Labels?.[`${labelPrefix}revision-id`] !== request.revisionId
+    ) {
+      throw new Error(
+        "The running container is no longer the current managed revision",
+      );
+    }
     const inspection = await this.inspectAndVerify(candidate.Id, request);
-    if (!inspection.State?.Running)
-      throw new Error("The service container is not running and cannot be restarted");
+    if (!inspection.State?.Running) {
+      throw new Error(
+        "The service container is not running and cannot be restarted",
+      );
+    }
     await this.stop(inspection.Id);
     try {
       await this.start(inspection.Id);
@@ -803,9 +1042,13 @@ export class Reconciler {
           serviceId: request.serviceId,
           hostnames: request.domains ?? [],
           port: request.port as number,
-          target: revisionTarget(request.revisionId),
+          target: request.publicRouteTarget ??
+            revisionTarget(request.revisionId),
           ...(process.env.KNOTPLANE_ACME_RESOLVER
             ? { certificateResolver: process.env.KNOTPLANE_ACME_RESOLVER }
+            : {}),
+          ...(process.env.KNOTPLANE_DNS01_PREVIEW_SUFFIX
+            ? { dns01PreviewSuffix: process.env.KNOTPLANE_DNS01_PREVIEW_SUFFIX }
             : {}),
         });
       } else if (request.kind === "web") {
@@ -847,10 +1090,15 @@ export class Reconciler {
     );
   }
 
-  private hasPrivateAlias(inspection: DockerInspection, request: ReconcileRequest): boolean {
+  private hasPrivateAlias(
+    inspection: DockerInspection,
+    request: ReconcileRequest,
+  ): boolean {
     if (!request.serviceName) return false;
-    const aliases = inspection.NetworkSettings?.Networks?.[environmentNetworkName(request.environmentId)]?.Aliases;
-    return Array.isArray(aliases) && aliases.includes(`${request.serviceName}.knotplane.internal`);
+    const aliases = inspection.NetworkSettings?.Networks
+      ?.[environmentNetworkName(request.environmentId)]?.Aliases;
+    return Array.isArray(aliases) &&
+      aliases.includes(`${request.serviceName}.knotplane.internal`);
   }
 
   private async inspectAndVerify(
@@ -999,10 +1247,14 @@ export class Reconciler {
     );
     const endpoints: Record<string, { Aliases?: string[] }> = {
       [networkName]: needsPrivateDns(request)
-        ? { Aliases: [
-          revisionTarget(request.revisionId),
-          ...(request.serviceName ? [`${request.serviceName}.knotplane.internal`] : []),
-        ] }
+        ? {
+          Aliases: [
+            revisionTarget(request.revisionId),
+            ...(request.serviceName
+              ? [`${request.serviceName}.knotplane.internal`]
+              : []),
+          ],
+        }
         : {},
     };
     try {
@@ -1012,10 +1264,19 @@ export class Reconciler {
         `/containers/create?name=${encodeURIComponent(name)}`,
         {
           Image: image,
+          ...(request.kind === "job"
+            ? { Entrypoint: request.command, Cmd: [] }
+            : {}),
           ...(env.length > 0 ? { Env: env } : {}),
           Labels: labels(request, imageId, imageDigest),
           HostConfig: {
             NetworkMode: networkName,
+            ...(request.kind === "job"
+              ? { RestartPolicy: { Name: "no" } }
+              : {}),
+            ...(this.mounts(request).length
+              ? { Mounts: this.mounts(request) }
+              : {}),
             ...(request.limits?.cpu
               ? { NanoCpus: Math.round(request.limits.cpu * 1_000_000_000) }
               : {}),
@@ -1052,10 +1313,151 @@ export class Reconciler {
     }
   }
 
+  /** Jobs are immutable one-shot containers. A terminal revision is never
+   * started again by an Agent retry, so an operator must create a new revision
+   * to repeat side effects. */
+  private async runJob(
+    request: ReconcileRequest,
+    existing: DockerContainer | undefined,
+    image: string,
+    imageId: string,
+    imageDigest: string | null,
+  ): Promise<ReconcileResult> {
+    const container = existing ??
+      await this.createOrFindContainer(request, image, imageId, imageDigest);
+    const inspection = await this.inspectAndVerify(container.Id, request);
+    const state = inspection.State;
+    // Docker reports ExitCode=0 for a never-started container. Only an exited
+    // container with a real StartedAt proves this immutable Job ran.
+    if (jobFinished(state)) {
+      if (state?.ExitCode === 0) {
+        return {
+          containerId: inspection.Id,
+          state: "stopped",
+          image,
+          imageDigest,
+        };
+      }
+      throw new Error("Job did not complete successfully");
+    }
+    if (state?.Status === "created") {
+      // A pre-v2 Agent could mark a created Job successful from its default
+      // ExitCode. Refuse that old ambiguous container rather than executing a
+      // delayed side effect after an upgrade.
+      if (inspection.Config?.Labels?.[`${labelPrefix}job-state`] !== "v2") {
+        throw new Error(
+          "Job was created by an incompatible Agent and will not be started automatically",
+        );
+      }
+      await this.start(inspection.Id);
+    } else if (!state?.Running || state.Status !== "running") {
+      throw new Error("Job container is in an invalid non-terminal state");
+    }
+    const deadline = Date.now() + this.preDeployTimeoutMs;
+    for (;;) {
+      const current = await this.inspectAndVerify(container.Id, request);
+      if (jobFinished(current.State)) {
+        if (current.State?.ExitCode === 0) {
+          return {
+            containerId: current.Id,
+            state: "stopped",
+            image,
+            imageDigest,
+          };
+        }
+        throw new Error("Job did not complete successfully");
+      }
+      if (!current.State?.Running || current.State.Status !== "running") {
+        throw new Error(
+          "Job container left its running state without a terminal result",
+        );
+      }
+      if (Date.now() >= deadline) {
+        await this.stop(container.Id).catch(() => undefined);
+        throw new Error("Job did not complete before its timeout");
+      }
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now())))
+      );
+    }
+  }
+
+  /**
+   * Volumes belong to one service ID, never a revision.  This lets a new
+   * revision reuse its state while rejecting a pre-existing Docker volume
+   * whose ownership labels do not match this Knotplane instance.
+   */
+  private async ensureVolumes(request: ReconcileRequest): Promise<void> {
+    for (const volume of request.volumes ?? []) {
+      const name = serviceVolumeName(request.serviceId, volume.name);
+      const expected = volumeLabels(request, volume.name);
+      try {
+        const existing = await dockerRequest(
+          this.docker,
+          "GET",
+          `/volumes/${dockerPathSegment(name)}`,
+        ) as { Labels?: Record<string, string> };
+        if (!labelsMatch(existing.Labels, expected)) {
+          throw new Error(
+            "A Docker volume with this Knotplane service name has conflicting ownership labels",
+          );
+        }
+        continue;
+      } catch (error) {
+        if (!(error instanceof DockerApiError) || error.status !== 404) {
+          throw error;
+        }
+      }
+      try {
+        await dockerRequest(this.docker, "POST", "/volumes/create", {
+          Name: name,
+          Labels: expected,
+        });
+      } catch (error) {
+        if (!(error instanceof DockerApiError) || error.status !== 409) {
+          throw error;
+        }
+        const existing = await dockerRequest(
+          this.docker,
+          "GET",
+          `/volumes/${dockerPathSegment(name)}`,
+        ) as { Labels?: Record<string, string> };
+        if (!labelsMatch(existing.Labels, expected)) {
+          throw new Error(
+            "A Docker volume with this Knotplane service name has conflicting ownership labels",
+          );
+        }
+      }
+    }
+  }
+
+  private mounts(
+    request: ReconcileRequest,
+  ): Array<
+    { Type: "volume"; Source: string; Target: string; ReadOnly: boolean }
+  > {
+    return (request.volumes ?? []).map((volume) => ({
+      Type: "volume",
+      Source: serviceVolumeName(request.serviceId, volume.name),
+      Target: volume.mountPath,
+      ReadOnly: volume.readOnly === true,
+    }));
+  }
+
+  private hasWritableVolume(request: ReconcileRequest): boolean {
+    return (request.volumes ?? []).some((volume) => volume.readOnly !== true);
+  }
+
   private async materializeImage(
     request: ReconcileRequest,
     existing?: DockerContainer,
   ): Promise<{ image: string; imageId: string; digest: string | null }> {
+    const delivery = this.secretPolicy
+      ? this.delivery.scoped({
+        registryCredentials: this.secretPolicy.credentials(request.serviceId),
+        buildSecrets: this.secretPolicy.buildSecrets(request.serviceId),
+      })
+      : this.delivery;
     if (existing && existing.Labels?.[`${labelPrefix}image-id`]) {
       const inspection = await this.inspectAndVerify(existing.Id, request);
       const pinnedImage = inspection.Config?.Image;
@@ -1064,19 +1466,19 @@ export class Reconciler {
           "Existing service revision has no pinned image reference",
         );
       }
-      return this.delivery.inspect(pinnedImage);
+      return delivery.inspect(pinnedImage);
     }
     const source = request.source;
-    if (!source && request.image) return this.delivery.inspect(request.image);
+    if (!source && request.image) return delivery.inspect(request.image);
     if (!source) throw new Error("A service source is required");
     if (source.kind === "image") {
       try {
-        return await this.delivery.inspect(source.image);
+        return await delivery.inspect(source.image);
       } catch (error) {
         if (!(error instanceof DockerApiError) || error.status !== 404) {
           throw error;
         }
-        return this.delivery.pull(source.image);
+        return delivery.pull(source.image);
       }
     }
     const build = {
@@ -1086,11 +1488,17 @@ export class Reconciler {
       image:
         `knotplane-build-${request.serviceId}-${request.revisionId}:latest`,
     };
-    if (request.githubArchive)
-      return this.delivery.buildFromGitHubArchive(build, this.githubArchiveDirectory, request.githubArchive);
-    if (this.delivery.usesApprovedPrivateGit(source.url))
-      return this.delivery.buildFromApprovedPrivateGit(build);
-    return this.delivery.buildFromTrustedGit(build);
+    if (request.githubArchive) {
+      return delivery.buildFromGitHubArchive(
+        build,
+        this.githubArchiveDirectory,
+        request.githubArchive,
+      );
+    }
+    if (delivery.usesApprovedPrivateGit(source.url)) {
+      return delivery.buildFromApprovedPrivateGit(build);
+    }
+    return delivery.buildFromTrustedGit(build);
   }
 
   private async stopOtherRunningContainers(

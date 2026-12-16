@@ -28,9 +28,12 @@ type Container = {
   labels: Record<string, string>;
   image: string;
   running: boolean;
+  status: "created" | "running" | "exited";
+  startedAt?: string;
   exitCode?: number;
   health?: "starting" | "healthy" | "unhealthy";
   networkAliases?: string[];
+  job?: boolean;
 };
 
 class FakeDocker implements DockerTransport {
@@ -38,11 +41,13 @@ class FakeDocker implements DockerTransport {
   readonly buffers: Array<{ method: string; path: string; body: Buffer; contentType?: string }> = [];
   readonly containers = new Map<string, Container>();
   readonly networks = new Map<string, Record<string, string>>();
+  readonly volumes = new Map<string, Record<string, string>>();
   imagePresent = true;
   conflictOnCreate = false;
   ingressProbeFailures = 0;
   failRevisionId: string | null = null;
   preDeployExitCode: number | null = 0;
+  createdExitCode: number | undefined;
   private nextId = 1;
   private nextExecId = 1;
   private readonly execExitCodes = new Map<string, number>();
@@ -75,7 +80,7 @@ class FakeDocker implements DockerTransport {
           Id: container.id,
           Labels: container.labels,
           Image: container.image,
-          State: container.running ? "running" : "exited",
+          State: container.status,
         })),
       };
     }
@@ -99,6 +104,17 @@ class FakeDocker implements DockerTransport {
         ? { status: 200, body: { Labels: labels } }
         : { status: 404, body: { message: "not found" } };
     }
+    if (path.startsWith("/volumes/") && method === "GET") {
+      const name = decodeURIComponent(path.slice("/volumes/".length));
+      const labels = this.volumes.get(name);
+      return labels ? { status: 200, body: { Name: name, Labels: labels } } : { status: 404, body: { message: "not found" } };
+    }
+    if (path === "/volumes/create" && method === "POST") {
+      const value = body as { Name: string; Labels: Record<string, string> };
+      if (this.volumes.has(value.Name)) return { status: 409, body: { message: "already exists" } };
+      this.volumes.set(value.Name, value.Labels);
+      return { status: 201, body: { Name: value.Name } };
+    }
     if (path === "/networks/create" && method === "POST") {
       const value = body as {
         Name: string;
@@ -121,6 +137,7 @@ class FakeDocker implements DockerTransport {
       }
       const value = body as {
         Image: string;
+        Entrypoint?: string[];
         Labels: Record<string, string>;
         HostConfig: { NetworkMode: string; RestartPolicy?: { Name?: string } };
         NetworkingConfig?: { EndpointsConfig?: Record<string, { Aliases?: string[] }> };
@@ -135,8 +152,10 @@ class FakeDocker implements DockerTransport {
         image: value.Image,
         labels: value.Labels,
         running: false,
+        status: "created",
         health,
         networkAliases: Object.values(value.NetworkingConfig?.EndpointsConfig ?? {})[0]?.Aliases,
+        job: Array.isArray(value.Entrypoint) && value.Labels["io.knotplane.pre-deploy"] !== "true",
       });
       return { status: 201, body: { Id: id } };
     }
@@ -170,7 +189,9 @@ class FakeDocker implements DockerTransport {
             Config: { Image: container.image, Labels: container.labels },
             State: {
               Running: container.running,
-              ...(container.exitCode === undefined ? {} : { ExitCode: container.exitCode }),
+              Status: container.status,
+              ...(container.startedAt ? { StartedAt: container.startedAt } : {}),
+              ...(container.exitCode === undefined ? (container.status === "created" && this.createdExitCode !== undefined ? { ExitCode: this.createdExitCode } : {}) : { ExitCode: container.exitCode }),
               ...(container.health
                 ? { Health: { Status: container.health } }
                 : {}),
@@ -181,16 +202,22 @@ class FakeDocker implements DockerTransport {
       }
       if (match[2] === "start") {
         if (container.running) return { status: 304, body: {} };
-        if (container.labels["io.knotplane.pre-deploy"] === "true" && this.preDeployExitCode !== null) {
+        if ((container.labels["io.knotplane.pre-deploy"] === "true" && this.preDeployExitCode !== null) || container.job) {
           container.running = false;
-          container.exitCode = this.preDeployExitCode;
+          container.status = "exited";
+          container.startedAt = "2026-12-16T00:00:00.000000000Z";
+          container.exitCode = container.job ? 0 : this.preDeployExitCode!;
           return { status: 204, body: "" };
         }
         container.running = true;
+        container.status = "running";
+        container.startedAt = "2026-12-16T00:00:00.000000000Z";
         return { status: 204, body: "" };
       }
       if (!container.running) return { status: 304, body: {} };
       container.running = false;
+      container.status = "exited";
+      container.exitCode ??= 143;
       return { status: 204, body: "" };
     }
     return { status: 500, body: { message: `Unhandled ${method} ${path}` } };
@@ -231,6 +258,91 @@ test("reconciles a locally available image without exposing ports or mounts", as
       EndpointsConfig: { [`knotplane-env-${request.environmentId}`]: {} },
     },
   });
+});
+
+test("creates a service-owned named volume once and mounts it into later revisions", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  const volumes = [{ name: "uploads", mountPath: "/var/lib/uploads" }];
+  await reconciler.reconcile({ ...request, volumes });
+  await reconciler.reconcile({ ...request, revisionId: "c9ad69e5-5609-4d29-a462-31436b2b9e2f", volumes });
+  const expected = `knotplane-volume-${request.serviceId.replaceAll("-", "")}-uploads`;
+  assert.equal(docker.volumes.size, 1);
+  assert.ok(docker.volumes.has(expected));
+  const created = docker.calls.filter((call) => call.path.startsWith("/containers/create")).at(-1);
+  const mount = (created?.body as { HostConfig?: { Mounts?: Array<unknown> } }).HostConfig?.Mounts?.[0];
+  assert.deepEqual(mount, { Type: "volume", Source: expected, Target: "/var/lib/uploads", ReadOnly: false });
+  assert.equal(docker.containers.get("container-1")?.running, false, "a prior revision cannot retain a writable volume");
+  assert.equal(docker.containers.get("container-2")?.running, true);
+});
+
+test("rejects unsafe or ambiguous service volumes before contacting Docker", () => {
+  for (const volumes of [
+    [{ name: "data", mountPath: "/" }],
+    [{ name: "data", mountPath: "/tmp//data" }],
+    [{ name: "data", mountPath: "/tmp/data" }, { name: "data", mountPath: "/tmp/other" }],
+    [{ name: "data", mountPath: "/tmp/data" }, { name: "other", mountPath: "/tmp/data" }],
+  ]) assert.throws(() => validateReconcileRequest({ ...request, volumes }), /volumes/);
+});
+
+test("runs a job once and retains its terminal container for logs", async () => {
+  const docker = new FakeDocker();
+  const result = await new Reconciler(docker).reconcile({
+    ...request,
+    kind: "job",
+    command: ["node", "scripts/seed.mjs"],
+  });
+  assert.deepEqual(result, {
+    containerId: "container-1", state: "stopped", image: "busybox:1.36",
+    imageDigest: "busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  });
+  const created = docker.calls.find((call) => call.path.startsWith("/containers/create"));
+  assert.deepEqual((created?.body as { Entrypoint?: string[] }).Entrypoint, ["node", "scripts/seed.mjs"]);
+  assert.deepEqual((created?.body as { HostConfig?: { RestartPolicy?: { Name?: string } } }).HostConfig?.RestartPolicy, { Name: "no" });
+  const repeats = await new Reconciler(docker).reconcile({
+    ...request, kind: "job", command: ["node", "scripts/seed.mjs"],
+  });
+  assert.equal(repeats.containerId, "container-1");
+  assert.equal(docker.calls.filter((call) => call.path.startsWith("/containers/create")).length, 1);
+});
+
+test("a created Job with Docker's default ExitCode zero is started once, while an old ambiguous Job fails closed", async () => {
+  const docker = new FakeDocker();
+  docker.createdExitCode = 0;
+  const reconciler = new Reconciler(docker);
+  await reconciler.reconcile({ ...request, kind: "job", command: ["node", "seed.mjs"] });
+  assert.equal(docker.calls.filter((call) => call.path === "/containers/container-1/start").length, 1, "created ExitCode=0 must not be treated as completion");
+  await reconciler.reconcile({ ...request, kind: "job", command: ["node", "seed.mjs"] });
+  assert.equal(docker.calls.filter((call) => call.path === "/containers/container-1/start").length, 1, "a completed revision is never run twice");
+
+  const legacy = docker.containers.get("container-1")!;
+  legacy.status = "created";
+  legacy.running = false;
+  legacy.startedAt = undefined;
+  legacy.exitCode = undefined;
+  delete legacy.labels["io.knotplane.job-state"];
+  await assert.rejects(
+    reconciler.reconcile({ ...request, kind: "job", command: ["node", "seed.mjs"] }),
+    /incompatible Agent/,
+  );
+  assert.equal(docker.calls.filter((call) => call.path === "/containers/container-1/start").length, 1, "an old pseudo-completed Job cannot execute late after upgrade");
+});
+
+test("an exited Job with Docker's zero StartedAt fails closed instead of being accepted as complete", async () => {
+  const docker = new FakeDocker();
+  const reconciler = new Reconciler(docker);
+  await reconciler.reconcile({ ...request, kind: "job", command: ["node", "seed.mjs"] });
+  const completed = docker.containers.get("container-1")!;
+  completed.running = false;
+  completed.status = "exited";
+  completed.startedAt = "0001-01-01T00:00:00Z";
+  completed.exitCode = 0;
+
+  await assert.rejects(
+    reconciler.reconcile({ ...request, kind: "job", command: ["node", "seed.mjs"] }),
+    /invalid non-terminal state/,
+  );
+  assert.equal(docker.calls.filter((call) => call.path === "/containers/container-1/start").length, 1, "a zero-time Job must not be treated as completed or rerun");
 });
 
 test("adds a stable private DNS alias for a validated web service", async () => {
@@ -637,6 +749,8 @@ test("a failed or interrupted pre-deploy preserves the previously running revisi
       id: "abandoned-pre-deploy",
       image: "image-1",
       running: true,
+      status: "running",
+      startedAt: "2026-12-16T00:00:00.000000000Z",
       labels: {
         "io.knotplane.managed": "true",
         "io.knotplane.pre-deploy": "true",

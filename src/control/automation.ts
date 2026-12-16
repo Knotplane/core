@@ -141,6 +141,13 @@ export function install(store: Store): void {
       mail_id TEXT NOT NULL REFERENCES automation_mail(id) ON DELETE CASCADE, event_key TEXT NOT NULL,
       kind TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(mailbox_id, event_key)
     );
+    CREATE TABLE IF NOT EXISTS automation_mail_inbound_events (
+      mailbox_id TEXT NOT NULL REFERENCES automation_mailboxes(id) ON DELETE CASCADE,
+      event_key TEXT NOT NULL,
+      mail_id TEXT NOT NULL REFERENCES automation_mail(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(mailbox_id, event_key)
+    );
     CREATE TABLE IF NOT EXISTS automation_mail_suppressions (
       environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
       recipient_hash TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -1098,6 +1105,7 @@ function publicMail(row: Row): RecordValue {
 function mailInbound(
   context: PlatformContext,
   input: RecordValue,
+  verifiedProvider = false,
 ): RecordValue {
   const store = automationStore(context);
   const mailbox = scoped(
@@ -1106,11 +1114,13 @@ function mailInbound(
     context,
     text(input.mailboxId, "mailboxId", 64),
   );
-  const token = text(input.token, "token", 256);
-  const expected = Buffer.from(String(mailbox.inbound_token_hash));
-  const actual = Buffer.from(hash(token));
-  if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
-    throw new Error("Mailbox token is invalid");
+  if (!verifiedProvider) {
+    const token = text(input.token, "token", 256);
+    const expected = Buffer.from(String(mailbox.inbound_token_hash));
+    const actual = Buffer.from(hash(token));
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
+      throw new Error("Mailbox token is invalid");
+  }
   const item = { id: id(), state: "received", createdAt: now() };
   store.db
     .prepare(
@@ -1165,6 +1175,102 @@ function mailEventSecret(): string {
 
 function eventSignature(secret: string, eventKey: string, mailId: string, kind: string): string {
   return createHmac("sha256", secret).update(`${eventKey}.${mailId}.${kind}`).digest("hex");
+}
+
+function webhookSignature(secret: string, rawBody: string): string {
+  return createHmac("sha256", secret).update(rawBody).digest("hex");
+}
+
+function verifyWebhookSignature(
+  setting: "KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY" | "KNOTPLANE_MAIL_INBOUND_SIGNING_KEY",
+  rawBody: string,
+  signature: unknown,
+): void {
+  const secret = process.env[setting];
+  if (!secret || secret.length < 32)
+    throw new Error(`${setting} must contain at least 32 characters`);
+  if (typeof signature !== "string" || !/^[0-9a-f]{64}$/i.test(signature))
+    throw new Error("Mail webhook signature is invalid");
+  const expected = Buffer.from(webhookSignature(secret, rawBody));
+  const actual = Buffer.from(signature);
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
+    throw new Error("Mail webhook signature is invalid");
+}
+
+function webhookContext(store: Store, environmentId: string, groupId: string): PlatformContext {
+  const environment = store.environment(environmentId);
+  if (!environment || environment.closedAt || (environment.expiresAt !== null && environment.expiresAt <= now()))
+    throw new Error("Mailbox environment is unavailable");
+  return {
+    store,
+    agent: {} as PlatformContext["agent"],
+    backups: {} as PlatformContext["backups"],
+    changes: {} as PlatformContext["changes"],
+    environmentId,
+    projectId: environment.projectId,
+    groupId,
+    owner: false,
+  };
+}
+
+/**
+ * Entry point for the public delivery callback. Its adapter must pass the
+ * exact JSON body and x-knotplane-signature header without reserialising it.
+ */
+export function receiveProviderWebhook(store: Store, rawBody: string, signature: unknown): RecordValue {
+  if (Buffer.byteLength(rawBody, "utf8") > messageBytes)
+    throw new Error("Mail webhook exceeds the size limit");
+  verifyWebhookSignature("KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY", rawBody, signature);
+  let input: RecordValue;
+  try { input = object(JSON.parse(rawBody), "Mail webhook"); }
+  catch { throw new Error("Mail webhook body is invalid"); }
+  const mailId = text(input.mailId, "mailId", 64);
+  const row = store.db.prepare(
+    "SELECT b.environment_id, b.group_id FROM automation_mail m JOIN automation_mailboxes b ON b.id = m.mailbox_id WHERE m.id = ? AND m.direction = 'outbound'",
+  ).get(mailId) as Row | undefined;
+  if (!row) throw new Error("Outbound mail was not found");
+  const eventId = text(input.eventId, "eventId", 160);
+  const kind = text(input.kind, "kind", 32);
+  return mailProviderEvent(
+    webhookContext(store, String(row.environment_id), String(row.group_id)),
+    { ...input, signature: eventSignature(mailEventSecret(), eventId, mailId, kind) },
+  );
+}
+
+/** Receives signed inbound metadata and preserves the ordinary queue checks. */
+export function receiveInboundWebhook(store: Store, rawBody: string, signature: unknown): RecordValue {
+  if (Buffer.byteLength(rawBody, "utf8") > messageBytes)
+    throw new Error("Mail webhook exceeds the size limit");
+  verifyWebhookSignature("KNOTPLANE_MAIL_INBOUND_SIGNING_KEY", rawBody, signature);
+  let input: RecordValue;
+  try { input = object(JSON.parse(rawBody), "Mail webhook"); }
+  catch { throw new Error("Mail webhook body is invalid"); }
+  const mailboxId = text(input.mailboxId, "mailboxId", 64);
+  const eventId = text(input.eventId, "eventId", 160);
+  const row = store.db.prepare(
+    "SELECT environment_id, group_id FROM automation_mailboxes WHERE id = ?",
+  ).get(mailboxId) as Row | undefined;
+  if (!row) throw new Error("Mailbox is unavailable");
+  const replay = store.db.prepare(
+    "SELECT m.id, m.state FROM automation_mail_inbound_events e JOIN automation_mail m ON m.id = e.mail_id WHERE e.mailbox_id = ? AND e.event_key = ?",
+  ).get(mailboxId, eventId) as Row | undefined;
+  if (replay) return { id: String(replay.id), state: String(replay.state), replayed: true };
+  store.db.exec("SAVEPOINT automation_mail_inbound_webhook");
+  try {
+    const result = mailInbound(
+      webhookContext(store, String(row.environment_id), String(row.group_id)),
+      { ...input, mailboxId },
+      true,
+    );
+    store.db.prepare(
+      "INSERT INTO automation_mail_inbound_events(mailbox_id, event_key, mail_id, created_at) VALUES (?, ?, ?, ?)",
+    ).run(mailboxId, eventId, String(result.id), now());
+    store.db.exec("RELEASE SAVEPOINT automation_mail_inbound_webhook");
+    return result;
+  } catch (error) {
+    store.db.exec("ROLLBACK TO SAVEPOINT automation_mail_inbound_webhook; RELEASE SAVEPOINT automation_mail_inbound_webhook");
+    throw error;
+  }
 }
 
 function mailProviderEvent(context: PlatformContext, input: RecordValue): RecordValue {

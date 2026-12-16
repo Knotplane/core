@@ -57,16 +57,22 @@ const status = (value?: string) =>
   })[value ?? ""] ??
   value ??
   "Ready";
+const serviceStatus = (item: Item) =>
+  item.kind === "job" && item.state === "stopped" ? "Completed" : status(item.state);
 const resourceLabel = (value: Item) =>
   value.type === "postgresql"
     ? "PostgreSQL"
-    : value.type === "valkey"
-      ? "Redis互換（Valkey）"
-      : value.type || "Resource";
+    : value.type === "mysql"
+      ? "MySQL"
+      : value.type === "mariadb"
+        ? "MariaDB"
+        : value.type === "valkey"
+          ? "Redis互換（Valkey）"
+          : value.type || "Resource";
 
 function ItemIcon({ item, resource }: { item: Item; resource: boolean }) {
   const type = resource ? item.type : item.kind;
-  if (type === "postgresql")
+  if (type === "postgresql" || type === "mysql" || type === "mariadb")
     return (
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <ellipse cx="12" cy="5.2" rx="6.6" ry="2.7" />
@@ -213,7 +219,7 @@ function hasCustomLegacyMobileLayout(positions: Map<string, Point>, services: It
 
 function StateIcon({ state }: { state?: string }) {
   const value = state?.toLowerCase();
-  if (["running", "ready", "active"].includes(value ?? ""))
+  if (["running", "ready", "active", "completed"].includes(value ?? ""))
     return (
       <svg className="kp-node-state-icon" viewBox="0 0 16 16" aria-hidden="true">
         <circle cx="8" cy="8" r="5.8" />
@@ -259,6 +265,7 @@ function GroupIcon({ kind }: { kind: "public" | "data" }) {
 function serviceLabel(item: Item) {
   if (item.kind === "bot") return "Worker";
   if (item.kind === "web") return "Web service";
+  if (item.kind === "job") return "Job";
   return item.kind || "Service";
 }
 
@@ -992,8 +999,8 @@ export function Canvas(props: CanvasProps) {
                 </span>
                 <span className="kp-node-footer">
                   <em>
-                    <StateIcon state={item.state} />
-                    {status(item.state)}
+                    <StateIcon state={item.kind === "job" && item.state === "stopped" ? "completed" : item.state} />
+                    {serviceStatus(item)}
                   </em>
                   {resource && (
                     <small>

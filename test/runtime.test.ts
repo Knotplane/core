@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { execute, install, prepareBindingInvocation, prepareWorkerAppToolIntent, prepareWorkerBindingIntent, renderDynamicSite, resolveBinding, tick } from "../src/control/runtime.ts";
-import { execute as dataExecute, siteAsset } from "../src/control/data-plane.ts";
+import { execute as dataExecute, install as installDataPlane, siteAsset } from "../src/control/data-plane.ts";
 import type { PlatformContext } from "../src/control/platform-contract.ts";
 import { Store } from "../src/control/store.ts";
 import { Groups } from "../src/control/groups.ts";
@@ -32,6 +32,7 @@ function fixture() {
           if (artifacts.includes("image.png")) return { status: "succeeded", durationMs: 12, stdout: "sandbox works", exitCode: 0, artifacts: { "index.html": Buffer.from("<main>built</main>").toString("base64url"), "image.png": sandboxPng.toString("base64url") } };
           return { status: "succeeded", durationMs: 12, stdout: "sandbox works", exitCode: 0, artifacts: { "index.html": Buffer.from("<main>built</main>").toString("base64url") } };
         }
+        if (action === "sandbox-preview") return { status: "succeeded", durationMs: 12, statusCode: 200, contentType: "text/html", body: Buffer.from("<main>local preview</main>").toString("base64url") };
         return { status: "succeeded", durationMs: 12, output: { answer: 2 } };
       },
     } as never,
@@ -67,6 +68,20 @@ test("trusted worker pins encrypted revisions and runs only through the agent bo
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("trusted TypeScript workers compile one exported handler before it reaches the Agent", async () => {
+  const { directory, store, context, calls } = fixture();
+  try {
+    const typeScript = Buffer.from("export default async (input: { value: number }): Promise<{ answer: number }> => ({ answer: input.value + 1 })").toString("base64url");
+    const worker = await execute(context, "workers", "create", { name: "typed", trusted: true, language: "typescript", code: typeScript }) as { id: string; revisionId: string };
+    await execute(context, "workers", "run", { workerId: worker.id, input: { value: 1 } });
+    const supplied = String(calls.find((call) => call.action === "run")?.code);
+    const compiled = Buffer.from(supplied, "base64url").toString("utf8");
+    assert.match(compiled, /async \(input\)\s*=>/);
+    assert.equal(compiled.includes("Promise<"), false);
+    await assert.rejects(() => execute(context, "workers", "create", { name: "imports", trusted: true, language: "typescript", code: Buffer.from("import value from 'package'; export default async () => value").toString("base64url") }), /may not import/);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("runtime idempotency is scoped and rejects a different payload in the same execution", async () => {
   const { directory, store, context } = fixture();
   try {
@@ -77,6 +92,22 @@ test("runtime idempotency is scoped and rejects a different payload in the same 
     await assert.rejects(() => execute(context, "workers", "run", { workerId: item.id, input: { value: 2 }, idempotencyKey: "same" }), /conflicts/);
     const another = await execute({ ...context, groupId: crypto.randomUUID() }, "workers", "list", {});
     assert.deepEqual(another, []);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("runtime persists Agent measurements without treating missing metrics as zero", async () => {
+  const { directory, store, context } = fixture();
+  try {
+    (context.agent as { platform: (domain: string, action: string, input: Record<string, unknown>) => Promise<unknown> }).platform = async () => ({ status: "succeeded", durationMs: 8, output: { answer: 2 }, metrics: { cpuTimeMs: 3, memoryBytes: 128, networkBytes: 0 } });
+    const worker = await execute(context, "workers", "create", { name: "metered", trusted: true, code: source }) as { id: string };
+    const run = await execute(context, "workers", "run", { workerId: worker.id }) as { id: string };
+    const persisted = store.db.prepare("SELECT cpu_time_ms,memory_bytes,network_bytes FROM runtime_runs WHERE id = ?").get(run.id) as { cpu_time_ms: number; memory_bytes: number; network_bytes: number };
+    assert.deepEqual({ ...persisted }, { cpu_time_ms: 3, memory_bytes: 128, network_bytes: 0 });
+    (context.agent as { platform: (domain: string, action: string, input: Record<string, unknown>) => Promise<unknown> }).platform = async () => ({ status: "succeeded", durationMs: 8, output: { answer: 2 } });
+    const unavailable = await execute(context, "workers", "create", { name: "unmetered", trusted: true, code: source }) as { id: string };
+    const unmetered = await execute(context, "workers", "run", { workerId: unavailable.id }) as { id: string };
+    const absent = store.db.prepare("SELECT cpu_time_ms FROM runtime_runs WHERE id = ?").get(unmetered.id) as { cpu_time_ms: number | null };
+    assert.equal(absent.cpu_time_ms, null);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -211,6 +242,22 @@ test("an owner can run a bounded trusted sandbox command from session files", as
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("a trusted sandbox HTTP preview captures one localhost response onto the cookie-free site origin", async () => {
+  const { directory, store, context, calls } = fixture();
+  try {
+    const worker = await execute(context, "workers", "create", { name: "http-previewer", trusted: true, code: source }) as { id: string };
+    const session = await execute(context, "sessions", "create", { name: "http-preview", workerId: worker.id }) as { id: string };
+    await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "write", path: "server.mjs", content: "// trusted server" });
+    const preview = await execute(context, "sessions", "httpPreview", { sessionId: session.id, command: ["node", "server.mjs"], port: 3_000, path: "/" }) as { urlPath: string; runId: string; bytes: number };
+    assert.equal(preview.bytes, 26);
+    assert.equal(siteAsset(store, preview.urlPath.split("/")[2]!, "index.html")?.body.toString("utf8"), "<main>local preview</main>");
+    const call = calls.find((entry) => entry.action === "sandbox-preview"); assert.ok(call); assert.equal(call?.trusted, true); assert.equal(call?.port, 3_000); assert.equal(call?.path, "/");
+    await assert.rejects(() => execute({ ...context, owner: false }, "sessions", "httpPreview", { sessionId: session.id, command: ["node", "server.mjs"], port: 3_000 }), /owner/);
+    const noWorker = await execute(context, "sessions", "create", { name: "no-http-worker" }) as { id: string };
+    await assert.rejects(() => execute(context, "sessions", "httpPreview", { sessionId: noWorker.id, command: ["node", "server.mjs"], port: 3_000 }), /trusted session worker/);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("runtime expiry removes availability and tick only asks the agent to collect this instance", async () => {
   const { directory, store, context, calls } = fixture();
   try {
@@ -222,13 +269,17 @@ test("runtime expiry removes availability and tick only asks the agent to collec
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("a session preview is a real isolated static site and snapshots restore only code and files", async () => {
+test("a session preview is a real isolated static site and snapshots restore runtime declarations without grants", async () => {
   const { directory, store, context } = fixture();
   try {
+    installDataPlane(store);
     const worker = await execute(context, "workers", "create", { name: "previewer", trusted: true, code: source, expiresInSeconds: 60 }) as { id: string };
     const session = await execute(context, "sessions", "create", { name: "preview", workerId: worker.id, expiresInSeconds: 60 }) as { id: string };
     await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "write", path: "index.html", content: "<h1>preview</h1>" });
     await execute(context, "sessions", "files", { sessionId: session.id, fileAction: "write", path: "image.png", contentBase64: sandboxPng.toString("base64url") });
+    const database = await dataExecute(context, "databases", "create", { name: "runtime-state" }) as { id: string };
+    await execute(context, "functions", "create", { name: "preview-function", workerId: worker.id });
+    await execute(context, "bindings", "create", { name: "read-state", workerId: worker.id, targetResourceId: database.id, targetDomain: "databases", targetAction: "getRow" });
     const preview = await execute(context, "sessions", "preview", { sessionId: session.id }) as { urlPath: string };
     const publicId = preview.urlPath.split("/")[2]!;
     assert.equal(siteAsset(store, publicId, "index.html")?.body.toString("utf8"), "<h1>preview</h1>");
@@ -236,15 +287,19 @@ test("a session preview is a real isolated static site and snapshots restore onl
     assert.deepEqual({ workers: snapshot.workers, sessions: snapshot.sessions }, { workers: 1, sessions: 1 });
     const targetGroupId = new Groups(store).create(context.environmentId, { name: "restored" }).id;
     const restored = await dataExecute(context, "snapshots", "restore", { snapshotId: snapshot.id, targetGroupId }) as { workers: number; sessions: number };
-    assert.deepEqual(restored, { snapshotId: snapshot.id, targetGroupId, resources: 0, workers: 1, sessions: 1 });
+    assert.deepEqual(restored, { snapshotId: snapshot.id, targetGroupId, resources: 1, workers: 1, sessions: 1 });
     const target = { ...context, groupId: targetGroupId };
     const workers = await execute(target, "workers", "list", {}) as Array<{ id: string }>;
     const sessions = await execute(target, "sessions", "list", {}) as Array<{ id: string }>;
     assert.equal(workers.length, 1); assert.equal(sessions.length, 1);
+    assert.equal((await execute(target, "functions", "list", {}) as Array<{ name: string }>)[0]?.name, "preview-function");
+    const restoredBinding = (await execute(target, "bindings", "list", {}) as Array<{ name: string; targetResourceId: string }>)[0]!;
+    assert.equal(restoredBinding.name, "read-state");
+    assert.notEqual(restoredBinding.targetResourceId, database.id);
     assert.deepEqual(await execute(target, "sessions", "files", { sessionId: sessions[0]!.id, fileAction: "read", path: "index.html" }), { path: "index.html", content: "<h1>preview</h1>", bytes: 16, revision: 1 });
     assert.deepEqual(await execute(target, "sessions", "files", { sessionId: sessions[0]!.id, fileAction: "read", path: "image.png" }), { path: "image.png", contentBase64: sandboxPng.toString("base64url"), bytes: sandboxPng.length, revision: 1 });
     const memberKinds = store.db.prepare("SELECT resource_kind FROM platform_group_members WHERE group_id = ? ORDER BY resource_kind").all(targetGroupId) as Array<{ resource_kind: string }>;
-    assert.deepEqual(memberKinds.map((member) => member.resource_kind), ["sessions", "workers"]);
+    assert.deepEqual(memberKinds.map((member) => member.resource_kind), ["databases", "sessions", "workers"]);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

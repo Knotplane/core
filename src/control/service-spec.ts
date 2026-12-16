@@ -11,10 +11,12 @@ const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+
 const preDeployMaximumArguments = 64;
 const preDeployMaximumArgumentLength = 1_024;
 const preDeployMaximumTotalLength = 8_192;
+const volumeNamePattern = /^[a-z][a-z0-9-]{0,62}$/;
+const mountPathPattern = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
 
 export function serviceSpec(body: Record<string, unknown>, logicalBindings = false): ServiceSpec | null {
   const kind = body.kind === undefined ? "bot" : body.kind;
-  if (kind !== "web" && kind !== "bot") return null;
+  if (kind !== "web" && kind !== "bot" && kind !== "job") return null;
   let image: string | undefined;
   if (body.image !== undefined) {
     try { image = validateP0ImageReference(body.image); } catch { return null; }
@@ -32,7 +34,7 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   const port = body.port === undefined ? undefined : body.port;
   if (port !== undefined && (!Number.isInteger(port) || (port as number) < 1 || (port as number) > 65_535)) return null;
   if (kind === "web" && port === undefined) return null;
-  if (kind === "bot" && (port !== undefined || body.domains !== undefined)) return null;
+  if ((kind === "bot" || kind === "job") && (port !== undefined || body.domains !== undefined)) return null;
   const domains = body.domains === undefined ? [] : Array.isArray(body.domains) ? body.domains : null;
   if (!domains || domains.length > 20) return null;
   const validatedDomains = domains.map((domain) => typeof domain === "string" ? domain.toLowerCase() : "");
@@ -42,7 +44,7 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   const links = body.links === undefined ? undefined : objectOfStrings(body.links, 100, 63);
   const rpc = body.rpc === undefined ? undefined : rpcContract(body.rpc, kind, port as number | undefined);
   const configuredRpcBindings = body.rpcBindings === undefined ? undefined : rpcBindings(body.rpcBindings);
-  if (!variables || !bindings || links === null || (body.rpc !== undefined && !rpc) || (body.rpcBindings !== undefined && !configuredRpcBindings) ||
+  if (!variables || !bindings || links === null || (kind === "job" && (body.rpc !== undefined || body.rpcBindings !== undefined || links !== undefined)) || (body.rpc !== undefined && !rpc) || (body.rpcBindings !== undefined && !configuredRpcBindings) ||
     ["KNOTPLANE_BINDINGS", "KNOTPLANE_RPC"].some((name) => name in variables || name in bindings || Boolean(links && name in links) || Boolean(configuredRpcBindings && name in configuredRpcBindings)) ||
     Object.keys(bindings).some((name) => name in variables || Boolean(links && name in links) || Boolean(configuredRpcBindings && name in configuredRpcBindings)) ||
     Object.keys(links ?? {}).some((name) => name in variables || Boolean(configuredRpcBindings && name in configuredRpcBindings))) return null;
@@ -51,6 +53,11 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   if (links && Object.values(links).some((service) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(service))) return null;
   const preDeploy = preDeployCommand(body.preDeploy);
   if (preDeploy === null) return null;
+  const command = body.command === undefined ? undefined : preDeployCommand(body.command);
+  if (command === null || (kind === "job" && (!command || preDeploy !== undefined)) || (kind !== "job" && command !== undefined)) return null;
+  const volumes = serviceVolumes(body.volumes);
+  if (volumes === null) return null;
+  const normalizedVolumes = volumes ?? [];
   const limitsValue = body.limits === undefined ? {} : body.limits;
   if (!limitsValue || typeof limitsValue !== "object" || Array.isArray(limitsValue)) return null;
   const limitsInput = limitsValue as Record<string, unknown>;
@@ -61,7 +68,26 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   if (typeof limitsInput.cpu === "number") limits.cpu = limitsInput.cpu;
   if (typeof limitsInput.memoryMB === "number") limits.memoryMB = limitsInput.memoryMB;
   if (typeof limitsInput.pids === "number") limits.pids = limitsInput.pids;
-  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, variables, bindings, ...(links === undefined ? {} : { links }), ...(preDeploy === undefined ? {} : { preDeploy }), ...(rpc ? { rpc } : {}), ...(configuredRpcBindings ? { rpcBindings: configuredRpcBindings } : {}), limits };
+  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, variables, bindings, ...(links === undefined ? {} : { links }), ...(preDeploy === undefined ? {} : { preDeploy }), ...(command ? { command } : {}), ...(rpc ? { rpc } : {}), ...(configuredRpcBindings ? { rpcBindings: configuredRpcBindings } : {}), ...(normalizedVolumes.length ? { volumes: normalizedVolumes } : {}), limits };
+}
+
+/** Host paths and anonymous volumes are excluded so the Agent owns lifecycle. */
+export function serviceVolumes(value: unknown): ServiceSpec["volumes"] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 16) return null;
+  const output: NonNullable<ServiceSpec["volumes"]> = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const input = item as Record<string, unknown>;
+    if (typeof input.name !== "string" || !volumeNamePattern.test(input.name) ||
+      typeof input.mountPath !== "string" || !mountPathPattern.test(input.mountPath) ||
+      input.mountPath === "/" || input.mountPath.includes("//") ||
+      (input.readOnly !== undefined && typeof input.readOnly !== "boolean")) return null;
+    output.push({ name: input.name, mountPath: input.mountPath, ...(input.readOnly ? { readOnly: true } : {}) });
+  }
+  if (new Set(output.map((item) => item.name)).size !== output.length ||
+    new Set(output.map((item) => item.mountPath)).size !== output.length) return null;
+  return output;
 }
 
 /** Validates an argv declaration without permitting a shell expression. */

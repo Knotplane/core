@@ -14,6 +14,7 @@ import type {
   RpcConfig,
   Service,
   ServiceDraft,
+  ServiceVolume,
 } from "./inspector/types";
 
 export type {
@@ -98,6 +99,30 @@ function message(error: unknown, fallback = "操作を完了できませんで�
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+function validatedVolumes(volumes: ServiceVolume[]) {
+  if (volumes.length > 16) throw new Error("Volumeは16個まで追加できます。");
+  const names = new Set<string>();
+  const paths = new Set<string>();
+  return volumes.map((volume, index) => {
+    const name = volume.name.trim();
+    const mountPath = volume.mountPath.trim();
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(name))
+      throw new Error(`Volume ${index + 1} の名前は小文字の英数字とハイフンで入力してください。`);
+    if (
+      !mountPath.startsWith("/") ||
+      mountPath === "/" ||
+      mountPath.includes("//") ||
+      mountPath.split("/").includes("..")
+    )
+      throw new Error(`Volume ${index + 1} のMount pathは / 以外の安全な絶対パスで入力してください。`);
+    if (names.has(name)) throw new Error(`Volume名 ${name} が重複しています。`);
+    if (paths.has(mountPath)) throw new Error(`Mount path ${mountPath} が重複しています。`);
+    names.add(name);
+    paths.add(mountPath);
+    return { name, mountPath, ...(volume.readOnly ? { readOnly: true } : {}) };
+  });
+}
+
 function protectedEnvironment(environment: Environment | null) {
   return Boolean(
     environment?.protected || environment?.name === "production" || environment?.name === "prod",
@@ -105,11 +130,22 @@ function protectedEnvironment(environment: Environment | null) {
 }
 
 function resourceLabel(type: string) {
-  return type === "postgresql" ? "PostgreSQL" : type === "valkey" ? "Redis互換（Valkey）" : type;
+  return type === "postgresql"
+    ? "PostgreSQL"
+    : type === "mysql"
+      ? "MySQL"
+      : type === "mariadb"
+        ? "MariaDB"
+        : type === "valkey"
+          ? "Redis互換（Valkey）"
+          : type;
 }
 
 function rpcCapable(service: Service) {
   return service.kind === "web" || service.kind === "bot";
+}
+function serviceStateLabel(service: Service) {
+  return service.kind === "job" && service.state === "stopped" ? "完了" : service.state;
 }
 function versions(service: Service) {
   return Object.entries(service.rpc?.versions ?? {}).filter(
@@ -164,6 +200,8 @@ function logicalService(service: Service, data: DashboardState, draft: ServiceDr
     ...(service.rpc ? { rpc: service.rpc } : {}),
     ...(Object.keys(draft.rpcBindings).length ? { rpcBindings: draft.rpcBindings } : {}),
     ...(service.preDeploy ? { preDeploy: service.preDeploy } : {}),
+    ...(service.command ? { command: service.command } : {}),
+    ...(service.volumes ? { volumes: service.volumes } : {}),
   };
 }
 
@@ -1093,7 +1131,7 @@ function InspectorView({
   initialTab,
   initialRpcAlias,
 }: RichInspectorProps) {
-  const [tab, setTab] = useState<"overview" | "network" | "rpc" | "git" | "logs">(initialTab ?? "overview");
+  const [tab, setTab] = useState<"overview" | "network" | "rpc" | "git" | "logs" | "console">(initialTab ?? "overview");
   useEffect(() => setTab(initialTab ?? "overview"), [selected?.id, initialTab]);
   if (!selected || !environment) return null;
   const service = data.services.find((item) => item.id === selected.id);
@@ -1199,7 +1237,7 @@ function InspectorView({
         <h2>{service.name}</h2>
         <p className="type-pill">
           <span className={`node-state ${service.state}`} />
-          {service.kind} · {service.state}
+          {service.kind} · {serviceStateLabel(service)}
         </p>
         <div className="inspector-tabs">
           <button
@@ -1236,6 +1274,16 @@ function InspectorView({
           >
             Git
           </button>
+          {(service.kind === "web" || service.kind === "bot") && (
+            <button
+              type="button"
+              data-inspector-tab="console"
+              className={tab === "console" ? "active" : ""}
+              onClick={() => setTab("console")}
+            >
+              Console
+            </button>
+          )}
         </div>
         {tab === "overview" && (
           <div className="inspector-tab">
@@ -1244,6 +1292,12 @@ function InspectorView({
               <dd>{service.git?.url ?? service.image ?? "未設定"}</dd>
               <dt>環境変数</dt>
               <dd>{service.variableNames?.length ? service.variableNames.join(" · ") : "なし"}</dd>
+              {service.kind === "job" ? (
+                <>
+                  <dt>実行コマンド</dt>
+                  <dd>{service.command?.length ? service.command.join(" ") : "未設定"}</dd>
+                </>
+              ) : null}
               {service.domains?.length ? (
                 <>
                   <dt>公開URL</dt>
@@ -1283,37 +1337,41 @@ function InspectorView({
                 ログ
               </button>
             </div>
-            <div className="service-operations">
-              <button
-                type="button"
-                id="service-toggle"
-                className="tiny"
-                onClick={() => void run(service.desired === "running" ? "stop" : "start")}
-              >
-                {service.desired === "running" ? "停止" : "起動"}
-              </button>
-              <button type="button" id="service-restart" className="tiny" onClick={() => void run("restart")}>
-                再起動
-              </button>
-              {!protectedEnvironment(environment) && (
+            {service.kind === "job" ? (
+              <p className="webhook-note">Jobは一度だけ実行します。再実行するには設定を変更して新しいRevisionを作成してください。</p>
+            ) : (
+              <div className="service-operations">
                 <button
                   type="button"
-                  id="service-redeploy"
+                  id="service-toggle"
                   className="tiny"
-                  onClick={() => void run("redeploy")}
+                  onClick={() => void run(service.desired === "running" ? "stop" : "start")}
                 >
-                  再デプロイ
+                  {service.desired === "running" ? "停止" : "起動"}
                 </button>
-              )}
-              <button
-                type="button"
-                id="service-rollback"
-                className="tiny"
-                onClick={() => void run("rollback")}
-              >
-                ロールバック
-              </button>
-            </div>
+                <button type="button" id="service-restart" className="tiny" onClick={() => void run("restart")}>
+                  再起動
+                </button>
+                {!protectedEnvironment(environment) && (
+                  <button
+                    type="button"
+                    id="service-redeploy"
+                    className="tiny"
+                    onClick={() => void run("redeploy")}
+                  >
+                    再デプロイ
+                  </button>
+                )}
+                <button
+                  type="button"
+                  id="service-rollback"
+                  className="tiny"
+                  onClick={() => void run("rollback")}
+                >
+                  ロールバック
+                </button>
+              </div>
+            )}
             <h3>Bindings</h3>
             <div className="binding-summary">
               {resources.map(([alias, item]) => (
@@ -1401,9 +1459,60 @@ function InspectorView({
             />
           </div>
         )}
+        {tab === "console" && (service.kind === "web" || service.kind === "bot") && <ServiceConsole service={service} />}
         {tab === "logs" && <Logs service={service} />}
       </div>
     </aside>
+  );
+}
+
+function ServiceConsole({ service }: { service: Service }) {
+  const [command, setCommand] = useState('["pwd"]');
+  const [output, setOutput] = useState<"" | { exitCode: number; output: string; truncated?: boolean }>("");
+  const [error, setError] = useState("");
+  const [running, setRunning] = useState(false);
+  const execute = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setOutput("");
+    try {
+      const parsed: unknown = JSON.parse(command);
+      if (!Array.isArray(parsed) || !parsed.length || parsed.length > 64 || parsed.some((part) => typeof part !== "string" || !part || part.length > 1024))
+        throw new Error("コマンドは実行ファイルと引数の文字列配列で入力してください");
+      setRunning(true);
+      const result = await api<{ exitCode: number; output: string; truncated?: boolean }>(`/services/${service.id}/console`, {
+        method: "POST",
+        body: { command: parsed },
+      });
+      setOutput(result);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Consoleを実行できませんでした");
+    } finally {
+      setRunning(false);
+    }
+  };
+  return (
+    <div className="inspector-tab">
+      <p className="network-copy">実行中のWeb/Botだけで一回限りのコマンドを実行できます。環境変数などの機密情報を出力するコマンドは避けてください。</p>
+      <form className="service-console-form" onSubmit={execute}>
+        <label>
+          コマンド (argv)
+          <textarea value={command} rows={3} onChange={(event) => setCommand(event.target.value)} spellCheck={false} />
+        </label>
+        <button className="button soft" disabled={running}>{running ? "実行中…" : "実行"}</button>
+      </form>
+      {error ? <p className="service-console-error" role="alert">{error}</p> : null}
+      {output ? (
+        <section className="service-console-output" aria-live="polite">
+          <strong>exit {output.exitCode}{output.truncated ? " · 出力を省略しました" : ""}</strong>
+          <pre>{output.output || "（出力はありません）"}</pre>
+        </section>
+      ) : null}
+      <section className="service-console-tunnel">
+        <strong>ローカルトンネル</strong>
+        <p>トンネルはCLI専用です。短命の接続トークンをブラウザへ渡さず、CLIが表示するlocalhostのポートへ接続してください。</p>
+      </section>
+    </div>
   );
 }
 
@@ -1444,7 +1553,16 @@ export function ServiceEditorDialog({
 }: ServiceEditorProps) {
   const sourceFor = () => (service ? (service.git ? "git" : "image") : (initialSource ?? "image"));
   const [source, setSource] = useState<"git" | "image">(sourceFor);
+  const [serviceKind, setServiceKind] = useState<"web" | "bot" | "job">(
+    service?.kind === "job" ? "job" : service?.kind === "bot" ? "bot" : "web",
+  );
+  const [volumeRows, setVolumeRows] = useState<ServiceVolume[]>(() => service?.volumes ?? []);
   useEffect(() => setSource(sourceFor()), [service?.id, service?.git, initialSource]);
+  useEffect(
+    () => setServiceKind(service?.kind === "job" ? "job" : service?.kind === "bot" ? "bot" : "web"),
+    [service?.id, service?.kind],
+  );
+  useEffect(() => setVolumeRows(service?.volumes ?? []), [service?.id]);
   if (!open || !environment) return null;
   const defaultDraft = draft ?? {
     bindings: service?.bindings ?? {},
@@ -1456,8 +1574,9 @@ export function ServiceEditorDialog({
     const values = new FormData(event.currentTarget);
     try {
       const name = String(values.get("name") ?? "").trim();
-      const kind = String(values.get("kind") ?? "web");
+      const kind = serviceKind;
       const isWeb = kind === "web";
+      const isJob = kind === "job";
       if (isWeb && !privateDnsName(name))
         throw new Error("Webサービス名は小文字の英数字とハイフンで入力してください。");
       const gitInput = String(values.get("gitUrl") ?? "")
@@ -1480,7 +1599,9 @@ export function ServiceEditorDialog({
       const clearVariables = values.get("clearVariables") === "on";
       if (replaceVariables && clearVariables) throw new Error("変数の置換と削除を同時には選べません");
       const variables = replaceVariables ? parseVariables(variablesText) : clearVariables ? {} : undefined;
-      const preDeploy = parsePreDeploy(String(values.get("preDeploy") ?? ""), Boolean(service));
+      const preDeploy = isJob ? undefined : parsePreDeploy(String(values.get("preDeploy") ?? ""), Boolean(service));
+      const command = isJob ? parseJobCommand(String(values.get("command") ?? "")) : undefined;
+      const volumes = volumeRows.length ? validatedVolumes(volumeRows) : service ? [] : undefined;
       const spec = {
         name,
         kind,
@@ -1495,12 +1616,15 @@ export function ServiceEditorDialog({
           : {}),
         ...(git ? { git } : { image: String(values.get("image") ?? "") }),
         bindings: defaultDraft.bindings,
-        links: defaultDraft.links,
-        ...(service?.rpc ? { rpc: service.rpc } : {}),
-        ...(Object.keys(defaultDraft.rpcBindings).length ? { rpcBindings: defaultDraft.rpcBindings } : {}),
+        ...(!isJob ? {
+          links: defaultDraft.links,
+          ...(service?.rpc ? { rpc: service.rpc } : {}),
+          ...(Object.keys(defaultDraft.rpcBindings).length ? { rpcBindings: defaultDraft.rpcBindings } : {}),
+        } : {}),
         limits: compact({ cpu: numeric(values.get("cpu")), memoryMB: numeric(values.get("memoryMB")) }),
         ...(variables !== undefined ? { variables } : {}),
-        ...(preDeploy !== undefined ? { preDeploy } : {}),
+        ...(isJob ? { command } : preDeploy !== undefined ? { preDeploy } : {}),
+        ...(volumes !== undefined ? { volumes } : {}),
       };
       if (protectedEnvironment(environment)) {
         await api("/changes", {
@@ -1540,9 +1664,10 @@ export function ServiceEditorDialog({
       </label>
       <label>
         種類
-        <select name="kind" defaultValue={service?.kind ?? "web"}>
+        <select name="kind" value={serviceKind} onChange={(event) => setServiceKind(event.target.value as "web" | "bot" | "job")}>
           <option value="web">Web / API</option>
           <option value="bot">Bot / Worker</option>
+          <option value="job">Job（一回だけ実行）</option>
         </select>
       </label>
       {source === "git" ? (
@@ -1573,16 +1698,18 @@ export function ServiceEditorDialog({
           <input name="image" defaultValue={service?.image ?? ""} required />
         </label>
       )}
-      <div className="limit-grid">
-        <label>
-          Port
-          <input name="port" type="number" min="1" max="65535" defaultValue={service?.port ?? 3000} />
-        </label>
-        <label>
-          Domains
-          <input name="domains" defaultValue={service?.domains?.join(", ") ?? ""} />
-        </label>
-      </div>
+      {serviceKind === "web" ? (
+        <div className="limit-grid">
+          <label>
+            Port
+            <input name="port" type="number" min="1" max="65535" defaultValue={service?.port ?? 3000} />
+          </label>
+          <label>
+            Domains
+            <input name="domains" defaultValue={service?.domains?.join(", ") ?? ""} />
+          </label>
+        </div>
+      ) : null}
       <div className="limit-grid">
         <label>
           CPU
@@ -1610,15 +1737,73 @@ export function ServiceEditorDialog({
           このサービス固有の変数をすべて削除する
         </label>
       )}
-      <label>
-        Pre-deploy command
-        <textarea
-          name="preDeploy"
-          rows={2}
-          defaultValue={service?.preDeploy?.length ? JSON.stringify(service.preDeploy) : ""}
-          placeholder='["npm", "run", "migrate"]'
-        />
-      </label>
+      {serviceKind === "job" ? (
+        <label>
+          実行コマンド
+          <textarea
+            name="command"
+            rows={2}
+            defaultValue={service?.command?.length ? JSON.stringify(service.command) : ""}
+            placeholder='["node", "scripts/cleanup.mjs"]'
+            required
+          />
+          <small>シェルでは実行しません。実行ファイルと引数を文字列配列で指定してください。</small>
+        </label>
+      ) : (
+        <label>
+          Pre-deploy command
+          <textarea
+            name="preDeploy"
+            rows={2}
+            defaultValue={service?.preDeploy?.length ? JSON.stringify(service.preDeploy) : ""}
+            placeholder='["npm", "run", "migrate"]'
+          />
+        </label>
+      )}
+      <section className="service-volumes" aria-label="永続Volume">
+        <div className="service-volumes-heading">
+          <div>
+            <strong>永続Volume</strong>
+            <small>サービス専用の名前付きVolumeです。再デプロイ後も保持されます。</small>
+          </div>
+          <button
+            type="button"
+            className="tiny"
+            onClick={() => setVolumeRows((current) => [...current, { name: "", mountPath: "/data" }])}
+          >
+            ＋ 追加
+          </button>
+        </div>
+        {volumeRows.length ? volumeRows.map((volume, index) => (
+          <div className="service-volume-row" key={`${index}-${volume.name}`}>
+            <label>
+              名前
+              <input
+                value={volume.name}
+                placeholder="uploads"
+                onChange={(event) => setVolumeRows((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, name: event.target.value } : item))}
+              />
+            </label>
+            <label>
+              Mount path
+              <input
+                value={volume.mountPath}
+                placeholder="/data/uploads"
+                onChange={(event) => setVolumeRows((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, mountPath: event.target.value } : item))}
+              />
+            </label>
+            <label className="check service-volume-readonly">
+              <input
+                type="checkbox"
+                checked={Boolean(volume.readOnly)}
+                onChange={(event) => setVolumeRows((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, readOnly: event.target.checked } : item))}
+              />
+              読取専用
+            </label>
+            <button type="button" className="tiny danger" aria-label={`${volume.name || "Volume"}を削除`} onClick={() => setVolumeRows((current) => current.filter((_, itemIndex) => itemIndex !== index))}>削除</button>
+          </div>
+        )) : <p className="webhook-note">Volumeはありません。</p>}
+      </section>
       <button className="button primary">{service ? "再デプロイ" : "デプロイ"}</button>
     </form>
   );
@@ -1672,6 +1857,19 @@ function parsePreDeploy(value: string, editing: boolean) {
     throw new Error("Pre-deploy command は有効な文字列配列で入力してください");
   return parsed as string[];
 }
+function parseJobCommand(value: string) {
+  const raw = value.trim();
+  if (!raw) throw new Error("Jobの実行コマンドを入力してください");
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    !Array.isArray(parsed) ||
+    !parsed.length ||
+    parsed.length > 64 ||
+    parsed.some((item) => typeof item !== "string" || !item || item.length > 1024 || /[\r\n\0]/.test(item))
+  )
+    throw new Error("Jobの実行コマンドは有効な文字列配列で入力してください");
+  return parsed as string[];
+}
 function numeric(value: FormDataEntryValue | null) {
   const parsed = Number(value);
   return value && Number.isFinite(parsed) ? parsed : undefined;
@@ -1719,6 +1917,8 @@ function asService(value: DashboardRecord): Service {
       value.limits && typeof value.limits === "object" ? (value.limits as Service["limits"]) : undefined,
     variableNames: list<string>(value.variableNames),
     preDeploy: list<string>(value.preDeploy),
+    command: list<string>(value.command),
+    volumes: list<ServiceVolume>(value.volumes),
   };
 }
 
