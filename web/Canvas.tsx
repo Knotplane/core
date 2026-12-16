@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { routeEdges } from "./edge-routing";
 
 type Item = {
   id: string;
@@ -23,6 +24,7 @@ type Item = {
   rpcBindings?: Record<string, { service?: string }>;
 };
 type Edge = { source: string; target: string; alias: string; type: "binding" | "link" | "rpc" };
+type RoutedEdge = { edge: Edge; key: string; route: ReturnType<typeof routeEdges>[number] };
 
 export type CanvasProps = {
   environmentId: string | null;
@@ -235,6 +237,10 @@ function serviceLabel(item: Item) {
   return item.kind || "Service";
 }
 
+const edgeKey = (edge: Edge) => `${edge.source}:${edge.target}:${edge.type}:${edge.alias}`;
+const edgeTypeLabel = (type: Edge["type"]) =>
+  type === "rpc" ? "RPC" : type === "binding" ? "Binding" : "Private link";
+
 export function Canvas(props: CanvasProps) {
   const root = useRef<HTMLDivElement>(null);
   const [positions, setPositions] = useState<Map<string, Point>>(new Map());
@@ -244,6 +250,8 @@ export function Canvas(props: CanvasProps) {
   const [mode, setMode] = useState<"desktop" | "mobile">("desktop");
   const [connecting, setConnecting] = useState<{ sourceId: string; pointer: Point } | null>(null);
   const [panning, setPanning] = useState(false);
+  const [activeEdgeKey, setActiveEdgeKey] = useState<string | null>(null);
+  const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   const drag = useRef<{
     id: string;
     start: Point;
@@ -258,6 +266,26 @@ export function Canvas(props: CanvasProps) {
   const ignoreClickUntil = useRef(0);
   const all = useMemo(() => [...props.services, ...props.resources], [props.services, props.resources]);
   const edges = useMemo(() => nodeEdges(props.services, props.resources), [props.services, props.resources]);
+  const itemById = useMemo(() => new Map(all.map((item) => [item.id, item])), [all]);
+  const routedEdges = useMemo<RoutedEdge[]>(() => {
+    const size = dimensions(mode);
+    const boxes = new Map(
+      all.map((item) => {
+        const point = positions.get(item.id) ?? { x: 0, y: 0 };
+        return [item.id, { ...point, ...size }] as const;
+      }),
+    );
+    return routeEdges(edges, boxes).map((route, index) => ({ edge: edges[index], key: edgeKey(edges[index]), route }));
+  }, [all, edges, mode, positions]);
+  const activeEdge = useMemo(
+    () => routedEdges.find((entry) => entry.key === activeEdgeKey) ?? null,
+    [activeEdgeKey, routedEdges],
+  );
+  const traceCandidateId = activeNodeId ?? props.selectedId ?? null;
+  const tracedNodeId =
+    activeEdge || !traceCandidateId || !edges.some((edge) => edge.source === traceCandidateId || edge.target === traceCandidateId)
+      ? null
+      : traceCandidateId;
 
   useEffect(() => {
     positionsRef.current = positions;
@@ -296,12 +324,18 @@ export function Canvas(props: CanvasProps) {
   }, [props.resources, props.services]);
 
   useEffect(() => {
-    const sync = () => setMode((root.current?.clientWidth ?? innerWidth) <= 680 ? "mobile" : "desktop");
+    const canvas = root.current;
+    if (!canvas) return;
+    const sync = () => setMode((canvas.clientWidth || innerWidth) <= 680 ? "mobile" : "desktop");
     sync();
     const observer = new ResizeObserver(sync);
-    if (root.current) observer.observe(root.current);
-    return () => observer.disconnect();
-  }, []);
+    observer.observe(canvas);
+    window.addEventListener("resize", sync);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", sync);
+    };
+  }, [all.length]);
   useEffect(() => {
     if (!props.environmentId) {
       setPositions(new Map());
@@ -579,7 +613,7 @@ export function Canvas(props: CanvasProps) {
 
   if (!all.length)
     return (
-      <div ref={root} className="graph-canvas knotplane-canvas">
+      <div ref={root} className={"graph-canvas knotplane-canvas kp-mode-" + mode}>
         <div className="kp-canvas-empty">
           <strong>最初のサービスを置く</strong>
           <span>サービス、データベース、キャッシュを同じネットワークに追加できます。</span>
@@ -609,57 +643,13 @@ export function Canvas(props: CanvasProps) {
   const publicServices = props.services.filter((service) => service.domains?.length);
   const publicGroup = publicServices.length > 1 ? groupBounds(publicServices, positions, mode) : null;
   const dataGroup = groupBounds(props.resources, positions, mode);
-  const edgeRoute = (edge: Edge, index: number) => {
-    const source = bounds(edge.source);
-    const target = bounds(edge.target);
-    const verticalStack = Math.abs(source.x - target.x) < 24;
-    const sourceIsLeft = source.x <= target.x;
-    const x1 = verticalStack
-      ? source.x + source.width / 2
-      : sourceIsLeft
-        ? source.x + source.width
-        : source.x;
-    const y1 = verticalStack
-      ? source.y <= target.y
-        ? source.y + source.height
-        : source.y
-      : source.y + source.height / 2;
-    const x2 = verticalStack
-      ? target.x + target.width / 2
-      : sourceIsLeft
-        ? target.x
-        : target.x + target.width;
-    const y2 = verticalStack
-      ? source.y <= target.y
-        ? target.y
-        : target.y + target.height
-      : target.y + target.height / 2;
-    const laneOffset = 18 + (index % 3) * 7;
-    const midX = verticalStack
-      ? x1 + laneOffset
-      : sourceIsLeft
-        ? target.x - laneOffset
-        : target.x + target.width + laneOffset;
-    const midY = verticalStack ? (y1 + y2) / 2 : y1 + (y2 >= y1 ? laneOffset : -laneOffset);
-    return {
-      x1,
-      y1,
-      x2,
-      y2,
-      verticalStack,
-      labelX: verticalStack ? midX : (x1 + x2) / 2,
-      labelY: (y1 + y2) / 2 - (Math.abs(y2 - y1) < 18 ? 11 : 0),
-      d: verticalStack
-        ? "M " + x1 + " " + y1 + " V " + midY + " H " + x2 + " V " + y2
-        : "M " + x1 + " " + y1 + " H " + midX + " V " + y2 + " H " + x2,
-    };
-  };
 
   return (
     <div
       ref={root}
       className={
-        "graph-canvas knotplane-canvas" +
+        "graph-canvas knotplane-canvas kp-mode-" +
+        mode +
         (connecting ? " is-connecting" : "") +
         (panning ? " is-panning" : "")
       }
@@ -742,10 +732,26 @@ export function Canvas(props: CanvasProps) {
           )}
         </div>
         <svg id="graph-lines" role="group" aria-label="サービス間の接続" className="kp-canvas-lines">
-          {edges.map((edge, index) => {
-            const route = edgeRoute(edge, index);
+          {routedEdges.map(({ edge, key, route }) => {
+            const highlighted = activeEdgeKey === key || (!activeEdge && tracedNodeId !== null && (edge.source === tracedNodeId || edge.target === tracedNodeId));
+            const dimmed = Boolean(activeEdgeKey || tracedNodeId) && !highlighted;
+            const source = itemById.get(edge.source)?.name ?? edge.source;
+            const target = itemById.get(edge.target)?.name ?? edge.target;
             return (
-              <g key={`${edge.source}-${edge.target}-${edge.alias}`}>
+              <g
+                key={key}
+                className={"kp-connection-group" + (highlighted ? " is-highlighted" : "") + (dimmed ? " is-dimmed" : "")}
+                data-source={edge.source}
+                data-target={edge.target}
+                onPointerEnter={() => setActiveEdgeKey(key)}
+                onPointerLeave={() => setActiveEdgeKey((current) => (current === key ? null : current))}
+                onFocusCapture={() => setActiveEdgeKey(key)}
+                onBlurCapture={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget))
+                    setActiveEdgeKey((current) => (current === key ? null : current));
+                }}
+              >
+                <path d={route.d} className="kp-connection-underlay" aria-hidden="true" />
                 <path
                   d={route.d}
                   className={
@@ -771,26 +777,13 @@ export function Canvas(props: CanvasProps) {
                   className="kp-connection-hit"
                   tabIndex={0}
                   role="button"
-                  aria-label={`${edge.alias || "サービス"} の接続を編集`}
+                  aria-label={`${source} と ${target} の ${edgeTypeLabel(edge.type)} ${edge.alias || "接続"}を編集`}
                   onClick={() => props.onEdge(edge.source, edge.target, edge)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" || event.key === " ")
                       props.onEdge(edge.source, edge.target, edge);
                   }}
                 />
-                <text
-                  x={route.labelX}
-                  y={route.labelY}
-                  textAnchor="middle"
-                  className={
-                    "kp-connection-label kp-" +
-                    edge.type +
-                    "-label" +
-                    (route.verticalStack || String(edge.alias).length > 10 ? " kp-label-long" : "")
-                  }
-                >
-                  {edge.alias}
-                </text>
               </g>
             );
           })}
@@ -829,6 +822,13 @@ export function Canvas(props: CanvasProps) {
             const resource = props.resources.some((candidate) => candidate.id === item.id);
             const position = positions.get(item.id) ?? { x: 0, y: 0 };
             const selected = props.selectedId === item.id;
+            const directlyConnected = activeEdge
+              ? activeEdge.edge.source === item.id || activeEdge.edge.target === item.id
+              : tracedNodeId !== null && edges.some((edge) =>
+                    (edge.source === item.id && edge.target === tracedNodeId) ||
+                    (edge.target === item.id && edge.source === tracedNodeId),
+                  );
+            const dimmed = Boolean(activeEdge || tracedNodeId) && !directlyConnected && item.id !== tracedNodeId;
             const nodeClass = [
               "node",
               "kp-node",
@@ -837,6 +837,9 @@ export function Canvas(props: CanvasProps) {
               item.git ? "source-github" : "",
               "state-" + String(item.state ?? "unknown").toLowerCase(),
               selected ? "selected" : "",
+              directlyConnected ? "is-connected" : "",
+              item.id === tracedNodeId ? "is-traced" : "",
+              dimmed ? "is-dimmed" : "",
               props.connectFromId && props.connectFromId !== item.id ? "connection-target" : "",
               props.draftedIds?.includes(item.id) ? "kp-drafted" : "",
             ]
@@ -849,6 +852,13 @@ export function Canvas(props: CanvasProps) {
                 data-id={item.id}
                 className={nodeClass}
                 style={{ left: position.x, top: position.y }}
+                onPointerEnter={() => setActiveNodeId(item.id)}
+                onPointerLeave={() => setActiveNodeId((current) => (current === item.id ? null : current))}
+                onFocus={() => setActiveNodeId(item.id)}
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget))
+                    setActiveNodeId((current) => (current === item.id ? null : current));
+                }}
                 onPointerDown={(event) => {
                   if (event.button !== 0 || (event.target as HTMLElement).closest(".kp-handle")) return;
                   event.stopPropagation();
@@ -927,6 +937,17 @@ export function Canvas(props: CanvasProps) {
           })}
         </div>
       </div>
+      {activeEdge && (
+        <div className="kp-edge-details" aria-live="polite">
+          <span className="kp-edge-kind">{edgeTypeLabel(activeEdge.edge.type)}</span>
+          <span className="kp-edge-alias">{activeEdge.edge.alias || "接続"}</span>
+          <span className="kp-edge-route">
+            <span>{itemById.get(activeEdge.edge.source)?.name ?? activeEdge.edge.source}</span>
+            <i aria-hidden="true">·</i>
+            <span>{itemById.get(activeEdge.edge.target)?.name ?? activeEdge.edge.target}</span>
+          </span>
+        </div>
+      )}
       <div className="kp-canvas-controls">
         <button type="button" aria-label="縮小" title="縮小" onClick={() => zoomBy(0.84)}>
           −

@@ -657,7 +657,14 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
     document.body.classList.toggle("has-activity-panel", activityOpen);
     return () => document.body.classList.remove("has-activity-panel");
   }, [activityOpen]);
-  const closeModal = () => setModal(null);
+  const clearBindingSelection = () => {
+    setConnectFrom(null);
+    setBindingTarget(null);
+  };
+  const closeModal = () => {
+    setModal(null);
+    clearBindingSelection();
+  };
   const create = () => {
     setEditingService(undefined);
     setModal(project ? (environment ? "create" : "environment") : "project");
@@ -679,14 +686,15 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
         activity.closeAlerts(true);
         return;
       }
-      if (connectFrom) {
-        setConnectFrom(null);
-        setBindingTarget(null);
-        setSelected(null);
-        toast("Bindingの選択を取り消しました");
+      if (modal) {
+        closeModal();
         return;
       }
-      if (modal) closeModal();
+      if (connectFrom) {
+        clearBindingSelection();
+        setSelected(null);
+        toast("Bindingの選択を取り消しました");
+      }
     };
     document.addEventListener("keydown", keydown);
     return () => document.removeEventListener("keydown", keydown);
@@ -1344,11 +1352,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
               resources={resources}
               drafts={drafts}
               onDrafts={setDrafts}
-              close={() => {
-                setConnectFrom(null);
-                setBindingTarget(null);
-                closeModal();
-              }}
+              close={closeModal}
               toast={toast}
             />
           )}

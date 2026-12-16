@@ -148,6 +148,155 @@ async function expectReachable(page, selector, label) {
   assert.ok(result.reachable, `${label} is clipped or covered: ${JSON.stringify(result.box)}`);
 }
 
+function quoteRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+async function verifyConnectionTrace(page, outputDirectory) {
+  const groups = page.locator("#graph-lines g[data-source][data-target]");
+  assert.equal(await groups.count(), 7, "fixture must render seven distinct connections");
+  assert.equal(await page.locator(".kp-connection").count(), 7, "connections must be drawn without arrow overlays");
+  assert.equal(await page.locator(".kp-connection-marker, .kp-connection-arrow").count(), 0, "canvas connections must not add directional arrows");
+
+  const first = groups.first();
+  const { source, target } = await first.evaluate((element) => ({ source: element.dataset.source, target: element.dataset.target }));
+  assert.ok(source && target, "connection endpoints must be exposed for keyboard and screen-reader inspection");
+  const sourceNode = page.locator(`.kp-node[data-id="${source}"]`);
+  const targetNode = page.locator(`.kp-node[data-id="${target}"]`);
+  const sourceName = (await sourceNode.locator("strong").innerText()).trim();
+  const targetName = (await targetNode.locator("strong").innerText()).trim();
+
+  await sourceNode.hover();
+  await expectVisible(page, `.kp-node[data-id="${source}"].is-traced`, "traced source node after hover");
+  await expectVisible(page, `.kp-node[data-id="${target}"].is-connected`, "connected target node after hover");
+  assert.ok(
+    await first.locator(".is-highlighted").count() || await first.getAttribute("class").then((value) => value?.includes("is-highlighted")),
+    "hovering a node must highlight its connection",
+  );
+  assert.ok(
+    await page.locator("#graph-lines g.is-dimmed").count() > 0,
+    "hovering a node must dim unrelated connections",
+  );
+  if (outputDirectory) {
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-trace.png"), animations: "disabled" });
+  }
+
+  const primaryNode = page.locator('.kp-node[data-id="resource-primary"]');
+  await primaryNode.hover();
+  await expectVisible(page, '.kp-node[data-id="resource-primary"].is-traced', "traced primary resource after hover");
+  assert.equal(await page.locator(".kp-node.is-connected").count(), 3, "primary resource must highlight its three connected services");
+  assert.equal(await page.locator("#graph-lines g.is-highlighted").count(), 3, "primary resource must highlight its three connections");
+  if (outputDirectory) {
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-primary-trace.png"), animations: "disabled" });
+  }
+
+  const hit = first.locator(".kp-connection-hit");
+  const hitPoint = await hit.evaluate((element) => {
+    const path = element;
+    const length = path.getTotalLength();
+    const point = path.getPointAtLength(length / 2);
+    const matrix = path.getScreenCTM();
+    if (!matrix) throw new Error("connection hit path has no screen transform");
+    const screenPoint = new DOMPoint(point.x, point.y).matrixTransform(matrix);
+    return { x: screenPoint.x, y: screenPoint.y };
+  });
+  await page.mouse.move(hitPoint.x, hitPoint.y);
+  await expectVisible(page, ".kp-edge-details", "connection details on hover");
+  const details = await page.locator(".kp-edge-details").innerText();
+  assert.match(details, new RegExp(quoteRegExp(sourceName)), "connection details must name the source node");
+  assert.match(details, new RegExp(quoteRegExp(targetName)), "connection details must name the target node");
+  assert.match(details, /binding|link|rpc|接続/i, "connection details must identify the connection");
+  if (outputDirectory) {
+    await page.screenshot({ path: resolve(outputDirectory, "appearance-edge.png"), animations: "disabled" });
+  }
+
+  await page.mouse.move(4, 4);
+  await page.locator(".kp-edge-details").waitFor({ state: "hidden", timeout: 2_000 });
+  await hit.focus();
+  await expectVisible(page, ".kp-edge-details", "connection details on keyboard focus");
+  await page.locator(".knotplane-canvas").focus();
+  await page.locator(".kp-edge-details").waitFor({ state: "hidden", timeout: 2_000 });
+
+  await page.mouse.move(hitPoint.x, hitPoint.y);
+  await page.mouse.click(hitPoint.x, hitPoint.y);
+  await expectVisible(page, "#modal-content", "connection editor after edge click");
+  assert.match(
+    await page.locator("#modal-content").innerText(),
+    new RegExp(quoteRegExp(sourceName)),
+    "connection editor must identify the source service",
+  );
+  await page.locator("#modal-close").click();
+  await page.locator("#modal-backdrop").waitFor({ state: "hidden", timeout: 2_000 });
+  assert.equal(
+    await page.locator(".kp-node.connection-target").count(),
+    0,
+    "closing an edge editor must clear its pending binding targets",
+  );
+  await targetNode.click();
+  await expectVisible(page, "#inspector", "inspector after closing an edge editor");
+  await page.locator("#close-inspector").click();
+
+  await page.mouse.move(hitPoint.x, hitPoint.y);
+  await page.mouse.click(hitPoint.x, hitPoint.y);
+  await expectVisible(page, "#modal-content", "connection editor before Escape");
+  await page.keyboard.press("Escape");
+  await page.locator("#modal-backdrop").waitFor({ state: "hidden", timeout: 2_000 });
+  assert.equal(
+    await page.locator(".kp-node.connection-target").count(),
+    0,
+    "Escape must clear a pending edge editor target",
+  );
+  await sourceNode.click();
+  await expectVisible(page, "#inspector", "inspector after dismissing an edge editor with Escape");
+  await page.locator("#close-inspector").click();
+}
+
+async function verifyConnectionEndpoints(page, label) {
+  await page.mouse.move(4, 4);
+  await page.locator(".knotplane-canvas").focus();
+  const failures = await page.evaluate(() => {
+    const canvasRect = document.querySelector(".knotplane-canvas")?.getBoundingClientRect();
+    const cards = new Map([...document.querySelectorAll(".kp-node[data-id]")].map((node) => [node.dataset.id, node.getBoundingClientRect()]));
+    const nearEdge = (point, rect) => {
+      if (!rect) return false;
+      const tolerance = 2;
+      const insideX = point.x >= rect.left + 8 && point.x <= rect.right - 8;
+      const insideY = point.y >= rect.top + 8 && point.y <= rect.bottom - 8;
+      return (insideX && (Math.abs(point.y - rect.top) <= tolerance || Math.abs(point.y - rect.bottom) <= tolerance)) ||
+        (insideY && (Math.abs(point.x - rect.left) <= tolerance || Math.abs(point.x - rect.right) <= tolerance));
+    };
+    return [...document.querySelectorAll("#graph-lines g[data-source][data-target]")].flatMap((group) => {
+      const path = group.querySelector(".kp-connection");
+      const matrix = path?.getScreenCTM();
+      if (!path || !matrix) return [{ edge: `${group.dataset.source}->${group.dataset.target}`, side: "transform" }];
+      const length = path.getTotalLength();
+      const start = new DOMPoint(path.getPointAtLength(0).x, path.getPointAtLength(0).y).matrixTransform(matrix);
+      const end = new DOMPoint(path.getPointAtLength(length).x, path.getPointAtLength(length).y).matrixTransform(matrix);
+      const sampleCount = Math.max(2, Math.ceil(length / 12));
+      const points = Array.from({ length: sampleCount }, (_, index) => {
+        const point = path.getPointAtLength((length * index) / (sampleCount - 1));
+        return new DOMPoint(point.x, point.y).matrixTransform(matrix);
+      });
+      const source = group.dataset.source;
+      const target = group.dataset.target;
+      const unrelatedCards = [...cards].filter(([id]) => id !== source && id !== target);
+      const intersections = unrelatedCards
+        .filter(([, rect]) => points.some((point) => point.x > rect.left + 2 && point.x < rect.right - 2 && point.y > rect.top + 2 && point.y < rect.bottom - 2))
+        .map(([id]) => id);
+      const outsideCanvas = canvasRect
+        ? points.filter((point) => point.x < canvasRect.left || point.x > canvasRect.right || point.y < canvasRect.top || point.y > canvasRect.bottom)
+        : points;
+      return [
+        nearEdge(start, cards.get(source)) ? null : { edge: `${source}->${target}`, side: "source", point: { x: start.x, y: start.y } },
+        nearEdge(end, cards.get(target)) ? null : { edge: `${source}->${target}`, side: "target", point: { x: end.x, y: end.y } },
+        ...intersections.map((id) => ({ edge: `${source}->${target}`, side: "card-intersection", card: id })),
+        ...outsideCanvas.map((point) => ({ edge: `${source}->${target}`, side: "outside-canvas", point: { x: point.x, y: point.y } })),
+      ].filter(Boolean);
+    });
+  });
+  assert.deepEqual(failures, [], `${label} connection endpoints must meet the card edges: ${JSON.stringify(failures)}`);
+}
+
 async function run() {
   const { server, origin } = await createFixtureServer();
   let browser;
@@ -186,6 +335,17 @@ async function run() {
     }
     if (expectNotice) await expectVisible(page, "#dashboard-notice", "dashboard notice");
     await checkNoOverflow(page);
+    await verifyConnectionTrace(page, outputDirectory);
+    await verifyConnectionEndpoints(page, "desktop");
+    await page.setViewportSize({ width: 930, height: 900 });
+    await page.waitForTimeout(240);
+    await page.getByRole("button", { name: "全体を表示" }).click();
+    await page.waitForTimeout(180);
+    await verifyConnectionEndpoints(page, "930px");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(240);
+    await page.getByRole("button", { name: "全体を表示" }).click();
+    await page.waitForTimeout(180);
     await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", "desktop notification");
     for (const [selector, label] of [["#alerts-button", "desktop notification"], ["#new-service-button", "desktop create"], [".kp-canvas-controls button[aria-label='全体を表示']", "desktop canvas fit"]]) await expectReachable(page, selector, label);
     await page.screenshot({ path: resolve(outputDirectory, "appearance-desktop.png") });
@@ -244,6 +404,7 @@ async function run() {
     await page.getByRole("button", { name: "全体を表示" }).click();
     await page.waitForTimeout(180);
     await checkNoOverflow(page);
+    await verifyConnectionEndpoints(page, "390px");
     await expectOneVisible(page, "#alerts-button, #mobile-alerts-button", "mobile notification");
     for (const [selector, label] of [["#mobile-alerts-button", "mobile notification"], ["#mobile-menu", "mobile menu"], ["#new-service-button", "mobile create"], [".kp-canvas-controls button[aria-label='全体を表示']", "mobile canvas fit"]]) await expectReachable(page, selector, label);
     await page.screenshot({ path: resolve(outputDirectory, "appearance-mobile-notice.png") });
