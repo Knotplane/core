@@ -1,0 +1,140 @@
+name: Release soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Dedicated benchmark duration in minutes"
+        required: true
+        default: "10"
+        type: choice
+        options:
+          - "10"
+          - "60"
+          - "240"
+
+# This workflow creates an isolated Docker Compose project on one disposable
+# GitHub-hosted runner. It never receives deployment credentials or targets a
+# configured Knotplane host.
+permissions:
+  contents: read
+
+concurrency:
+  group: knotplane-release-soak-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    if: github.ref == 'refs/heads/main'
+    name: Soak for ${{ inputs.duration_minutes }} minutes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 280
+    env:
+      KNOTPLANE_E2E: "1"
+      KNOTPLANE_E2E_COMPOSE_PROJECT: knotplane-e2e-release-soak-${{ github.run_id }}-${{ github.run_attempt }}
+      KNOTPLANE_E2E_URL: http://127.0.0.1:4310/api/v1/
+      KNOTPLANE_E2E_TIMEOUT_MS: "300000"
+      KNOTPLANE_ADMIN_BIND: 127.0.0.1
+      KNOTPLANE_ADMIN_PORT: "4310"
+      KNOTPLANE_SITES_PORT: "4311"
+      KNOTPLANE_CONSOLE_TUNNEL_PORT: "4322"
+      KNOTPLANE_ROUTE_BIND: 127.0.0.1
+      KNOTPLANE_HTTP_PORT: "8080"
+      KNOTPLANE_HTTPS_PORT: "8443"
+      KNOTPLANE_CONTROL_IMAGE: knotplane/release-soak-control:local
+      KNOTPLANE_AGENT_IMAGE: knotplane/release-soak-agent:local
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.15.0
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Allocate an owner credential path on this runner
+        run: |
+          owner_file="$RUNNER_TEMP/knotplane-release-soak/owner-password"
+          printf 'KNOTPLANE_E2E_PASSWORD_FILE=%s\n' "$owner_file" >> "$GITHUB_ENV"
+
+      - name: Validate dispatch input
+        env:
+          KNOTPLANE_DURATION_MINUTES: ${{ inputs.duration_minutes }}
+        run: |
+          case "$KNOTPLANE_DURATION_MINUTES" in
+            10|60|240) ;;
+            *) echo "duration_minutes must be one of 10, 60, or 240" >&2; exit 1 ;;
+          esac
+          echo "KNOTPLANE_BENCHMARK_DURATION_SECONDS=$((KNOTPLANE_DURATION_MINUTES * 60))" >> "$GITHUB_ENV"
+          echo "KNOTPLANE_BENCHMARK_INTERVAL_SECONDS=30" >> "$GITHUB_ENV"
+
+      - name: Build the disposable Control and Agent
+        run: docker compose --project-name "$KNOTPLANE_E2E_COMPOSE_PROJECT" build --pull=false control agent
+
+      - name: Start an isolated local Control plane
+        run: |
+          install -d -m 700 "$(dirname "$KNOTPLANE_E2E_PASSWORD_FILE")"
+          umask 077
+          node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("base64url"))' > "$KNOTPLANE_E2E_PASSWORD_FILE"
+          docker compose --project-name "$KNOTPLANE_E2E_COMPOSE_PROJECT" up --detach control agent
+          for attempt in $(seq 1 60); do
+            instance_id="$(docker compose --project-name "$KNOTPLANE_E2E_COMPOSE_PROJECT" exec -T control node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/data/control.sqlite", { readOnly: true }); const row = db.prepare("SELECT value FROM settings WHERE key = ?").get("instance_id"); if (row?.value) process.stdout.write(row.value);' 2>/dev/null || true)"
+            if printf '%s' "$instance_id" | grep -Eq '^[0-9a-f]{8}-[0-9a-f-]{27}$'; then
+              echo "KNOTPLANE_BENCHMARK_INSTANCE_ID=$instance_id" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "The disposable Control plane did not initialize an instance ID" >&2
+          exit 1
+
+      - name: Run the bounded release soak
+        run: |
+          set -eo pipefail
+          node test/e2e/release-benchmark.mjs | tee "$RUNNER_TEMP/release-soak.json"
+          test -s "$RUNNER_TEMP/release-soak.json"
+
+      - name: Publish non-secret benchmark summary
+        if: always()
+        run: |
+          if test ! -s "$RUNNER_TEMP/release-soak.json"; then
+            echo "## Release soak" >> "$GITHUB_STEP_SUMMARY"
+            echo "No benchmark JSON was produced. This run failed." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises";
+          const report = JSON.parse(await readFile(process.env.RUNNER_TEMP + "/release-soak.json", "utf8"));
+          const attempts = report.attempts;
+          const iterations = report.iterations;
+          const failures = Array.isArray(report.failures) ? report.failures : null;
+          const violations = [];
+          if (!Number.isSafeInteger(attempts) || attempts < 1) violations.push("no benchmark attempts completed");
+          if (!Number.isSafeInteger(iterations) || iterations < 1) violations.push("no successful benchmark samples completed");
+          if (failures === null) violations.push("benchmark report does not contain a failure list");
+          else if (failures.length > 0) violations.push(`${failures.length} benchmark sample(s) failed`);
+          if (Number.isSafeInteger(attempts) && Number.isSafeInteger(iterations) && iterations !== attempts)
+            violations.push(`successful samples (${iterations}) do not match attempts (${attempts})`);
+          const lines = [
+            "## Release soak",
+            "",
+            `- Requested duration: ${Math.floor((report.configuration?.durationSeconds ?? 0) / 60)} minutes`,
+            `- Completed samples: ${iterations ?? 0}/${attempts ?? 0}`,
+            `- Failed samples: ${failures?.length ?? "invalid report"}`,
+            ...(violations.length ? ["", "### Validation failures", ...violations.map((value) => `- ${value}`)] : []),
+            "",
+            "| Operation | Samples | p50 ms | p95 ms | Max ms |",
+            "| --- | ---: | ---: | ---: | ---: |",
+            ...Object.entries(report.timings ?? {}).map(([name, value]) => `| ${name} | ${value.count ?? 0} | ${value.p50Ms ?? "-"} | ${value.p95Ms ?? "-"} | ${value.maxMs ?? "-"} |`),
+          ];
+          await import("node:fs/promises").then(({ appendFile }) => appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n"));
+          if (violations.length) throw new Error(`Release soak report is invalid: ${violations.join("; ")}`);
+          NODE
+
+      - name: Stop and remove the disposable environment
+        if: always()
+        run: |
+          docker compose --project-name "$KNOTPLANE_E2E_COMPOSE_PROJECT" down --volumes --remove-orphans
+          rm -f "$KNOTPLANE_E2E_PASSWORD_FILE"
