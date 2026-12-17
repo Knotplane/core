@@ -16,10 +16,11 @@ therefore retain one result version and one quota charge.
 Browser actions require an HTTPS `url` whose origin exactly matches
 `KNOTPLANE_BROWSER_ALLOWED_ORIGINS`; the default allowlist is empty. A supplied
 `sourceKey` must be static HTML in the object store. Without it, Control makes
-one bounded, credential-free HTTPS request using a DNS-pinned globally-routable
-IPv4 address; private, CGNAT, benchmark, documentation, multicast, reserved, and
-non-443 destinations are denied, as are redirects and non-HTML responses. The
-HTML is then retained in the same Group storage. The worker always receives
+one credential-free HTTPS request with a six-second deadline covering both DNS
+and the complete response, using a DNS-pinned globally-routable IPv4 address;
+private, CGNAT, benchmark, documentation, multicast, reserved, and non-443
+destinations are denied, as are redirects and non-HTML responses. The HTML is
+then retained in the same Group storage. The worker always receives
 stored bytes and never fetches that URL itself. It has `NetworkMode: none`, no
 host mounts, no secrets, no published ports, a dedicated ephemeral writable
 input directory, dropped capabilities, a tmpfs workspace, CPU/memory/PID limits,
@@ -30,3 +31,16 @@ and are recorded as metadata-only audit events. URLs, source bytes, generated
 bytes, and credentials are never written to the audit log. Build the dedicated
 worker with
 `docker build -f Dockerfile.media-worker -t knotplane/media-worker:local .`.
+
+## Control-plane acceptance check
+
+`test/e2e/media-platform.mjs` is deliberately opt-in. It creates a temporary
+Project, Environment, Group, and local object store in a dedicated loopback
+Compose project, and only fetches the public static fixture
+`https://example.com/`. Start that Compose project with
+`KNOTPLANE_BROWSER_ALLOWED_ORIGINS=https://example.com` and the dedicated
+`KNOTPLANE_MEDIA_WORKER_IMAGE`, then run it with `KNOTPLANE_E2E=1`, a dedicated
+`KNOTPLANE_E2E_COMPOSE_PROJECT`, loopback `KNOTPLANE_E2E_URL`, and an external
+mode-0600 `KNOTPLANE_E2E_PASSWORD_FILE`. It checks image-cache reuse, source
+retention, PNG/PDF rendering, allowlist rejection, and removal of every media
+worker container after each operation.

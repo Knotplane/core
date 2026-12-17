@@ -12,6 +12,7 @@ import { GitHubApp } from "./github-app.ts";
 import { GitHubChecks } from "./github-checks.ts";
 import { GitHubSource } from "./github-source.ts";
 import { Backups } from "./backups.ts";
+import { ServiceVolumeBackups } from "./service-volume-backups.ts";
 import { Platform } from "./platform.ts";
 import { createSitesServer } from "./sites-server.ts";
 import { renderDynamicSite } from "./runtime.ts";
@@ -37,8 +38,10 @@ const changes = new Changes(store);
 const githubChecks = new GitHubChecks(store, githubChecksEnabled ? githubApp : null);
 const github = new GitHub(store, changes, githubChecks);
 const backups = new Backups(store, resources, agent);
+const serviceVolumeBackups = new ServiceVolumeBackups(store, agent);
 const platform = new Platform({ store, agent, backups, changes });
 backups.recover();
+serviceVolumeBackups.recover();
 const stopResourceReconciler = resourceReconciler.start();
 const stopReconciler = reconciler.start();
 const app = createApp({
@@ -51,6 +54,7 @@ const app = createApp({
   github,
   githubApp,
   backups,
+  serviceVolumeBackups,
   platform,
   passkeys,
   publicDir: resolve("dist/web"),
@@ -70,6 +74,10 @@ const backupTick = setInterval(() => {
   void backups.tick();
 }, 750);
 backupTick.unref();
+const serviceVolumeBackupTick = setInterval(() => {
+  void serviceVolumeBackups.tick();
+}, 5_000);
+serviceVolumeBackupTick.unref();
 const platformTick = setInterval(() => { void platform.tick(); }, 1_000);
 platformTick.unref();
 const port = Number.parseInt(process.env.PORT ?? "4310", 10);
@@ -90,6 +98,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     clearInterval(changeTick);
     clearInterval(githubChecksTick);
     clearInterval(backupTick);
+    clearInterval(serviceVolumeBackupTick);
     clearInterval(platformTick);
     sitesServer.close(() => server.close(() => {
       store.close();

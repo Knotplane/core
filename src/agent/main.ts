@@ -10,6 +10,7 @@ import { execute as scalingExecute } from "./scaling.ts";
 import { execute as routePoliciesExecute } from "./route-policies.ts";
 import { ServiceConsole, consoleTunnelPort } from "./console.ts";
 import { executeMedia } from "./media.ts";
+import { execute as serviceVolumeBackupsExecute } from "./service-volume-backups.ts";
 
 const maximumBodyBytes = 64 * 1024;
 const maximumPlatformBodyBytes = 2 * 1024 * 1024;
@@ -38,13 +39,14 @@ function respond(response: http.ServerResponse, status: number, body: unknown): 
 
 type PlatformExecute = (domain: string, action: string, input: Record<string, unknown>) => Promise<unknown>;
 
-export function platformExecutor(docker: UnixDockerTransport): PlatformExecute {
+export function platformExecutor(docker: UnixDockerTransport, options: { dataDirectory?: string; backupDirectory?: string } = {}): PlatformExecute {
   return async (domain, action, input) => {
     if (domain === "runtime") return runtimeExecute(docker, action, input);
     if (domain === "recovery") return recoveryExecute(docker, action, input);
     if (domain === "scaling") return scalingExecute(docker, action, input);
     if (domain === "media") return executeMedia(docker, action, input);
     if (domain === "route-policies") return routePoliciesExecute(docker, action, input);
+    if (domain === "service-volume-backups") return serviceVolumeBackupsExecute(docker, action, input, options);
     throw new Error("Unsupported platform agent domain");
   };
 }
@@ -156,7 +158,10 @@ async function main(): Promise<void> {
   await fs.rm(socketPath, { force: true });
   const docker = new UnixDockerTransport(dockerSocket, 10 * 60_000);
   const reconciler = new Reconciler(docker);
-  const platform = platformExecutor(docker);
+  const platform = platformExecutor(docker, {
+    dataDirectory,
+    backupDirectory: process.env.KNOTPLANE_BACKUP_DIRECTORY ?? "/backups",
+  });
   const console = new ServiceConsole(docker);
   const server = createAgentServer(reconciler, new ResourceReconciler(docker, {
     dataDirectory,

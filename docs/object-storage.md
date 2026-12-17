@@ -67,8 +67,14 @@ An owner may configure an external compatible provider on `s3/create` or
 External provider endpoints must use HTTPS. Provider credentials and the local signing key are encrypted by the Control
 vault and are never returned. Knotplane appends the immutable Group ID to the
 provider prefix, so a configured store cannot select a sibling Group's object
-namespace. Presigning an external store returns AWS Signature Version 4 URLs;
-the secret itself never leaves Control.
+namespace. Presigning an external store returns AWS Signature Version 4 URLs
+using RFC 3986 query encoding and bytewise canonical-query ordering; the
+secret itself never leaves Control. External provider `uploadId` and
+`versionId` values are treated as bounded opaque IDs (the base64-like `/`, `+`,
+and `=` forms used by compatible providers are accepted), while control
+characters, query delimiters, and other URL-injection characters are refused.
+The local backend remains stricter: its own generated UUID upload IDs and
+version-ID format are required there.
 
 Owner actions are available to the owner session. Capability actions require
 an explicit `s3.<action>` grant and always retain the calling Group scope.
@@ -85,3 +91,11 @@ For a local verification, run:
 npm run typecheck:server
 node --test --experimental-strip-types test/s3-storage.test.ts
 ```
+
+For a local HTTPS-compatible-provider check, install the isolated helper
+modules in a temporary directory and run
+`KNOTPLANE_E2E=1 KNOTPLANE_S3_HELPER_DIR=/absolute/helper/path node test/e2e/s3-provider.mjs`.
+It uses an ephemeral loopback TLS S3rver bucket and disposable test credentials.
+S3rver does not independently verify SigV4 HMACs, so this check also compares
+the signed request shape with the AWS SDK presigner; it is not evidence of an
+AWS account integration.

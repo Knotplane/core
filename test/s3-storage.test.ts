@@ -379,6 +379,74 @@ test("provider credentials remain encrypted and stores cannot cross Group scope"
   }
 });
 
+test("external presigns use SigV4 byte ordering and preserve opaque provider IDs", async () => {
+  const { directory, store, context } = fixture();
+  try {
+    const external = await invoke(context, "create", {
+      name: "sigv4",
+      provider: {
+        endpoint: "https://objects.example.test",
+        bucket: "media-assets",
+        prefix: "tenant/",
+        region: "us-east-1",
+        accessKeyId: "TESTACCESSKEY",
+        secretAccessKey: "test-secret-value",
+      },
+    }) as { id: string };
+    const upload = await invoke(context, "presign", {
+      storeId: external.id,
+      operation: "multipart-upload",
+      key: "releases/v1.txt",
+      uploadId: "opaque/part+id==",
+      partNumber: 1,
+    }) as { url: string; method: string };
+    const uploadUrl = new URL(upload.url);
+    assert.equal(upload.method, "PUT");
+    assert.equal(
+      uploadUrl.pathname,
+      `/media-assets/tenant/${context.groupId}/releases/v1.txt`,
+    );
+    assert.match(uploadUrl.search, /uploadId=opaque%2Fpart%2Bid%3D%3D/);
+    assert.match(uploadUrl.search, /X-Amz-Credential=TESTACCESSKEY%2F/);
+    const canonical = uploadUrl.search.slice(1).split("&").filter((part) =>
+      !part.startsWith("X-Amz-Signature=")
+    );
+    assert.deepEqual(canonical, [...canonical].sort(), "query parameters must already be bytewise canonical");
+
+    const historical = await invoke(context, "presign", {
+      storeId: external.id,
+      operation: "get",
+      key: "releases/v1.txt",
+      versionId: "provider/version+id==",
+    }) as { url: string };
+    assert.equal(
+      new URL(historical.url).searchParams.get("versionId"),
+      "provider/version+id==",
+    );
+    await assert.rejects(
+      () => invoke(context, "presign", {
+        storeId: external.id,
+        operation: "multipart-complete",
+        key: "releases/v1.txt",
+        uploadId: "line\nbreak",
+      }),
+      /uploadId is invalid/,
+    );
+    await assert.rejects(
+      () => invoke(context, "presign", {
+        storeId: external.id,
+        operation: "get",
+        key: "releases/v1.txt",
+        versionId: "line\nbreak",
+      }),
+      /versionId is invalid/,
+    );
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("retained versions and staged multipart bytes are quota-accounted atomically", async () => {
   const { directory, store, context } = fixture();
   try {

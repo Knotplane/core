@@ -514,3 +514,82 @@ test("an RPC receiver cannot be placed behind the public scale-to-zero wake prox
     assert.equal(store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id = ?").get(receiver.serviceId), undefined);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("a failed scale publication rolls back its policy and ingress reservation", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-scale-atomic-write-"));
+  const store = new Store(directory);
+  try {
+    const project = store.createProject("Scale atomic writes");
+    const environment = store.createEnvironment(project.id, "Development");
+    const service = store.createService(environment.id, "web", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3000,
+      domains: ["scale-atomic.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const context = {
+      store,
+      agent: {
+        platform: async () => { throw new Error("wake proxy unavailable"); },
+      } as unknown as AgentClient,
+      backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, groupId: environment.id, owner: true,
+    };
+    await assert.rejects(
+      () => executeScaleControl(context, "scale", "configure", {
+        serviceId: service.serviceId, replicas: 1,
+      }),
+      /wake proxy unavailable/,
+    );
+    assert.equal(store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id=?").get(service.serviceId), undefined);
+    const ownerTable = store.db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingress_policy_owners'",
+    ).get();
+    assert.equal(
+      ownerTable
+        ? store.db.prepare("SELECT 1 FROM ingress_policy_owners WHERE service_id=?").get(service.serviceId)
+        : undefined,
+      undefined,
+    );
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a pending scale publication cannot roll back an unrelated project", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-scale-unrelated-write-"));
+  const store = new Store(directory);
+  let entered!: () => void;
+  let rejectSync!: (error: Error) => void;
+  const enteredSync = new Promise<void>((resolve) => { entered = resolve; });
+  try {
+    const project = store.createProject("Scale isolated write");
+    const environment = store.createEnvironment(project.id, "Development");
+    const service = store.createService(environment.id, "web", {
+      source: { kind: "image", image: "busybox:1.36" }, kind: "web", port: 3000,
+      domains: ["scale-isolated.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const context = {
+      store,
+      agent: {
+        platform: async () => {
+          entered();
+          return new Promise<never>((_resolve, reject) => { rejectSync = reject; });
+        },
+      } as unknown as AgentClient,
+      backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, groupId: environment.id, owner: true,
+    };
+    const configuring = executeScaleControl(context, "scale", "configure", {
+      serviceId: service.serviceId, replicas: 1,
+    });
+    await enteredSync;
+    const unrelated = store.createProject("Must survive scale failure");
+    rejectSync(new Error("wake proxy unavailable"));
+    await assert.rejects(configuring, /wake proxy unavailable/);
+    assert.ok(store.db.prepare("SELECT 1 FROM projects WHERE id=?").get(unrelated.id));
+    assert.equal(store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id=?").get(service.serviceId), undefined);
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

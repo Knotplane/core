@@ -37,6 +37,10 @@ type CacheEntry = {
 };
 const requestLimit = 8 * 1024 * 1024;
 const cacheLimit = 2 * 1024 * 1024;
+// These live in a small, per-service proxy. Bound both maps so a public route
+// cannot turn arbitrary paths or rate-limit identities into unbounded memory.
+const cacheEntryLimit = 1_024;
+const counterLimit = 10_000;
 
 function noHop(headers: http.IncomingHttpHeaders): http.OutgoingHttpHeaders {
   const output: http.OutgoingHttpHeaders = { ...headers };
@@ -116,7 +120,70 @@ function cacheable(
 ): boolean {
   return policy.mode === "public" && Boolean(policy.cache) &&
     (request.method === "GET" || request.method === "HEAD") &&
-    !request.headers.authorization && !request.headers.cookie;
+    !request.headers.authorization && !request.headers.cookie &&
+    // A partial representation must never be satisfied from, or overwrite,
+    // the full-response cache. If-Range has the same representation semantics
+    // even before a client sends Range on a retry.
+    !request.headers.range && !request.headers["if-range"] &&
+    !/(?:^|,)\s*(?:no-cache|no-store)\b/i.test(
+      String(request.headers["cache-control"] ?? ""),
+    ) && request.headers.pragma?.toLowerCase() !== "no-cache";
+}
+
+function cacheHost(request: http.IncomingMessage): string {
+  // The policy is scoped to a Service, but one Service can own several
+  // domains. Keep their representations distinct for host-aware apps.
+  const raw = typeof request.headers.host === "string"
+    ? request.headers.host.trim().toLowerCase()
+    : "";
+  return raw.length <= 255 && /^[a-z0-9.-]*(?::\d{1,5})?$/i.test(raw)
+    ? raw
+    : "";
+}
+
+function pruneCounters(
+  counters: Map<string, { resetAt: number; used: number }>,
+  now: number,
+): void {
+  for (const [key, entry] of counters) {
+    if (entry.resetAt <= now) counters.delete(key);
+  }
+  while (counters.size >= counterLimit) {
+    const oldest = counters.keys().next().value as string | undefined;
+    if (!oldest) return;
+    counters.delete(oldest);
+  }
+}
+
+function getCached(
+  cache: Map<string, CacheEntry>,
+  key: string,
+  now: number,
+): CacheEntry | undefined {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= now) {
+    cache.delete(key);
+    return undefined;
+  }
+  // Map order gives us a compact LRU eviction policy.
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry;
+}
+
+function storeCached(
+  cache: Map<string, CacheEntry>,
+  key: string,
+  entry: CacheEntry,
+): void {
+  cache.delete(key);
+  while (cache.size >= cacheEntryLimit) {
+    const oldest = cache.keys().next().value as string | undefined;
+    if (!oldest) break;
+    cache.delete(oldest);
+  }
+  cache.set(key, entry);
 }
 function applicationCookies(value: string | undefined): string | undefined {
   if (!value) return undefined;
@@ -192,7 +259,9 @@ export function createRoutePolicyProxyServer(
         response.end("Access token required");
         return;
       }
-      const now = Date.now(),
+      const now = Date.now();
+      pruneCounters(counters, now);
+      const
         key = `${policy.id}:${identity}`,
         current = counters.get(key);
       const entry = !current || current.resetAt <= now
@@ -214,9 +283,9 @@ export function createRoutePolicyProxyServer(
     const isCacheable = cacheable(request, policy);
     const cacheKey = `${policy.id}:${
       policy.cache?.epoch ?? 0
-    }:${url.pathname}${url.search}`;
-    const hit = isCacheable ? cache.get(cacheKey) : undefined;
-    if (hit && hit.expiresAt > Date.now()) {
+    }:${cacheHost(request)}:${url.pathname}${url.search}`;
+    const hit = isCacheable ? getCached(cache, cacheKey, Date.now()) : undefined;
+    if (hit) {
       response.writeHead(hit.status, {
         ...hit.headers,
         "x-knotplane-cache": "HIT",
@@ -251,7 +320,9 @@ export function createRoutePolicyProxyServer(
       }, (upstreamResponse) => {
         const output = noHop(upstreamResponse.headers);
         const disallowed = Boolean(output["set-cookie"]) ||
-          /(?:^|,)\s*(?:private|no-store)\b/i.test(
+          (upstreamResponse.statusCode ?? 500) === 206 ||
+          Boolean(output["content-range"]) ||
+          /(?:^|,)\s*(?:private|no-store|no-cache)\b/i.test(
             String(output["cache-control"] ?? ""),
           ) || Boolean(output.vary);
         const canStore = isCacheable && !disallowed &&
@@ -268,20 +339,44 @@ export function createRoutePolicyProxyServer(
         }
         const chunks: Buffer[] = [];
         let size = 0;
+        let streaming = false;
+        let sent = false;
+        const sendStreamingHeaders = () => {
+          if (sent) return;
+          sent = true;
+          response.writeHead(upstreamResponse.statusCode ?? 200, {
+            ...output,
+            "x-knotplane-cache": "BYPASS",
+          });
+        };
         upstreamResponse.on("data", (part: Buffer) => {
           size += part.length;
-          if (size <= cacheLimit) chunks.push(Buffer.from(part));
+          if (!streaming && size <= cacheLimit) {
+            chunks.push(Buffer.from(part));
+            return;
+          }
+          if (!streaming) {
+            streaming = true;
+            sendStreamingHeaders();
+            if (request.method !== "HEAD") {
+              for (const buffered of chunks) response.write(buffered);
+            }
+            chunks.length = 0;
+          }
+          if (request.method !== "HEAD") response.write(part);
         });
         upstreamResponse.on("end", () => {
-          const result = Buffer.concat(chunks);
-          if (size <= cacheLimit) {
-            cache.set(cacheKey, {
-              expiresAt: Date.now() + policy.cache!.ttlSeconds * 1000,
-              status: upstreamResponse.statusCode ?? 200,
-              headers: output,
-              body: result,
-            });
+          if (streaming) {
+            response.end();
+            return;
           }
+          const result = Buffer.concat(chunks);
+          storeCached(cache, cacheKey, {
+            expiresAt: Date.now() + policy.cache!.ttlSeconds * 1000,
+            status: upstreamResponse.statusCode ?? 200,
+            headers: output,
+            body: result,
+          });
           response.writeHead(upstreamResponse.statusCode ?? 200, {
             ...output,
             "x-knotplane-cache": "MISS",

@@ -62,6 +62,29 @@ delivery starts. Each notification has an HMAC-SHA256 signature in
 operation metadata. Endpoints are encrypted in the control database and never
 appear in state or API output.
 
+The same endpoint can receive `backup.failed`, `service_volume_backup.failed`,
+`service.failed`, `storage.low`, and `tls.expiring`. The volume event covers
+failed named-Volume archive and restore jobs without including a Volume name,
+mount path, or job error. Service failures come from the durable Control service
+state. Storage checks use free bytes on the Control data filesystem. TLS checks
+are disabled unless `KNOTPLANE_ALERT_TLS_INGRESS_HOST` is the Compose service
+name `ingress`, `127.0.0.1`, or `::1`. Knotplane connects only to that fixed
+local ingress and supplies a managed public service domain as SNI. It never
+fetches a service URL or connects to an arbitrary external address to inspect a
+certificate. `KNOTPLANE_ALERT_MIN_FREE_BYTES=0` disables disk checks. Set
+`KNOTPLANE_ALERT_TLS_WARNING_MS` to the desired lead time and, when the Control
+container can reach the ingress on a non-default port, set
+`KNOTPLANE_ALERT_TLS_INGRESS_PORT`. A condition is sent once, is retried on
+delivery failure, clears when healthy, and sends again only if it later recurs.
+Payloads contain only the event, opaque resource or service ID, Environment ID,
+and timestamp. They omit error text, paths, domains, URLs, credentials, and
+certificate details.
+
+The monitor runs at most once a minute by default. Each TLS sweep checks at
+most eight managed domains and every fixed-ingress TLS socket has a five-second
+timeout. Operators can tune the interval and bound with the variables below;
+do not raise the bound without considering the ingress connection budget.
+
 Set `KNOTPLANE_PITR_ENABLED=1` before creating a new managed PostgreSQL
 Resource to turn on PostgreSQL 16 WAL archiving for that Resource. Knotplane
 passes `wal_level=replica`, `archive_mode=on`, and a fixed resource-local
@@ -95,10 +118,26 @@ KNOTPLANE_PITR_ENABLED=1
 KNOTPLANE_RECOVERY_OFFSITE_DIRECTORY=/backups-offsite
 KNOTPLANE_ALERT_ENDPOINT_ALLOWLIST=alerts.example.com
 KNOTPLANE_ALERT_SIGNING_KEY='at-least-32-random-operator-secret-characters'
+KNOTPLANE_ALERT_MIN_FREE_BYTES=5368709120
+KNOTPLANE_ALERT_TLS_INGRESS_HOST=ingress
+KNOTPLANE_ALERT_TLS_INGRESS_PORT=443
+KNOTPLANE_ALERT_TLS_WARNING_MS=1814400000
+KNOTPLANE_ALERT_MONITOR_INTERVAL_MS=60000
+KNOTPLANE_ALERT_TLS_PROBE_LIMIT=8
 ```
 
 `KNOTPLANE_PITR_ENABLED` is read when a PostgreSQL Resource is first created.
 `KNOTPLANE_RECOVERY_OFFSITE_DIRECTORY` must be an absolute existing or
 creatable Agent-visible path. It is not an arbitrary remote URL. The allowlist
-and signing key are read by the Control Plane. Keep all four values out of
+and signing key are read by the Control Plane. Keep alert configuration values out of
 service environment variables and application source control.
+
+## Hosted recovery evidence
+
+On 2026-12-17 JST, GitHub Actions
+[run 49953757478](https://github.com/Knotplane/core/actions/runs/49953757478)
+ran commit `2e0d1853fda7bf0346510f4538a11efde5886bac`. It created an encrypted
+PostgreSQL backup from generated test data and restored it on a separate
+GitHub-hosted runner. The temporary drill key and one-day artifact were removed
+after verification. This demonstrates the encrypted PostgreSQL archive path.
+It does not transfer production data or restore the full Control Plane.

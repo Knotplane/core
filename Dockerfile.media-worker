@@ -2,7 +2,7 @@ FROM mcr.microsoft.com/playwright:v1.57.0-noble
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY src/media-worker ./src/media-worker
+COPY --chown=pwuser:pwuser src/media-worker ./src/media-worker
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 RUN mkdir /input && chown pwuser:pwuser /input
 ENV NODE_ENV=production

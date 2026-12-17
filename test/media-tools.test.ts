@@ -7,7 +7,12 @@ import test from "node:test";
 import { Store } from "../src/control/store.ts";
 import { Groups } from "../src/control/groups.ts";
 import { install as installS3 } from "../src/control/s3-storage.ts";
-import { execute, install, isGlobalIpv4 } from "../src/control/media-tools.ts";
+import {
+  execute,
+  install,
+  isGlobalIpv4,
+  withinDeadline,
+} from "../src/control/media-tools.ts";
 
 test("URL fetches accept only global IPv4 ranges", () => {
   for (const address of ["8.8.8.8", "1.1.1.1"]) {
@@ -31,6 +36,13 @@ test("URL fetches accept only global IPv4 ranges", () => {
       "::1",
     ]
   ) assert.equal(isGlobalIpv4(address), false);
+});
+
+test("browser source fetching has one deadline across DNS and HTTPS", async () => {
+  await assert.rejects(
+    () => withinDeadline(() => new Promise<never>(() => {}), Date.now() + 1, "deadline expired"),
+    /deadline expired/,
+  );
 });
 
 test("media preserves the source, scopes artifacts to its Group, and caches identical transforms", async () => {

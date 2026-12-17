@@ -1,10 +1,24 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import type { SQLInputValue } from "node:sqlite";
 import { Groups } from "./groups.ts";
 import type { PlatformContext, PlatformDeps } from "./platform-contract.ts";
 import type { ServiceRow } from "./store.ts";
 import type { RoutePolicyProxyConfig } from "../agent/route-policy-proxy.ts";
 
 type Row = Record<string, unknown>;
+type SqlRow = Record<string, SQLInputValue>;
+type RouteAccessPolicyRow = {
+  id: string;
+  service_id: string;
+  environment_id: string;
+  group_id: string;
+  path_prefix: string;
+  mode: "public" | "member";
+  rate_limit_id: string | null;
+  cache_policy_id: string | null;
+  created_at: number;
+  updated_at: number;
+};
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const proxy = (id: string) => `knotplane-route-${id.replaceAll("-", "")}`;
@@ -63,6 +77,140 @@ function accesses(store: PlatformDeps["store"], serviceId: string): Array<Row> {
   return store.db.prepare(
     "SELECT * FROM route_access_policies WHERE service_id=? ORDER BY length(path_prefix) DESC",
   ).all(serviceId) as Row[];
+}
+
+function hasScalePolicy(store: PlatformDeps["store"], serviceId: string): boolean {
+  // Scaling publishes its own wake proxy. A route policy must be the sole
+  // public ingress owner so member access cannot be bypassed by that proxy.
+  try {
+    return Boolean(
+      store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id=?").get(
+        serviceId,
+      ),
+    );
+  } catch (error) {
+    // The scale domain is lazy-installed. A brand new Route Access database
+    // must not require the user to visit the Scale screen first.
+    if (error instanceof Error && /no such table: scale_policies/.test(error.message))
+      return false;
+    throw error;
+  }
+}
+
+type IngressOwner = "route" | "scale";
+
+function installIngressOwners(store: PlatformDeps["store"]): void {
+  store.db.exec(
+    "CREATE TABLE IF NOT EXISTS ingress_policy_owners(service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,owner TEXT NOT NULL CHECK(owner IN ('route','scale')),updated_at INTEGER NOT NULL)",
+  );
+}
+
+/**
+ * Reserve the single public ingress writer before an Agent operation starts.
+ * This makes Route Access and scale-to-zero mutually exclusive even when two
+ * owner requests reach Control at the same time.
+ */
+export function claimIngressOwner(
+  store: PlatformDeps["store"],
+  serviceId: string,
+  owner: IngressOwner,
+): boolean {
+  installIngressOwners(store);
+  store.db.prepare(
+    "INSERT INTO ingress_policy_owners(service_id,owner,updated_at) VALUES(?,?,?) ON CONFLICT(service_id) DO NOTHING",
+  ).run(serviceId, owner, Date.now());
+  const row = store.db.prepare(
+    "SELECT owner FROM ingress_policy_owners WHERE service_id=?",
+  ).get(serviceId) as { owner: IngressOwner } | undefined;
+  return row?.owner === owner;
+}
+
+/** Used only after the stricter Route Access proxy has been synchronized. */
+export function setIngressOwner(
+  store: PlatformDeps["store"],
+  serviceId: string,
+  owner: IngressOwner,
+): void {
+  installIngressOwners(store);
+  store.db.prepare(
+    "INSERT INTO ingress_policy_owners(service_id,owner,updated_at) VALUES(?,?,?) ON CONFLICT(service_id) DO UPDATE SET owner=excluded.owner,updated_at=excluded.updated_at",
+  ).run(serviceId, owner, Date.now());
+}
+
+export function releaseIngressOwner(
+  store: PlatformDeps["store"],
+  serviceId: string,
+  owner: IngressOwner,
+): void {
+  installIngressOwners(store);
+  store.db.prepare(
+    "DELETE FROM ingress_policy_owners WHERE service_id=? AND owner=?",
+  ).run(serviceId, owner);
+}
+
+function atomicRouteWrite<T>(
+  store: PlatformDeps["store"],
+  write: () => T,
+): T {
+  const savepoint = `route_policy_${randomUUID().replaceAll("-", "")}`;
+  store.db.exec(`SAVEPOINT ${savepoint}`);
+  try {
+    const result = write();
+    store.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+    return result;
+  } catch (error) {
+    store.db.exec(
+      `ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint}`,
+    );
+    throw error;
+  }
+}
+
+const ingressWriters = new WeakMap<object, Map<string, Promise<void>>>();
+
+/** Serializes only one service's ingress transition; unrelated projects stay concurrent. */
+export function serializeIngressMutation<T>(
+  store: PlatformDeps["store"],
+  serviceId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const owner = store as object;
+  let writers = ingressWriters.get(owner);
+  if (!writers) {
+    writers = new Map();
+    ingressWriters.set(owner, writers);
+  }
+  const prior = writers.get(serviceId) ?? Promise.resolve();
+  let release!: () => void;
+  const reservation = new Promise<void>((resolve) => { release = resolve; });
+  const tail = prior.catch(() => undefined).then(() => reservation);
+  writers.set(serviceId, tail);
+  return prior.catch(() => undefined).then(operation).finally(() => {
+    release();
+    if (writers.get(serviceId) === tail) writers.delete(serviceId);
+  });
+}
+
+function ingressOwner(
+  store: PlatformDeps["store"],
+  serviceId: string,
+): IngressOwner | null {
+  installIngressOwners(store);
+  return (store.db.prepare("SELECT owner FROM ingress_policy_owners WHERE service_id=?")
+    .get(serviceId) as { owner: IngressOwner } | undefined)?.owner ?? null;
+}
+
+function restoreIngressOwner(
+  store: PlatformDeps["store"],
+  serviceId: string,
+  owner: IngressOwner | null,
+): void {
+  if (owner) setIngressOwner(store, serviceId, owner);
+  else {
+    installIngressOwners(store);
+    store.db.prepare("DELETE FROM ingress_policy_owners WHERE service_id=?")
+      .run(serviceId);
+  }
 }
 function input(store: PlatformDeps["store"], item: ServiceRow): Row {
   return {
@@ -323,41 +471,96 @@ export async function execute(
           ).get(reference, item.id, ctx.environmentId, ctx.groupId)
         ) throw new Error("Referenced route policy is unavailable");
       }
-      if (action === "create") {
-        new Groups(ctx.store).addMember(ctx.groupId, "route-policy", policyId);
-        ctx.store.db.prepare(
-          "INSERT INTO route_access_policies VALUES(?,?,?,?,?,?,?,?,?,?)",
-        ).run(
-          policyId,
-          item.id,
-          ctx.environmentId,
-          ctx.groupId,
-          prefix,
+      return serializeIngressMutation(ctx.store, item.id, async () => {
+        const previousOwner = ingressOwner(ctx.store, item.id);
+        const previous = action === "update"
+          ? ctx.store.db.prepare(
+            "SELECT * FROM route_access_policies WHERE id=? AND service_id=? AND group_id=?",
+          ).get(policyId, item.id, ctx.groupId) as RouteAccessPolicyRow | undefined
+          : undefined;
+        let created = false;
+        atomicRouteWrite(ctx.store, () => {
+        if (hasScalePolicy(ctx.store, item.id) || !claimIngressOwner(ctx.store, item.id, "route")) {
+          throw new Error(
+            "A service with an active scale policy cannot use route access policies",
+          );
+        }
+        if (action === "create") {
+          new Groups(ctx.store).addMember(ctx.groupId, "route-policy", policyId);
+          ctx.store.db.prepare(
+            "INSERT INTO route_access_policies VALUES(?,?,?,?,?,?,?,?,?,?)",
+          ).run(
+            policyId,
+            item.id,
+            ctx.environmentId,
+            ctx.groupId,
+            prefix,
+            mode,
+            rate,
+            cache,
+            now,
+            now,
+          );
+          created = true;
+        } else {ctx.store.db.prepare(
+            "UPDATE route_access_policies SET path_prefix=?,mode=?,rate_limit_id=?,cache_policy_id=?,updated_at=? WHERE id=? AND service_id=? AND group_id=?",
+          ).run(prefix, mode, rate, cache, now, policyId, item.id, ctx.groupId);
+          if (!previous) throw new Error("Route access policy not found");
+        }
+        });
+        // Agent failure must leave the prior durable policy and ingress owner
+        // intact. No SQLite transaction spans this external await.
+        try {
+          await sync(ctx, item);
+        } catch (error) {
+          atomicRouteWrite(ctx.store, () => {
+            if (created) {
+              ctx.store.db.prepare("DELETE FROM route_access_policies WHERE id=? AND service_id=?")
+                .run(policyId, item.id);
+              ctx.store.db.prepare("DELETE FROM platform_group_members WHERE group_id=? AND resource_kind='route-policy' AND resource_id=?")
+                .run(ctx.groupId, policyId);
+            } else if (previous) {
+              ctx.store.db.prepare("UPDATE route_access_policies SET path_prefix=?,mode=?,rate_limit_id=?,cache_policy_id=?,created_at=?,updated_at=? WHERE id=? AND service_id=?")
+                .run(previous.path_prefix, previous.mode, previous.rate_limit_id, previous.cache_policy_id, previous.created_at, previous.updated_at, policyId, item.id);
+            }
+            restoreIngressOwner(ctx.store, item.id, previousOwner);
+          });
+          throw error;
+        }
+        audit(ctx.store, "route.access.saved", policyId, {
+          serviceId: item.id,
+          pathPrefix: prefix,
           mode,
-          rate,
-          cache,
-          now,
-          now,
-        );
-      } else {ctx.store.db.prepare(
-          "UPDATE route_access_policies SET path_prefix=?,mode=?,rate_limit_id=?,cache_policy_id=?,updated_at=? WHERE id=? AND service_id=? AND group_id=?",
-        ).run(prefix, mode, rate, cache, now, policyId, item.id, ctx.groupId);}
-      await sync(ctx, item);
-      audit(ctx.store, "route.access.saved", policyId, {
-        serviceId: item.id,
-        pathPrefix: prefix,
-        mode,
+        });
+        return { id: policyId };
       });
-      return { id: policyId };
     }
     if (action === "delete") {
-      if (
-        ctx.store.db.prepare(
-          "DELETE FROM route_access_policies WHERE id=? AND service_id=? AND group_id=?",
-        ).run(policyId, item.id, ctx.groupId).changes !== 1
-      ) throw new Error("Route access policy not found");
-      await sync(ctx, item);
-      return { deleted: true };
+      return serializeIngressMutation(ctx.store, item.id, async () => {
+        const previousOwner = ingressOwner(ctx.store, item.id);
+        const previous = ctx.store.db.prepare(
+          "SELECT * FROM route_access_policies WHERE id=? AND service_id=? AND group_id=?",
+        ).get(policyId, item.id, ctx.groupId) as RouteAccessPolicyRow | undefined;
+        if (!previous) throw new Error("Route access policy not found");
+        atomicRouteWrite(ctx.store, () => {
+          ctx.store.db.prepare(
+            "DELETE FROM route_access_policies WHERE id=? AND service_id=? AND group_id=?",
+          ).run(policyId, item.id, ctx.groupId);
+        });
+        try {
+          await sync(ctx, item);
+        } catch (error) {
+          atomicRouteWrite(ctx.store, () => {
+            ctx.store.db.prepare("INSERT INTO route_access_policies VALUES(?,?,?,?,?,?,?,?,?,?)")
+              .run(previous.id, previous.service_id, previous.environment_id, previous.group_id, previous.path_prefix, previous.mode, previous.rate_limit_id, previous.cache_policy_id, previous.created_at, previous.updated_at);
+            restoreIngressOwner(ctx.store, item.id, previousOwner);
+          });
+          throw error;
+        }
+        if (!accesses(ctx.store, item.id).length)
+          releaseIngressOwner(ctx.store, item.id, "route");
+        return { deleted: true };
+      });
     }
   }
   const table = domain === "rate-limits"
@@ -455,39 +658,73 @@ export async function cleanupGroup(
   ).all(groupId, groupId, groupId) as Array<{ service_id: string }>).map((
     row,
   ) => row.service_id);
-  for (
-    const table of [
-      "route_access_policies",
-      "route_rate_limits",
-      "route_cache_policies",
-    ]
-  ) deps.store.db.prepare(`DELETE FROM ${table} WHERE group_id=?`).run(groupId);
   for (const serviceId of serviceIds) {
-    if (accesses(deps.store, serviceId).length) continue;
-    const item = deps.store.state().services.find((service) =>
-      service.id === serviceId
-    );
-    const environment = item
-      ? deps.store.environment(item.environmentId)
-      : null;
-    if (
-      item && environment && item.kind === "web" && item.port &&
-      item.domains.length
-    ) {
-      await deps.agent.platform("route-policies", "remove", {
-        request: {
-          instanceId: deps.store.instanceId(),
-          projectId: environment.projectId,
-          environmentId: item.environmentId,
-          serviceId: item.id,
-          revisionId: item.revisionId,
-          kind: "web",
-          port: item.port,
-          domains: item.domains,
-          desired: item.desired,
-        },
+    await serializeIngressMutation(deps.store, serviceId, async () => {
+      const previousOwner = ingressOwner(deps.store, serviceId);
+      const removed = Object.fromEntries(([
+        "route_access_policies",
+        "route_rate_limits",
+        "route_cache_policies",
+      ] as const).map((table) => [table, deps.store.db.prepare(
+        `SELECT * FROM ${table} WHERE group_id=? AND service_id=?`,
+      ).all(groupId, serviceId) as SqlRow[]]));
+      // Keep no transaction open while Agent work is pending. On failure only
+      // these exact service/group rows are restored below.
+      atomicRouteWrite(deps.store, () => {
+        for (const table of [
+          "route_access_policies",
+          "route_rate_limits",
+          "route_cache_policies",
+        ]) deps.store.db.prepare(`DELETE FROM ${table} WHERE group_id=? AND service_id=?`)
+          .run(groupId, serviceId);
       });
-    }
+      const remaining = accesses(deps.store, serviceId);
+      const summary = deps.store.state().services.find((service) =>
+        service.id === serviceId
+      );
+      const operational = summary
+        ? deps.store.serviceForOperation({
+          id: summary.operationId ?? randomUUID(),
+          serviceId: summary.id,
+          revisionId: summary.revisionId,
+          desired: summary.desired,
+          kind: "reconcile",
+          state: "queued",
+          error: null,
+          attempts: 0,
+          nextAttemptAt: 0,
+          createdAt: 0,
+          updatedAt: 0,
+        })
+        : null;
+      try {
+        if (operational && operational.kind === "web" && operational.port && operational.domains.length) {
+          await synchronizeService(deps.store, deps.agent, operational);
+        }
+      } catch (error) {
+        atomicRouteWrite(deps.store, () => {
+          for (const [table, rows] of Object.entries(removed) as Array<[string, SqlRow[]]>) {
+            for (const row of rows) {
+              const columns = Object.keys(row);
+              deps.store.db.prepare(
+                `INSERT INTO ${table}(${columns.join(",")}) VALUES(${columns.map(() => "?").join(",")})`,
+              ).run(...columns.map((column) => row[column]));
+            }
+          }
+          restoreIngressOwner(deps.store, serviceId, previousOwner);
+        });
+        throw error;
+      }
+      if (!remaining.length) {
+        // A non-web/deleted service has no proxy to remove. Its former Route
+        // Access owner is nevertheless no longer a public ingress owner.
+        releaseIngressOwner(deps.store, serviceId, "route");
+      } else if (operational && operational.kind === "web") {
+        // A different Group still protects this service. Keep (or repair) its
+        // ownership while the proxy above is refreshed with only those rows.
+        setIngressOwner(deps.store, serviceId, "route");
+      }
+    });
   }
 }
 export const removeGroup = cleanupGroup;

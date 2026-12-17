@@ -5,10 +5,12 @@ import { join } from "node:path";
 import test from "node:test";
 import type { AgentClient } from "../src/control/agent-client.ts";
 import {
+  cleanupGroup,
   execute,
   install,
   publicRouteTarget,
 } from "../src/control/route-policies.ts";
+import { execute as executeScaling } from "../src/control/scaling.ts";
 import { Groups } from "../src/control/groups.ts";
 import { Store } from "../src/control/store.ts";
 
@@ -139,6 +141,339 @@ test("Store upgrades a saved route policy database without a target table", () =
     );
     upgraded.db.close();
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Route Access and scale-to-zero reserve one ingress owner and can be removed safely", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-route-scale-owner-"));
+  const store = new Store(directory);
+  const calls: Array<{ domain: string; action: string }> = [];
+  const agent = {
+    platform: async (domain: string, action: string) => {
+      calls.push({ domain, action });
+      return domain === "route-policies" && action === "sync"
+        ? { target: "knotplane-route-owner" }
+        : { runningReplicas: 1, removed: true };
+    },
+    reconcile: async () => undefined,
+  } as unknown as AgentClient;
+  try {
+    const project = store.createProject("Ingress owner");
+    const environment = store.createEnvironment(project.id, "development");
+    const service = store.createService(environment.id, "web", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 80,
+      domains: ["ingress-owner.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const group = new Groups(store).create(environment.id, { name: "ingress" });
+    const context = {
+      store, agent, backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, groupId: group.id, owner: true,
+    };
+    await executeScaling(context, "scale", "configure", {
+      serviceId: service.serviceId, replicas: 1,
+    });
+    await assert.rejects(
+      () => execute(context, "access", "create", {
+        serviceId: service.serviceId, pathPrefix: "/members", mode: "member",
+      }),
+      /active scale policy/,
+    );
+
+    await executeScaling(context, "scale", "remove", { serviceId: service.serviceId });
+    const access = await execute(context, "access", "create", {
+      serviceId: service.serviceId, pathPrefix: "/members", mode: "member",
+    }) as { id: string };
+    await assert.rejects(
+      () => executeScaling(context, "scale", "configure", {
+        serviceId: service.serviceId, replicas: 1,
+      }),
+      /route access policies/,
+    );
+
+    await execute(context, "access", "delete", {
+      serviceId: service.serviceId, id: access.id,
+    });
+    await executeScaling(context, "scale", "configure", {
+      serviceId: service.serviceId, replicas: 1,
+    });
+    const scaleOwner = store.db.prepare(
+      "SELECT owner FROM ingress_policy_owners WHERE service_id=?",
+    ).get(service.serviceId) as { owner: string } | undefined;
+    assert.equal(scaleOwner?.owner, "scale");
+    assert.ok(calls.some((call) => call.domain === "route-policies" && call.action === "remove"));
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("legacy route and scale rows repair to Route Access without restoring direct ingress", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-route-scale-legacy-"));
+  const store = new Store(directory);
+  const calls: Array<{ domain: string; action: string }> = [];
+  const agent = {
+    platform: async (domain: string, action: string) => {
+      calls.push({ domain, action });
+      return domain === "route-policies" ? { target: "knotplane-route-legacy" } : { runningReplicas: 1 };
+    },
+    reconcile: async () => undefined,
+  } as unknown as AgentClient;
+  try {
+    const project = store.createProject("Legacy ingress");
+    const environment = store.createEnvironment(project.id, "development");
+    const service = store.createService(environment.id, "web", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 80,
+      domains: ["legacy-ingress.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const context = {
+      store, agent, backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, groupId: environment.id, owner: true,
+    };
+    await executeScaling(context, "scale", "configure", {
+      serviceId: service.serviceId, replicas: 1,
+    });
+    // Simulate rows created by an earlier version before ingress ownership was
+    // exclusive: member access must win over a later scale removal.
+    install(store);
+    store.db.prepare(
+      "INSERT INTO route_access_policies VALUES(?,?,?,?,?,?,?,?,?,?)",
+    ).run(
+      "2f14af2d-437f-4e43-bfec-5aae4cbd6f0f", service.serviceId,
+      environment.id, environment.id, "/members", "member", null, null,
+      Date.now(), Date.now(),
+    );
+    calls.length = 0;
+    await executeScaling(context, "scale", "remove", { serviceId: service.serviceId });
+    assert.deepEqual(calls, [{ domain: "route-policies", action: "sync" }]);
+    assert.equal(
+      store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id=?")
+        .get(service.serviceId),
+      undefined,
+    );
+    const owner = store.db.prepare(
+      "SELECT owner FROM ingress_policy_owners WHERE service_id=?",
+    ).get(service.serviceId) as { owner: string } | undefined;
+    assert.equal(owner?.owner, "route");
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("failed Route Access writes roll back membership, ownership, and the prior policy", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-route-atomic-write-"));
+  const store = new Store(directory);
+  let failSync = false;
+  const agent = {
+    platform: async (_domain: string, action: string) => {
+      if (failSync) throw new Error("proxy unavailable");
+      return action === "sync" ? { target: "knotplane-route-atomic" } : { removed: true };
+    },
+  } as unknown as AgentClient;
+  try {
+    const project = store.createProject("Route atomic writes");
+    const environment = store.createEnvironment(project.id, "development");
+    const service = store.createService(environment.id, "web", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 80,
+      domains: ["route-atomic.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const group = new Groups(store).create(environment.id, { name: "routes" });
+    const context = {
+      store, agent, backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, groupId: group.id, owner: true,
+    };
+    install(store);
+    failSync = true;
+    await assert.rejects(
+      () => execute(context, "access", "create", {
+        serviceId: service.serviceId, pathPrefix: "/members", mode: "member",
+      }),
+      /proxy unavailable/,
+    );
+    assert.equal(store.db.prepare("SELECT 1 FROM route_access_policies").get(), undefined);
+    const ownerTable = store.db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingress_policy_owners'",
+    ).get();
+    assert.equal(
+      ownerTable
+        ? store.db.prepare("SELECT 1 FROM ingress_policy_owners").get()
+        : undefined,
+      undefined,
+    );
+    assert.equal(store.db.prepare("SELECT 1 FROM platform_group_members WHERE group_id=?").get(group.id), undefined);
+
+    failSync = false;
+    const saved = await execute(context, "access", "create", {
+      serviceId: service.serviceId, pathPrefix: "/members", mode: "member",
+    }) as { id: string };
+    failSync = true;
+    await assert.rejects(
+      () => execute(context, "access", "update", {
+        serviceId: service.serviceId, id: saved.id, pathPrefix: "/changed", mode: "member",
+      }),
+      /proxy unavailable/,
+    );
+    assert.equal(
+      (store.db.prepare("SELECT path_prefix FROM route_access_policies WHERE id=?")
+        .get(saved.id) as { path_prefix: string }).path_prefix,
+      "/members",
+    );
+
+    failSync = false;
+    store.db.exec("CREATE TRIGGER reject_route_insert BEFORE INSERT ON route_access_policies WHEN NEW.path_prefix = '/rejected' BEGIN SELECT RAISE(ABORT, 'rejected insert'); END");
+    await assert.rejects(
+      () => execute(context, "access", "create", {
+        serviceId: service.serviceId, pathPrefix: "/rejected", mode: "member",
+      }),
+      /rejected insert/,
+    );
+    assert.equal(
+      (store.db.prepare("SELECT count(*) AS count FROM route_access_policies")
+        .get() as { count: number }).count,
+      1,
+    );
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Route group cleanup retains ownership for remaining access and releases it after proxy removal", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-route-cleanup-owner-"));
+  const store = new Store(directory);
+  const calls: Array<{ domain: string; action: string }> = [];
+  const agent = {
+    platform: async (domain: string, action: string) => {
+      calls.push({ domain, action });
+      if (domain === "route-policies" && action === "sync") return { target: "knotplane-route-cleanup" };
+      return { removed: true, runningReplicas: 1 };
+    },
+    reconcile: async () => undefined,
+  } as unknown as AgentClient;
+  try {
+    const project = store.createProject("Route cleanup owner");
+    const environment = store.createEnvironment(project.id, "development");
+    const service = store.createService(environment.id, "web", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 80,
+      domains: ["route-cleanup.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const first = new Groups(store).create(environment.id, { name: "first" });
+    const second = new Groups(store).create(environment.id, { name: "second" });
+    const base = {
+      store, agent, backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, owner: true,
+    };
+    await execute({ ...base, groupId: first.id }, "access", "create", {
+      serviceId: service.serviceId, pathPrefix: "/first", mode: "member",
+    });
+    await execute({ ...base, groupId: second.id }, "access", "create", {
+      serviceId: service.serviceId, pathPrefix: "/second", mode: "member",
+    });
+    await cleanupGroup({ ...base, agent }, first.id);
+    assert.equal(
+      (store.db.prepare("SELECT owner FROM ingress_policy_owners WHERE service_id=?")
+        .get(service.serviceId) as { owner: string }).owner,
+      "route",
+    );
+    assert.equal(
+      (store.db.prepare("SELECT count(*) AS count FROM route_access_policies")
+        .get() as { count: number }).count,
+      1,
+    );
+    await assert.rejects(
+      () => executeScaling({ ...base, groupId: environment.id }, "scale", "configure", {
+        serviceId: service.serviceId, replicas: 1,
+      }),
+      /route access policies/,
+    );
+    await cleanupGroup({ ...base, agent }, second.id);
+    assert.equal(store.db.prepare("SELECT 1 FROM ingress_policy_owners WHERE service_id=?").get(service.serviceId), undefined);
+    await executeScaling({ ...base, groupId: environment.id }, "scale", "configure", {
+      serviceId: service.serviceId, replicas: 1,
+    });
+    assert.ok(calls.some((call) => call.domain === "route-policies" && call.action === "remove"));
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Route group cleanup keeps the policy and owner when proxy removal fails", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-route-cleanup-retry-"));
+  const store = new Store(directory);
+  const agent = {
+    platform: async (_domain: string, action: string) => {
+      if (action === "remove") throw new Error("route proxy unavailable");
+      return { target: "knotplane-route-retry" };
+    },
+  } as unknown as AgentClient;
+  try {
+    const project = store.createProject("Route cleanup retry");
+    const environment = store.createEnvironment(project.id, "development");
+    const service = store.createService(environment.id, "web", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 80,
+      domains: ["route-cleanup-retry.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const group = new Groups(store).create(environment.id, { name: "routes" });
+    const context = {
+      store, agent, backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, groupId: group.id, owner: true,
+    };
+    await execute(context, "access", "create", {
+      serviceId: service.serviceId, pathPrefix: "/members", mode: "member",
+    });
+    await assert.rejects(
+      () => cleanupGroup({ ...context, agent }, group.id),
+      /route proxy unavailable/,
+    );
+    assert.ok(store.db.prepare("SELECT 1 FROM route_access_policies WHERE service_id=?").get(service.serviceId));
+    assert.equal(
+      (store.db.prepare("SELECT owner FROM ingress_policy_owners WHERE service_id=?")
+        .get(service.serviceId) as { owner: string }).owner,
+      "route",
+    );
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a pending Route Access sync cannot roll back an unrelated project", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-route-unrelated-write-"));
+  const store = new Store(directory);
+  let rejectSync!: (error: Error) => void;
+  let entered!: () => void;
+  const enteredSync = new Promise<void>((resolve) => { entered = resolve; });
+  const agent = {
+    platform: async () => {
+      entered();
+      return new Promise<never>((_resolve, reject) => { rejectSync = reject; });
+    },
+  } as unknown as AgentClient;
+  try {
+    const project = store.createProject("Route isolated write");
+    const environment = store.createEnvironment(project.id, "development");
+    const service = store.createService(environment.id, "web", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 80,
+      domains: ["route-isolated.example.test"], variables: {}, bindings: {}, limits: {},
+    }, null);
+    const group = new Groups(store).create(environment.id, { name: "routes" });
+    const context = {
+      store, agent, backups: {} as never, changes: {} as never,
+      environmentId: environment.id, projectId: project.id, groupId: group.id, owner: true,
+    };
+    const creating = execute(context, "access", "create", {
+      serviceId: service.serviceId, pathPrefix: "/members", mode: "member",
+    });
+    await enteredSync;
+    const unrelated = store.createProject("Must survive route failure");
+    rejectSync(new Error("route proxy unavailable"));
+    await assert.rejects(creating, /route proxy unavailable/);
+    assert.ok(store.db.prepare("SELECT 1 FROM projects WHERE id=?").get(unrelated.id));
+    assert.equal(store.db.prepare("SELECT 1 FROM route_access_policies WHERE service_id=?").get(service.serviceId), undefined);
+  } finally {
+    store.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });

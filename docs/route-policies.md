@@ -22,8 +22,29 @@ Use the platform domains below with `environmentId`, and optionally `groupId`:
 
 Cache is deliberately conservative: only unauthenticated, cookieless
 `GET`/`HEAD` requests on a public route are eligible. Replies with `Set-Cookie`,
-`Vary`, `Cache-Control: private` or `no-store` are passed through and not
-retained. Cache keys contain the route policy, epoch, path, and query string.
+`Vary`, `Cache-Control: private`, `no-cache`, or `no-store` are passed through
+and not retained; a request that asks for `no-cache`/`no-store` is also always
+a pass-through. `Range`/`If-Range` requests and `206`/`Content-Range` replies
+also bypass both cache reads and writes. Cache keys contain the route policy, epoch, public host, path,
+and query string. Entries are LRU-bounded (1,024 entries and 2 MiB per reply),
+and an oversized reply streams in full without caching rather than being
+truncated. Rate-limit identities are likewise bounded in memory. `HEAD` never
+returns a cached response body.
+
+## Ingress ownership and scaling
+
+Route Access and scale-to-zero each replace the service's public ingress
+target, so they are deliberately mutually exclusive. Enabling either one
+atomically reserves that service's ingress owner; an active scale policy blocks
+Route Access creation, and an active route policy blocks scaling. Removing a
+policy releases its reservation only after its Agent transition has completed.
+
+Older installations may contain both records. In that recovery case Knotplane
+re-synchronizes the Route Access proxy first and then removes the scale record;
+it never restores a direct/wake route while member access exists. The same
+fail-closed order is used for scale-policy and Group cleanup. Remove Route
+Access first only when intentionally returning the service to ordinary public
+ingress.
 
 The service receives neither ingress `Authorization` nor any cookies. Member
 tokens are HMAC-signed by Control, include the target route policy and expiry,

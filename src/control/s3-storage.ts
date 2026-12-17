@@ -19,6 +19,10 @@ const objectPrefix =
   /^(?!\/)(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9._/-]{0,767}$/;
 const prefix = /^(?:[A-Za-z0-9][A-Za-z0-9._-]*\/)*$/;
 const versionId = /^[A-Za-z0-9_-]{12,96}$/;
+// AWS returns upload and version IDs as opaque values. Keep delimiters and
+// controls out of the signed URL while allowing the base64-like IDs used by
+// S3-compatible providers (notably `/`, `+`, and `=`).
+const externalOpaqueId = /^[A-Za-z0-9._~%+=/-]{1,1024}$/;
 const maxObjectBytes = 64 * 1024 * 1024;
 const maxStoreBytes = 1024 * 1024 * 1024;
 const maxTtl = 30 * 24 * 60 * 60 * 1_000;
@@ -140,6 +144,30 @@ function hash(value: Uint8Array): string {
 }
 function encodedPath(key: string): string {
   return key.split("/").map(encodeURIComponent).join("/");
+}
+/** RFC 3986 encoding required by AWS SigV4 (encodeURIComponent leaves five
+ * characters unescaped that AWS requires to be percent-encoded). */
+function awsEncode(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (character) =>
+    `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+function awsPath(value: string): string {
+  return value.split("/").map(awsEncode).join("/");
+}
+function awsQuery(entries: Array<[string, string]>): string {
+  return entries.map(([key, value]) => [awsEncode(key), awsEncode(value)] as const)
+    .sort(([leftKey, leftValue], [rightKey, rightValue]) =>
+      leftKey === rightKey
+        ? leftValue < rightValue ? -1 : leftValue > rightValue ? 1 : 0
+        : leftKey < rightKey ? -1 : 1
+    ).map(([key, value]) => `${key}=${value}`).join("&");
+}
+function opaqueExternalId(value: unknown, label: string): string {
+  if (typeof value !== "string" || !externalOpaqueId.test(value)) {
+    throw new Error(`${label} is invalid`);
+  }
+  return value;
 }
 function storageBytes(store: Store, storeId: string): number {
   const objects = row<{ bytes: number }>(
@@ -412,38 +440,40 @@ function presignExternal(
   const day = date.slice(0, 8);
   const method = methodFor(operation);
   const host = new URL(config.endpoint).host;
+  const scopedKey = config.prefix + key;
+  if (!scopedKey.startsWith(config.prefix)) {
+    throw new Error("provider key escapes its configured prefix");
+  }
   const path = operation === "list"
     ? `/${config.bucket}`
-    : `/${config.bucket}/${encodedPath(config.prefix + key)}`;
-  const params = new URLSearchParams({
-    "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
-    "X-Amz-Credential":
-      `${config.accessKeyId}/${day}/${config.region}/s3/aws4_request`,
-    "X-Amz-Date": date,
-    "X-Amz-Expires": String(Math.floor(expiresMs / 1_000)),
-    "X-Amz-SignedHeaders": "host",
-  });
+    : `/${config.bucket}/${awsPath(scopedKey)}`;
+  const params: Array<[string, string]> = [
+    ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+    ["X-Amz-Credential", `${config.accessKeyId}/${day}/${config.region}/s3/aws4_request`],
+    ["X-Amz-Date", date],
+    ["X-Amz-Expires", String(Math.floor(expiresMs / 1_000))],
+    ["X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD"],
+    ["X-Amz-SignedHeaders", "host"],
+  ];
   if (operation === "list") {
-    params.set("list-type", "2");
-    params.set("prefix", config.prefix + target);
+    const scopedPrefix = config.prefix + target;
+    if (!scopedPrefix.startsWith(config.prefix)) {
+      throw new Error("provider prefix escapes its configured prefix");
+    }
+    params.push(["list-type", "2"], ["prefix", scopedPrefix]);
   }
-  if (operation === "get" && target) params.set("versionId", target);
-  if (operation === "multipart-create") params.set("uploads", "");
+  if (operation === "get" && target) params.push(["versionId", target]);
+  if (operation === "multipart-create") params.push(["uploads", ""]);
   if (operation === "multipart-upload") {
-    params.set("uploadId", text(input.uploadId, "uploadId", uuid));
-    params.set(
-      "partNumber",
-      String(positive(input.partNumber, "partNumber", 10_000, 0)),
+    params.push(
+      ["uploadId", opaqueExternalId(input.uploadId, "uploadId")],
+      ["partNumber", String(positive(input.partNumber, "partNumber", 10_000, 0))],
     );
   }
   if (operation === "multipart-complete") {
-    params.set("uploadId", text(input.uploadId, "uploadId", uuid));
+    params.push(["uploadId", opaqueExternalId(input.uploadId, "uploadId")]);
   }
-  const canonicalQuery = [...params.entries()].sort(([a], [b]) =>
-    a.localeCompare(b)
-  ).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join(
-    "&",
-  );
+  const canonicalQuery = awsQuery(params);
   const canonical =
     `${method}\n${path}\n${canonicalQuery}\nhost:${host}\n\nhost\nUNSIGNED-PAYLOAD`;
   const scope = `${day}/${config.region}/s3/aws4_request`;
@@ -456,14 +486,11 @@ function presignExternal(
     kRegion = hmac(kDate, config.region),
     kService = hmac(kRegion, "s3"),
     kSigning = hmac(kService, "aws4_request");
-  params.set(
-    "X-Amz-Signature",
-    createHmac("sha256", kSigning).update(stringToSign).digest("hex"),
-  );
+  const signature = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
   return {
     method,
-    url: `${config.endpoint}${path}?${params.toString()}`,
-    expiresAt: Date.now() + expiresMs,
+    url: `${config.endpoint}${path}?${canonicalQuery}&X-Amz-Signature=${awsEncode(signature)}`,
+    expiresAt: now.getTime() + expiresMs,
   };
 }
 
@@ -837,7 +864,9 @@ export async function execute(
     const target = operation === "list"
       ? raw.prefix === undefined ? "" : text(raw.prefix, "prefix", objectPrefix)
       : operation === "get" && raw.versionId !== undefined
-      ? text(raw.versionId, "versionId", versionId)
+      ? item.backend === "s3"
+        ? opaqueExternalId(raw.versionId, "versionId")
+        : text(raw.versionId, "versionId", versionId)
       : "";
     if (item.backend === "s3") {
       const result = presignExternal(

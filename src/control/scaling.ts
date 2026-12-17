@@ -1,5 +1,13 @@
 import type { PlatformContext, PlatformDeps } from "./platform-contract.ts";
 import { Groups } from "./groups.ts";
+import {
+  claimIngressOwner,
+  hasRoutePolicies,
+  releaseIngressOwner,
+  serializeIngressMutation,
+  setIngressOwner,
+  synchronizeService,
+} from "./route-policies.ts";
 import type { ServiceRow } from "./store.ts";
 import type { ServiceSpec } from "./types.ts";
 
@@ -136,6 +144,12 @@ function hasInboundPrivateLink(context: PlatformContext, publicService: ServiceR
   return false;
 }
 
+function hasRouteAccessPolicy(context: PlatformContext, serviceId: string): boolean {
+  // Route policy and wake proxy both own the same public Traefik target. Do
+  // not configure a second ingress owner that could bypass member access.
+  return hasRoutePolicies(context.store, serviceId);
+}
+
 function agentInput(context: PlatformContext, current: ServiceRow): Record<string, unknown> {
   return {
     instanceId: context.store.instanceId(), projectId: context.projectId,
@@ -184,6 +198,54 @@ function validatePolicy(input: Row): { replicas: number; minReplicas: number; ma
     wakeTimeoutMs: input.wakeTimeoutMs === undefined ? 30_000 : integer(input.wakeTimeoutMs, "wakeTimeoutMs", 1_000, 120_000),
     wakeConcurrency: input.wakeConcurrency === undefined ? 16 : integer(input.wakeConcurrency, "wakeConcurrency", 1, 64),
   };
+}
+
+function persistPolicy(
+  context: PlatformContext,
+  current: ServiceRow,
+  next: ReturnType<typeof validatePolicy>,
+  now: number,
+): void {
+  context.store.db.prepare(`INSERT INTO scale_policies(service_id,project_id,environment_id,group_id,revision_id,replicas,idle_ms,min_replicas,max_replicas,wake_timeout_ms,wake_concurrency,updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(service_id) DO UPDATE SET group_id = excluded.group_id, revision_id = excluded.revision_id, replicas = excluded.replicas, idle_ms = excluded.idle_ms, min_replicas = excluded.min_replicas, max_replicas = excluded.max_replicas, wake_timeout_ms = excluded.wake_timeout_ms, wake_concurrency = excluded.wake_concurrency, updated_at = excluded.updated_at`)
+    .run(current.id, context.projectId, context.environmentId, context.groupId, current.revisionId, next.replicas, next.idleMs, next.minReplicas, next.maxReplicas, next.wakeTimeoutMs, next.wakeConcurrency, now);
+}
+
+function ingressOwner(store: PlatformDeps["store"], serviceId: string): "route" | "scale" | null {
+  try {
+    return (store.db.prepare("SELECT owner FROM ingress_policy_owners WHERE service_id=?")
+      .get(serviceId) as { owner: "route" | "scale" } | undefined)?.owner ?? null;
+  } catch (error) {
+    if (error instanceof Error && /no such table: ingress_policy_owners/.test(error.message))
+      return null;
+    throw error;
+  }
+}
+
+function restoreIngressOwner(
+  store: PlatformDeps["store"],
+  serviceId: string,
+  owner: "route" | "scale" | null,
+): void {
+  if (owner) setIngressOwner(store, serviceId, owner);
+  else releaseIngressOwner(store, serviceId, "scale");
+}
+
+function atomicScaleWrite<T>(
+  store: PlatformDeps["store"],
+  operation: () => T,
+): T {
+  const savepoint = `scale_policy_${Math.random().toString(36).slice(2)}`;
+  store.db.exec(`SAVEPOINT ${savepoint}`);
+  try {
+    const result = operation();
+    store.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+    return result;
+  } catch (error) {
+    store.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint}`);
+    throw error;
+  }
 }
 
 function explicitGroupIsActive(context: PlatformContext): boolean {
@@ -242,6 +304,13 @@ export async function cleanupGroup(deps: PlatformDeps, groupId: string): Promise
       const scoped = scopedService(deps, current);
       if (!scoped) {
         deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ? AND group_id = ?").run(String(current.service_id), groupId);
+        releaseIngressOwner(deps.store, String(current.service_id), "scale");
+        return;
+      }
+      if (hasRoutePolicies(deps.store, scoped.service.id)) {
+        await synchronizeService(deps.store, deps.agent, scoped.service);
+        setIngressOwner(deps.store, scoped.service.id, "route");
+        deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ? AND group_id = ?").run(String(current.service_id), groupId);
         return;
       }
       await removeAgentScale(scoped.context, scoped.service);
@@ -250,6 +319,7 @@ export async function cleanupGroup(deps: PlatformDeps, groupId: string): Promise
       // Do not delete a policy reconfigured by another Group after the Agent
       // work completed. That later Group now owns the next lifecycle action.
       deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ? AND group_id = ?").run(String(current.service_id), groupId);
+      releaseIngressOwner(deps.store, scoped.service.id, "scale");
     });
   }
 }
@@ -264,45 +334,89 @@ export async function execute(context: PlatformContext, domain: string, action: 
   }
   const serviceId = typeof input.serviceId === "string" ? input.serviceId : "";
   const current = service(context, serviceId);
-  return serializeService(context.store, current.id, async () => {
+  return serializeService(context.store, current.id, () =>
+    serializeIngressMutation(context.store, current.id, async () => {
   if (action === "configure") {
     if (!explicitGroupIsActive(context)) throw new Error("Group is unavailable in this environment");
+    if (hasRouteAccessPolicy(context, current.id)) {
+      throw new Error(
+        "A service with route access policies cannot use the scale policy",
+      );
+    }
     if (hasInboundPrivateLink(context, current))
       throw new Error("A service with private links cannot use the scale policy");
     const next = validatePolicy(input);
     const now = Date.now();
-    // The Agent proves every candidate and atomically publishes the wake route
-    // before this durable policy is recorded. A rejected rollout leaves the
-    // previous policy/status intact.
-    const result = await context.agent.platform("scaling", "sync", { request: agentInput(context, current), ...next });
+    const previous = context.store.db.prepare(
+      "SELECT * FROM scale_policies WHERE service_id=?",
+    ).get(current.id) as Row | undefined;
+    const previousOwner = ingressOwner(context.store, current.id);
+    // Reserve ingress synchronously, but do not expose an unconfirmed scale
+    // row to Group cleanup while the Agent is still publishing the wake proxy.
+    // This keeps configure/delete interleavings non-blocking.
+    atomicScaleWrite(context.store, () => {
+      if (!claimIngressOwner(context.store, current.id, "scale")) {
+        throw new Error(
+          "A service with route access policies cannot use the scale policy",
+        );
+      }
+    });
+    let result: unknown;
+    try {
+      result = await context.agent.platform("scaling", "sync", {
+        request: agentInput(context, current),
+        ...next,
+      });
+    } catch (error) {
+      atomicScaleWrite(context.store, () => {
+        restoreIngressOwner(context.store, current.id, previousOwner);
+      });
+      throw error;
+    }
+    try {
+      atomicScaleWrite(context.store, () => {
+        persistPolicy(context, current, next, now);
+      });
+    } catch (error) {
+      // The Agent already accepted the new wake route, so restore its prior
+      // ingress before releasing the reservation. The DB still contains the
+      // prior row because persistence itself rolled back.
+      if (previous) {
+        await context.agent.platform("scaling", "sync", {
+          request: agentInput(context, current),
+          replicas: Number(previous.replicas),
+          idleMs: previous.idle_ms === null ? null : Number(previous.idle_ms),
+          minReplicas: Number(previous.min_replicas),
+          maxReplicas: Number(previous.max_replicas),
+          wakeTimeoutMs: Number(previous.wake_timeout_ms),
+          wakeConcurrency: Number(previous.wake_concurrency),
+        }).catch(() => undefined);
+      } else await removeAgentScale(context, current).catch(() => undefined);
+      atomicScaleWrite(context.store, () => {
+        restoreIngressOwner(context.store, current.id, previousOwner);
+      });
+      throw error;
+    }
     // A Group can expire or be deleted while its Agent sync is in flight.
     // Do not persist a new policy for that now-inactive owner. Ask the Agent
     // to restore the direct route, and leave a durable task for any transient
     // Agent/reconciler failure.
     if (!explicitGroupIsActive(context)) {
       const groups = new Groups(context.store);
-      // Persist a reclaimable marker before the compensating Agent call. If
-      // that call fails, the Group cleanup queue has enough information to
-      // retry instead of leaving an untracked wake proxy behind.
-      context.store.db.prepare(`INSERT INTO scale_policies(service_id,project_id,environment_id,group_id,revision_id,replicas,idle_ms,min_replicas,max_replicas,wake_timeout_ms,wake_concurrency,updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(service_id) DO UPDATE SET group_id = excluded.group_id, revision_id = excluded.revision_id, replicas = excluded.replicas, idle_ms = excluded.idle_ms, min_replicas = excluded.min_replicas, max_replicas = excluded.max_replicas, wake_timeout_ms = excluded.wake_timeout_ms, wake_concurrency = excluded.wake_concurrency, updated_at = excluded.updated_at`)
-        .run(current.id, context.projectId, context.environmentId, context.groupId, current.revisionId, next.replicas, next.idleMs, next.minReplicas, next.maxReplicas, next.wakeTimeoutMs, next.wakeConcurrency, now);
+      // The savepoint above has already persisted a reclaimable marker before
+      // this compensating call. A failed remove can therefore be retried.
       groups.queueInactiveScalingCleanup();
       try {
         await removeAgentScale(context, current);
         if (!requiresGitHubAppSource(context, current))
           await context.agent.reconcile(agentInput(context, current) as never);
         context.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ? AND group_id = ?").run(current.id, context.groupId);
+        releaseIngressOwner(context.store, current.id, "scale");
       } finally {
         groups.queueInactiveScalingCleanup();
       }
       throw new Error("Group is unavailable in this environment");
     }
-    context.store.db.prepare(`INSERT INTO scale_policies(service_id,project_id,environment_id,group_id,revision_id,replicas,idle_ms,min_replicas,max_replicas,wake_timeout_ms,wake_concurrency,updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(service_id) DO UPDATE SET group_id = excluded.group_id, revision_id = excluded.revision_id, replicas = excluded.replicas, idle_ms = excluded.idle_ms, min_replicas = excluded.min_replicas, max_replicas = excluded.max_replicas, wake_timeout_ms = excluded.wake_timeout_ms, wake_concurrency = excluded.wake_concurrency, updated_at = excluded.updated_at`)
-      .run(current.id, context.projectId, context.environmentId, context.groupId, current.revisionId, next.replicas, next.idleMs, next.minReplicas, next.maxReplicas, next.wakeTimeoutMs, next.wakeConcurrency, now);
     return { ...next, serviceId: current.id, updatedAt: now, status: result };
   }
   if (action === "status") {
@@ -313,8 +427,18 @@ export async function execute(context: PlatformContext, domain: string, action: 
   if (action === "remove") {
     const prior = context.store.db.prepare("SELECT 1 FROM scale_policies WHERE service_id = ? AND environment_id = ? AND group_id = ?").get(current.id, context.environmentId, context.groupId);
     if (!prior) return { serviceId: current.id, removed: false };
+    if (hasRoutePolicies(context.store, current.id)) {
+      // Legacy databases may have both rows. Reassert the authenticated Route
+      // Access proxy rather than asking the scale Agent to restore plaintext
+      // direct ingress while member access remains configured.
+      await synchronizeService(context.store, context.agent, current);
+      setIngressOwner(context.store, current.id, "route");
+      context.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ?").run(current.id);
+      return { serviceId: current.id, removed: true };
+    }
     await removeAgentScale(context, current);
     context.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ?").run(current.id);
+    releaseIngressOwner(context.store, current.id, "scale");
     // The Agent restores a GitHub App source only from its existing primary.
     // Re-running the ordinary reconciler here could bypass the short-lived
     // App archive path after it was intentionally removed.
@@ -323,7 +447,8 @@ export async function execute(context: PlatformContext, domain: string, action: 
     return { serviceId: current.id, removed: true };
   }
   throw new Error("Scaling action is unsupported");
-  });
+    }),
+  );
 }
 
 export async function tick(deps: PlatformDeps): Promise<void> {
@@ -361,9 +486,22 @@ export async function tick(deps: PlatformDeps): Promise<void> {
     if (!revision) return;
     const spec = JSON.parse(revision.spec_json) as ServiceSpec;
     const full = { ...serviceRow, projectId: environment.projectId, spec } as ServiceRow;
+    if (hasRoutePolicies(deps.store, full.id)) {
+      // Older databases could contain both policy types. Route policies are
+      // the stricter ingress owner. Reinstall that proxy before removing the
+      // scale row so the public wake proxy can never become an auth bypass.
+      // Obsolete wake containers are intentionally left unreachable here.
+      // Their next Agent maintenance pass can remove them without a direct
+      // public route transition.
+      await synchronizeService(deps.store, deps.agent, full);
+      setIngressOwner(deps.store, full.id, "route");
+      deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ?").run(full.id);
+      return;
+    }
     if (serviceRow.desired !== "running") {
       await removeAgentScale({ ...deps, environmentId: environment.id, projectId: environment.projectId, groupId: String(row.group_id), owner: true }, full, true).catch(() => undefined);
       deps.store.db.prepare("DELETE FROM scale_policies WHERE service_id = ?").run(String(row.service_id));
+      releaseIngressOwner(deps.store, full.id, "scale");
       return;
     }
     const reported = await deps.agent.platform("scaling", "status", { serviceId: full.id }).catch(() => null) as { revisionId?: unknown } | null;

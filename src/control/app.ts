@@ -22,6 +22,7 @@ import { GitHub } from "./github.ts";
 import { GitHubApp } from "./github-app.ts";
 import { gitHubAppImportFingerprint, gitHubAppImportRequest } from "./github-import.ts";
 import { Backups } from "./backups.ts";
+import { ServiceVolumeBackups } from "./service-volume-backups.ts";
 import { ApprovalRequired, Platform } from "./platform.ts";
 import { collectRpcUsage, rpcUsage } from "./rpc-runtime.ts";
 import { PasskeyError, PasskeyManager } from "./passkeys.ts";
@@ -43,6 +44,7 @@ interface AppDependencies {
   github?: GitHub;
   githubApp?: GitHubApp;
   backups?: Backups;
+  serviceVolumeBackups?: ServiceVolumeBackups;
   platform?: Platform;
   passkeys?: PasskeyManager | null;
 }
@@ -279,6 +281,7 @@ export function createApp(dependencies: AppDependencies): Hono {
   changes.setServiceCreationHook((changeId, serviceId) => github.materializeImport(changeId, serviceId));
   changes.setChangeTerminalHook((changeId) => github.cancelImport(changeId));
   const backups = dependencies.backups ?? new Backups(store, resources, agent);
+  const serviceVolumeBackups = dependencies.serviceVolumeBackups ?? new ServiceVolumeBackups(store, agent);
   const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
   const passkeys = dependencies.passkeys ?? null;
   const app = new Hono();
@@ -731,6 +734,105 @@ export function createApp(dependencies: AppDependencies): Hono {
     } catch (failure) {
       return error(failure instanceof Error ? failure.message : "Could not create backup", 409);
     }
+  });
+  app.get("/api/v1/service-volume-backups", (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const serviceId = context.req.query("serviceId") ?? "";
+    if (!/^[0-9a-f-]{36}$/i.test(serviceId)) return error("A serviceId is required");
+    const scopeDenied = requireServiceScope(context.req.raw, store, "owner", serviceId);
+    if (scopeDenied) return scopeDenied;
+    try { return context.json({ items: serviceVolumeBackups.list(serviceId), policies: serviceVolumeBackups.policies(serviceId) }); }
+    catch (failure) { return error(failure instanceof Error ? failure.message : "Could not list service volume backups", 409); }
+  });
+  app.get("/api/v1/service-volume-backups/:id", (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const job = serviceVolumeBackups.get(context.req.param("id"));
+    return job ? context.json(job) : error("Service volume backup not found", 404);
+  });
+  app.delete("/api/v1/service-volume-backups/:id", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const job = serviceVolumeBackups.get(context.req.param("id"));
+    if (!job) return error("Service volume backup not found", 404);
+    try {
+      await serviceVolumeBackups.delete(job.id);
+      return context.json({ deleted: true });
+    } catch (failure) { return error(failure instanceof Error ? failure.message : "Could not delete service volume backup", 409); }
+  });
+  app.post("/api/v1/service-volume-backups/:id/verify", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const job = serviceVolumeBackups.get(context.req.param("id"));
+    if (!job) return error("Service volume backup not found", 404);
+    try { return context.json(await serviceVolumeBackups.verify(job.id)); }
+    catch (failure) { return error(failure instanceof Error ? failure.message : "Could not verify service volume backup", 409); }
+  });
+  app.post("/api/v1/service-volume-backups", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const serviceId = stringField(body?.serviceId, "serviceId", /^[0-9a-f-]{36}$/i);
+    const volumeName = stringField(body?.volumeName, "volumeName", /^[a-z][a-z0-9-]{0,62}$/);
+    if (!serviceId || !volumeName) return error("A serviceId and named volumeName are required");
+    const scopeDenied = requireServiceScope(context.req.raw, store, "owner", serviceId);
+    if (scopeDenied) return scopeDenied;
+    try {
+      const job = serviceVolumeBackups.create(serviceId, volumeName, context.req.header("idempotency-key")?.slice(0, 160));
+      void serviceVolumeBackups.tick();
+      return context.json(job, 202);
+    } catch (failure) { return error(failure instanceof Error ? failure.message : "Could not create service volume backup", 409); }
+  });
+  app.post("/api/v1/service-volume-backups/:id/restore", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const targetServiceId = stringField(body?.targetServiceId, "targetServiceId", /^[0-9a-f-]{36}$/i);
+    const targetVolumeName = stringField(body?.targetVolumeName, "targetVolumeName", /^[a-z][a-z0-9-]{0,62}$/);
+    if (!targetServiceId || !targetVolumeName) return error("A targetServiceId and named targetVolumeName are required");
+    const job = serviceVolumeBackups.get(context.req.param("id"));
+    if (!job) return error("Service volume backup not found", 404);
+    const targetDenied = requireServiceScope(context.req.raw, store, "owner", targetServiceId);
+    const directDenied = serviceDirectWriteDenied(store, targetServiceId);
+    if (targetDenied || directDenied) return targetDenied ?? directDenied!;
+    try {
+      const restore = serviceVolumeBackups.restore(job.id, targetServiceId, targetVolumeName, context.req.header("idempotency-key")?.slice(0, 160));
+      void serviceVolumeBackups.tick();
+      return context.json(restore, 202);
+    } catch (failure) { return error(failure instanceof Error ? failure.message : "Could not restore service volume backup", 409); }
+  });
+  app.post("/api/v1/service-volume-backups/policies", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const serviceId = stringField(body?.serviceId, "serviceId", /^[0-9a-f-]{36}$/i);
+    const volumeName = stringField(body?.volumeName, "volumeName", /^[a-z][a-z0-9-]{0,62}$/);
+    const intervalMinutes = body?.intervalMinutes;
+    const retainCount = body?.retainCount;
+    if (!serviceId || !volumeName || !Number.isInteger(intervalMinutes) || !Number.isInteger(retainCount)) return error("A serviceId, volumeName, intervalMinutes, and retainCount are required");
+    const scopeDenied = requireServiceScope(context.req.raw, store, "owner", serviceId);
+    if (scopeDenied) return scopeDenied;
+    try {
+      const policy = serviceVolumeBackups.createPolicy(serviceId, volumeName, intervalMinutes as number, retainCount as number);
+      void serviceVolumeBackups.tick();
+      return context.json(policy, 201);
+    } catch (failure) { return error(failure instanceof Error ? failure.message : "Could not create service volume backup policy", 409); }
+  });
+  app.delete("/api/v1/service-volume-backups/policies/:id", (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const policy = serviceVolumeBackups.policy(context.req.param("id"));
+    if (!policy) return error("Service volume backup policy not found", 404);
+    const scopeDenied = requireServiceScope(context.req.raw, store, "owner", policy.serviceId);
+    if (scopeDenied) return scopeDenied;
+    return serviceVolumeBackups.deletePolicy(policy.id) ? context.json({ deleted: true }) : error("Service volume backup policy not found", 404);
   });
   app.get("/api/v1/backups/:id", (context) => {
     const denied = requireOwner(context.req.raw, store);

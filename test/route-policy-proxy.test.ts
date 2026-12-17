@@ -11,6 +11,32 @@ async function listen(server: http.Server): Promise<number> {
 async function close(server: http.Server): Promise<void> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
+async function rawRequest(
+  port: number,
+  path: string,
+  options: { method?: string; host?: string; headers?: http.OutgoingHttpHeaders } = {},
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const request = http.request({
+      hostname: "127.0.0.1",
+      port,
+      path,
+      method: options.method ?? "GET",
+      headers: { ...(options.host ? { host: options.host } : {}), ...options.headers },
+    }, (response) => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      response.once("error", reject);
+      response.once("end", () => resolve({
+        status: response.statusCode ?? 0,
+        headers: response.headers,
+        body: Buffer.concat(chunks),
+      }));
+    });
+    request.once("error", reject);
+    request.end();
+  });
+}
 function token(key: string, policyId: string): string {
   const value = Buffer.from(
     JSON.stringify({
@@ -154,6 +180,104 @@ test("trusted ingress uses only the right-most valid XFF hop", async () => {
       200,
       "invalid XFF must safely fall back to the peer IP",
     );
+  } finally {
+    await Promise.all([close(proxy), close(backend)]);
+  }
+});
+
+test("route cache streams oversized replies intact and never shares unsafe or host-specific entries", async () => {
+  let largeCalls = 0;
+  let hostCalls = 0;
+  let noCacheCalls = 0;
+  let rangeCalls = 0;
+  const oversized = Buffer.alloc(2 * 1024 * 1024 + 257, "z");
+  const backend = http.createServer((request, response) => {
+    if (request.url === "/large") {
+      largeCalls += 1;
+      response.writeHead(200, { "content-type": "application/octet-stream" });
+      response.end(oversized);
+      return;
+    }
+    if (request.url === "/no-cache") {
+      noCacheCalls += 1;
+      response.writeHead(200, { "cache-control": "no-cache" }).end(`no-cache-${noCacheCalls}`);
+      return;
+    }
+    if (request.url === "/range") {
+      rangeCalls += 1;
+      if (request.headers.range) {
+        response.writeHead(206, {
+          "content-range": "bytes 0-2/12",
+          "content-type": "text/plain",
+        }).end("par");
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/plain" }).end(`range-full-${rangeCalls}`);
+      return;
+    }
+    hostCalls += 1;
+    response.writeHead(200, { "content-type": "text/plain" }).end(`host-${hostCalls}`);
+  });
+  const backendPort = await listen(backend);
+  const proxy = createRoutePolicyProxyServer({
+    serviceId: "route",
+    backendHost: "localhost",
+    backendPort,
+    signingKey: "k".repeat(32),
+    policies: [{
+      id: "public",
+      pathPrefix: "/",
+      mode: "public",
+      cache: { ttlSeconds: 60, epoch: 1 },
+    }],
+  });
+  const port = await listen(proxy);
+  try {
+    const firstLarge = await rawRequest(port, "/large");
+    const secondLarge = await rawRequest(port, "/large");
+    assert.equal(firstLarge.headers["x-knotplane-cache"], "BYPASS");
+    assert.equal(secondLarge.headers["x-knotplane-cache"], "BYPASS");
+    assert.deepEqual(firstLarge.body, oversized);
+    assert.deepEqual(secondLarge.body, oversized);
+    assert.equal(largeCalls, 2, "oversized replies must stream rather than cache a truncated body");
+
+    const firstHost = await rawRequest(port, "/host", { host: "one.example.test" });
+    const secondHost = await rawRequest(port, "/host", { host: "two.example.test" });
+    const repeatHost = await rawRequest(port, "/host", { host: "one.example.test" });
+    assert.equal(firstHost.headers["x-knotplane-cache"], "MISS");
+    assert.equal(secondHost.headers["x-knotplane-cache"], "MISS");
+    assert.equal(repeatHost.headers["x-knotplane-cache"], "HIT");
+    assert.equal(hostCalls, 2, "a cached response cannot cross public hostnames");
+
+    const firstNoCache = await rawRequest(port, "/no-cache");
+    const secondNoCache = await rawRequest(port, "/no-cache");
+    assert.equal(firstNoCache.headers["x-knotplane-cache"], "BYPASS");
+    assert.equal(secondNoCache.headers["x-knotplane-cache"], "BYPASS");
+    assert.equal(noCacheCalls, 2);
+
+    const partialFirst = await rawRequest(port, "/range", {
+      headers: { range: "bytes=0-2" },
+    });
+    assert.equal(partialFirst.status, 206);
+    assert.equal(partialFirst.headers["x-knotplane-cache"], "BYPASS");
+    const fullAfterRange = await rawRequest(port, "/range");
+    assert.equal(fullAfterRange.headers["x-knotplane-cache"], "MISS");
+    const fullHit = await rawRequest(port, "/range");
+    assert.equal(fullHit.headers["x-knotplane-cache"], "HIT");
+    const partialAfterFull = await rawRequest(port, "/range", {
+      headers: { range: "bytes=0-2" },
+    });
+    assert.equal(partialAfterFull.status, 206);
+    assert.equal(partialAfterFull.headers["x-knotplane-cache"], "BYPASS");
+    const ifRange = await rawRequest(port, "/range", {
+      headers: { "if-range": "an-etag" },
+    });
+    assert.equal(ifRange.headers["x-knotplane-cache"], "BYPASS");
+    assert.equal(rangeCalls, 4, "Range and If-Range must bypass both cache reads and writes");
+
+    const head = await rawRequest(port, "/host", { method: "HEAD", host: "one.example.test" });
+    assert.equal(head.status, 200);
+    assert.equal(head.body.length, 0, "HEAD must not return a cached response body");
   } finally {
     await Promise.all([close(proxy), close(backend)]);
   }

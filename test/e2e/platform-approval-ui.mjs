@@ -69,6 +69,20 @@ async function waitFor(label, task, timeoutMs = 10_000) {
   throw new Error(`${label}: ${failure}`);
 }
 
+async function waitForSignal(label, signal, timeoutMs = 5_000) {
+  let timer;
+  try {
+    await Promise.race([
+      signal,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function cookieValue(response) {
   const match = response.headers.get("set-cookie")?.match(
     /(?:^|,\s*)kp_session=([^;]+)/,
@@ -152,6 +166,7 @@ const control = spawn(process.execPath, ["src/control/main.ts"], {
 });
 
 let browser;
+let releaseDelayedApproval = null;
 try {
   await waitFor("Control did not start", async () => {
     const response = await fetch(new URL("/api/v1/session", origin));
@@ -236,6 +251,10 @@ try {
   })).body.streams;
   assert.equal(cancelledStreams.length, 0, "cancelled stream planning must not create a stream");
 
+  let approvalResponseReady;
+  const approvalResponsePending = new Promise((resolveReady) => {
+    approvalResponseReady = resolveReady;
+  });
   const delayedApproval = async (route) => {
     let body = {};
     try {
@@ -245,8 +264,22 @@ try {
     }
     if (!body.approval) return route.continue();
     const response = await route.fetch();
-    await new Promise((done) => setTimeout(done, 500));
-    await route.fulfill({ response });
+    approvalResponseReady();
+    try {
+      await new Promise((resolveRelease, rejectRelease) => {
+        const timer = setTimeout(
+          () => rejectRelease(new Error("approval response release timed out")),
+          5_000,
+        );
+        releaseDelayedApproval = () => {
+          clearTimeout(timer);
+          resolveRelease();
+        };
+      });
+      await route.fulfill({ response });
+    } finally {
+      releaseDelayedApproval = null;
+    }
   };
   await page.route("**/api/v1/platform/streams/create", delayedApproval);
   await streamForm.getByRole("button", { name: "ストリームを作成" }).click();
@@ -255,6 +288,7 @@ try {
   const approving = approvalModal.getByRole("button", { name: "承認中…" });
   await approving.waitFor({ state: "visible", timeout: 2_000 });
   assert.equal(await approving.isDisabled(), true);
+  await waitForSignal("approval response did not reach the route gate", approvalResponsePending);
   const backdropPoint = await approvalBackdrop.evaluate((element) => {
     const bounds = element.getBoundingClientRect();
     const x = Math.min(bounds.width - 1, 4);
@@ -269,12 +303,13 @@ try {
   await approvalBackdrop.click({
     position: { x: backdropPoint.x, y: backdropPoint.y },
   });
-  await page.waitForTimeout(75);
   assert.equal(
     await approvalBackdrop.isVisible(),
     true,
     "backdrop clicks must not cancel an in-flight approval",
   );
+  assert.ok(releaseDelayedApproval, "the in-flight approval must remain held until the assertion completes");
+  releaseDelayedApproval();
   await approvalBackdrop.waitFor({ state: "hidden", timeout: 5_000 });
   await page.unroute("**/api/v1/platform/streams/create", delayedApproval);
   await streamsCard.locator(".extension-details", { hasText: streamName }).waitFor({
@@ -365,6 +400,7 @@ try {
   await context.close();
   console.log("Protected Platform approval browser check passed.");
 } finally {
+  releaseDelayedApproval?.();
   await browser?.close().catch(() => {});
   await stop(control);
   await rm(dataDirectory, { recursive: true, force: true });

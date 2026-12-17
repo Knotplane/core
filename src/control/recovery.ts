@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { PlatformContext, PlatformDeps } from "./platform-contract.ts";
 import { executePitr, tickPitr } from "./pitr.ts";
+import { collectRuntimeAlerts, runtimeAlertConfig, type RuntimeAlert } from "./alert-monitor.ts";
 
 type PolicyRow = {
   id: string; environment_id: string; resource_id: string; interval_minutes: number;
@@ -17,6 +18,7 @@ const retainMinimum = 1;
 const retainMaximum = 365;
 const urlMaximum = 2_048;
 const activeTicks = new WeakSet<object>();
+const nextRuntimeAlertCheck = new WeakMap<object, number>();
 type GenerationRow = { backup_id: string; policy_id: string; offsite_status: string; offsite_attempts: number; offsite_next_at: number; offsite_error: string | null };
 
 function object(value: unknown): Record<string, unknown> {
@@ -87,6 +89,14 @@ export function install(store: PlatformDeps["store"]): void {
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS recovery_alert_delivery_ready ON recovery_alert_deliveries(status, next_attempt_at);
+    CREATE TABLE IF NOT EXISTS recovery_alert_observations (
+      observation_key TEXT PRIMARY KEY,
+      environment_id TEXT NOT NULL REFERENCES environments(id),
+      active INTEGER NOT NULL,
+      generation INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS recovery_alert_observation_environment ON recovery_alert_observations(environment_id, active);
     CREATE TABLE IF NOT EXISTS recovery_generations (
       backup_id TEXT PRIMARY KEY REFERENCES backups(id) ON DELETE CASCADE,
       policy_id TEXT NOT NULL,
@@ -197,6 +207,7 @@ export async function tick(deps: PlatformDeps): Promise<void> {
   install(deps.store);
   await retainAndCopy(deps);
   await deliverFailures(deps);
+  await deliverRuntimeAlerts(deps);
   const row = deps.store.db.prepare("SELECT * FROM recovery_policies WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at LIMIT 1").get(Date.now()) as PolicyRow | undefined;
   if (!row) return;
   const resource = deps.store.resources.resourceInstance(row.resource_id);
@@ -285,40 +296,137 @@ function signingKey(): Buffer | null {
   return value && value.length >= 32 && value.length <= 512 ? Buffer.from(value, "utf8") : null;
 }
 
+type AlertPayload = { event: string; id: string; environmentId: string; occurredAt: number; kind?: string };
+
 /** Sends only opaque operation metadata to an operator allowlisted HTTPS hook. */
-async function deliverFailures(deps: PlatformDeps): Promise<void> {
+async function deliverAlert(deps: PlatformDeps, eventKey: string, payload: AlertPayload): Promise<void> {
   const key = signingKey();
   if (!key) return;
-  const failures = deps.store.db.prepare("SELECT id,environment_id,kind,error,created_at FROM backups WHERE status = 'failed' ORDER BY completed_at LIMIT 20")
-    .all() as Array<{ id: string; environment_id: string; kind: string; error: string | null; created_at: number }>;
+  const existing = deps.store.db.prepare("SELECT status,next_attempt_at FROM recovery_alert_deliveries WHERE event_key = ?").get(eventKey) as { status: string; next_attempt_at: number } | undefined;
+  if (existing?.status === "delivered" || (existing && existing.next_attempt_at > Date.now())) return;
+  const target = deps.store.db.prepare("SELECT encrypted_endpoint FROM recovery_alerts WHERE environment_id = ?").get(payload.environmentId) as { encrypted_endpoint: string } | undefined;
+  if (!target) return;
+  let endpoint: string;
+  try { endpoint = deps.store.vault.decrypt<{ endpoint: string }>(target.encrypted_endpoint).endpoint; }
+  catch { return; }
+  let parsed: URL;
+  try { parsed = new URL(endpoint); } catch { return; }
+  if (!allowedAlert(parsed)) return;
+  const body = JSON.stringify({ version: 1, ...payload });
+  const signature = createHmac("sha256", key).update(body).digest("hex");
+  const now = Date.now();
+  try {
+    const response = await fetch(parsed, { method: "POST", headers: { "content-type": "application/json", "x-knotplane-signature": `sha256=${signature}`, "x-knotplane-event": payload.event }, body, signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    deps.store.db.prepare(`INSERT INTO recovery_alert_deliveries(event_key,environment_id,status,attempts,next_attempt_at,created_at,updated_at) VALUES (?, ?, 'delivered', 1, ?, ?, ?)
+      ON CONFLICT(event_key) DO UPDATE SET status='delivered',attempts=recovery_alert_deliveries.attempts+1,next_attempt_at=excluded.next_attempt_at,updated_at=excluded.updated_at`).run(eventKey, payload.environmentId, now, now, now);
+    audit(deps, "system", "recovery.alert_delivered", payload.id, payload.event);
+  } catch {
+    const previousAttempts = deps.store.db.prepare("SELECT attempts FROM recovery_alert_deliveries WHERE event_key = ?").get(eventKey) as { attempts: number } | undefined;
+    const attempts = (previousAttempts?.attempts ?? 0) + 1;
+    const next = now + Math.min(60 * 60_000, 1_000 * 2 ** Math.min(attempts, 12));
+    deps.store.db.prepare(`INSERT INTO recovery_alert_deliveries(event_key,environment_id,status,attempts,next_attempt_at,created_at,updated_at) VALUES (?, ?, 'failed', ?, ?, ?, ?)
+      ON CONFLICT(event_key) DO UPDATE SET status='failed',attempts=excluded.attempts,next_attempt_at=excluded.next_attempt_at,updated_at=excluded.updated_at`).run(eventKey, payload.environmentId, attempts, next, now, now);
+    audit(deps, "system", "recovery.alert_failed", payload.id, payload.event);
+  }
+}
+
+/** Avoid recording a condition as notified before an operator can receive it. */
+function runtimeAlertDeliveryConfigured(deps: PlatformDeps, environmentId: string): boolean {
+  if (!signingKey()) return false;
+  const target = deps.store.db.prepare("SELECT encrypted_endpoint FROM recovery_alerts WHERE environment_id = ?").get(environmentId) as { encrypted_endpoint: string } | undefined;
+  if (!target) return false;
+  try {
+    const parsed = new URL(deps.store.vault.decrypt<{ endpoint: string }>(target.encrypted_endpoint).endpoint);
+    return allowedAlert(parsed);
+  } catch {
+    return false;
+  }
+}
+
+async function deliverFailures(deps: PlatformDeps): Promise<void> {
+  if (!signingKey()) return;
+  const failures = deps.store.db.prepare(`SELECT backups.id,backups.environment_id,backups.kind,backups.created_at
+    FROM backups
+    INNER JOIN recovery_alerts ON recovery_alerts.environment_id = backups.environment_id
+    LEFT JOIN recovery_alert_deliveries ON recovery_alert_deliveries.event_key = ('backup.failed:' || backups.id)
+    WHERE backups.status = 'failed'
+      AND (recovery_alert_deliveries.event_key IS NULL
+        OR (recovery_alert_deliveries.status != 'delivered' AND recovery_alert_deliveries.next_attempt_at <= ?))
+    ORDER BY backups.completed_at
+    LIMIT 20`).all(Date.now()) as Array<{ id: string; environment_id: string; kind: string; created_at: number }>;
   for (const failure of failures) {
     const eventKey = `backup.failed:${failure.id}`;
-    const existing = deps.store.db.prepare("SELECT status,next_attempt_at FROM recovery_alert_deliveries WHERE event_key = ?").get(eventKey) as { status: string; next_attempt_at: number } | undefined;
-    if (existing?.status === "delivered" || (existing && existing.next_attempt_at > Date.now())) continue;
-    const target = deps.store.db.prepare("SELECT encrypted_endpoint FROM recovery_alerts WHERE environment_id = ?").get(failure.environment_id) as { encrypted_endpoint: string } | undefined;
-    if (!target) continue;
-    let endpoint: string;
-    try { endpoint = deps.store.vault.decrypt<{ endpoint: string }>(target.encrypted_endpoint).endpoint; }
-    catch { continue; }
-    let parsed: URL;
-    try { parsed = new URL(endpoint); } catch { continue; }
-    if (!allowedAlert(parsed)) continue;
-    const payload = JSON.stringify({ version: 1, event: "backup.failed", id: failure.id, kind: failure.kind, environmentId: failure.environment_id, occurredAt: failure.created_at, error: String(failure.error ?? "operation failed").slice(0, 160) });
-    const signature = createHmac("sha256", key).update(payload).digest("hex");
-    const now = Date.now();
-    try {
-      const response = await fetch(parsed, { method: "POST", headers: { "content-type": "application/json", "x-knotplane-signature": `sha256=${signature}`, "x-knotplane-event": "backup.failed" }, body: payload, signal: AbortSignal.timeout(5_000) });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      deps.store.db.prepare(`INSERT INTO recovery_alert_deliveries(event_key,environment_id,status,attempts,next_attempt_at,created_at,updated_at) VALUES (?, ?, 'delivered', 1, ?, ?, ?)
-        ON CONFLICT(event_key) DO UPDATE SET status='delivered',attempts=recovery_alert_deliveries.attempts+1,next_attempt_at=excluded.next_attempt_at,updated_at=excluded.updated_at`).run(eventKey, failure.environment_id, now, now, now);
-      audit(deps, "system", "recovery.alert_delivered", failure.id, null);
-    } catch {
-      const previousAttempts = deps.store.db.prepare("SELECT attempts FROM recovery_alert_deliveries WHERE event_key = ?").get(eventKey) as { attempts: number } | undefined;
-      const attempts = (previousAttempts?.attempts ?? 0) + 1;
-      const next = now + Math.min(60 * 60_000, 1_000 * 2 ** Math.min(attempts, 12));
-      deps.store.db.prepare(`INSERT INTO recovery_alert_deliveries(event_key,environment_id,status,attempts,next_attempt_at,created_at,updated_at) VALUES (?, ?, 'failed', ?, ?, ?, ?)
-        ON CONFLICT(event_key) DO UPDATE SET status='failed',attempts=excluded.attempts,next_attempt_at=excluded.next_attempt_at,updated_at=excluded.updated_at`).run(eventKey, failure.environment_id, attempts, next, now, now);
-      audit(deps, "system", "recovery.alert_failed", failure.id, null);
+    await deliverAlert(deps, eventKey, { event: "backup.failed", id: failure.id, kind: failure.kind, environmentId: failure.environment_id, occurredAt: failure.created_at });
+  }
+  await deliverServiceVolumeFailures(deps);
+}
+
+/** The service-volume tables can be absent while an older Control database is
+ * being upgraded. Alerting must remain available for ordinary DB backups. */
+function hasTable(deps: PlatformDeps, name: string): boolean {
+  return Boolean(deps.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+}
+
+async function deliverServiceVolumeFailures(deps: PlatformDeps): Promise<void> {
+  if (!hasTable(deps, "service_volume_backup_jobs")) return;
+  const failures = deps.store.db.prepare(`SELECT service_volume_backup_jobs.id,service_volume_backup_jobs.environment_id,service_volume_backup_jobs.kind,service_volume_backup_jobs.created_at
+    FROM service_volume_backup_jobs
+    INNER JOIN recovery_alerts ON recovery_alerts.environment_id = service_volume_backup_jobs.environment_id
+    LEFT JOIN recovery_alert_deliveries ON recovery_alert_deliveries.event_key = ('service_volume_backup.failed:' || service_volume_backup_jobs.id)
+    WHERE service_volume_backup_jobs.status = 'failed'
+      AND (recovery_alert_deliveries.event_key IS NULL
+        OR (recovery_alert_deliveries.status != 'delivered' AND recovery_alert_deliveries.next_attempt_at <= ?))
+    ORDER BY service_volume_backup_jobs.completed_at
+    LIMIT 20`).all(Date.now()) as Array<{ id: string; environment_id: string; kind: string; created_at: number }>;
+  for (const failure of failures) {
+    await deliverAlert(deps, `service_volume_backup.failed:${failure.id}`, {
+      event: "service_volume_backup.failed",
+      id: failure.id,
+      kind: `service-volume-${failure.kind}`,
+      environmentId: failure.environment_id,
+      occurredAt: failure.created_at,
+    });
+  }
+}
+
+async function deliverRuntimeAlerts(deps: PlatformDeps): Promise<void> {
+  const config = runtimeAlertConfig();
+  const startedAt = Date.now();
+  const nextCheckAt = nextRuntimeAlertCheck.get(deps.store) ?? 0;
+  if (nextCheckAt > startedAt) return;
+  nextRuntimeAlertCheck.set(deps.store, startedAt + config.monitorIntervalMs);
+  const observed = await collectRuntimeAlerts(deps.store, config);
+  const active = new Map(observed.map((item) => [item.key, item]));
+  const now = Date.now();
+  const prior = deps.store.db.prepare("SELECT observation_key,environment_id,active,generation FROM recovery_alert_observations").all() as Array<{ observation_key: string; environment_id: string; active: number; generation: number }>;
+  for (const row of prior) {
+    if (!active.has(row.observation_key) && row.active === 1) {
+      deps.store.db.prepare("UPDATE recovery_alert_observations SET active = 0, updated_at = ? WHERE observation_key = ?").run(now, row.observation_key);
     }
   }
+  for (const condition of observed) await deliverRuntimeAlert(deps, condition, now);
+}
+
+async function deliverRuntimeAlert(deps: PlatformDeps, condition: RuntimeAlert, now: number): Promise<void> {
+  const previous = deps.store.db.prepare("SELECT active,generation FROM recovery_alert_observations WHERE observation_key = ?").get(condition.key) as { active: number; generation: number } | undefined;
+  if (previous?.active === 1) {
+    await deliverAlert(deps, `${condition.event}:${condition.key}:${previous.generation}`, {
+      event: condition.event,
+      id: condition.subjectId,
+      environmentId: condition.environmentId,
+      occurredAt: condition.occurredAt,
+    });
+    return;
+  }
+  if (!runtimeAlertDeliveryConfigured(deps, condition.environmentId)) return;
+  const generation = (previous?.generation ?? 0) + 1;
+  deps.store.db.prepare(`INSERT INTO recovery_alert_observations(observation_key,environment_id,active,generation,updated_at) VALUES (?, ?, 1, ?, ?)
+    ON CONFLICT(observation_key) DO UPDATE SET environment_id=excluded.environment_id,active=1,generation=excluded.generation,updated_at=excluded.updated_at`).run(condition.key, condition.environmentId, generation, now);
+  await deliverAlert(deps, `${condition.event}:${condition.key}:${generation}`, {
+    event: condition.event,
+    id: condition.subjectId,
+    environmentId: condition.environmentId,
+    occurredAt: condition.occurredAt,
+  });
 }

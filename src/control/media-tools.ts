@@ -9,6 +9,8 @@ import type { Store } from "./store.ts";
 const uuid = /^[0-9a-f-]{36}$/i,
   key = /^(?!\/)(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9][A-Za-z0-9._/-]{0,767}$/;
 const maxSource = 4 * 1024 * 1024, maxResult = 8 * 1024 * 1024;
+/** Covers DNS and every byte of the credential-free source fetch. */
+export const browserFetchDeadlineMs = 6_000;
 type Row = Record<string, unknown>;
 type LocalStore = {
   id: string;
@@ -164,18 +166,41 @@ export function isGlobalIpv4(address: string): boolean {
     !(a === 198 && (b === 18 || b === 19 || b === 51)) &&
     !(a === 203 && b === 0);
 }
+export function withinDeadline<T>(
+  task: () => Promise<T>,
+  deadline: number,
+  message: string,
+): Promise<T> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return Promise.reject(new Error(message));
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), remaining);
+    void task().then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
 async function fetchStatic(urlText: string): Promise<Buffer> {
-  const url = new URL(urlText),
-    resolved = await lookup(url.hostname, {
+  const url = new URL(urlText), deadline = Date.now() + browserFetchDeadlineMs,
+    timeoutMessage = "Browser URL fetch timed out",
+    resolved = await withinDeadline(() => lookup(url.hostname, {
       all: true,
       verbatim: true,
       family: 4,
-    });
+    }), deadline, timeoutMessage);
   if (
     !resolved.length || resolved.some((item) => !isGlobalIpv4(item.address))
   ) throw new Error("Browser URL resolves to a private address");
   const chosen = resolved[0]!;
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error(timeoutMessage);
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (callback: (value: any) => void, value: any) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      callback(value);
+    };
     const req = httpsRequest({
       protocol: "https:",
       hostname: url.hostname,
@@ -194,7 +219,7 @@ async function fetchStatic(urlText: string): Promise<Buffer> {
     }, (res) => {
       if ((res.statusCode ?? 500) !== 200) {
         res.resume();
-        reject(
+        finish(reject,
           new Error(
             "Browser URL must return one static 200 response without redirects",
           ),
@@ -207,7 +232,7 @@ async function fetchStatic(urlText: string): Promise<Buffer> {
         )
       ) {
         res.resume();
-        reject(new Error("Browser URL must return static HTML"));
+        finish(reject, new Error("Browser URL must return static HTML"));
         return;
       }
       const chunks: Buffer[] = [];
@@ -221,10 +246,14 @@ async function fetchStatic(urlText: string): Promise<Buffer> {
         }
         chunks.push(part);
       });
-      res.on("end", () => resolve(Buffer.concat(chunks)));
+      res.on("end", () => finish(resolve, Buffer.concat(chunks)));
     });
-    req.setTimeout(5000, () => req.destroy(new Error("Browser URL timed out")));
-    req.once("error", reject);
+    timer = setTimeout(
+      () => req.destroy(new Error(timeoutMessage)),
+      remaining,
+    );
+    req.setTimeout(remaining, () => req.destroy(new Error(timeoutMessage)));
+    req.once("error", (error) => finish(reject, error));
     req.end();
   });
 }
