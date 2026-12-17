@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "extensions": {
+    "templates": {
+      "repository": "https://github.com/Knotplane/templates",
+      "commit": "5a02cf2d07341999a6107ffee4d9e1f832699d24",
+      "version": "0.1.0",
+      "sha256": "c396a8f8a4e7a625916629da97c6c64df700a9e8e7db82cc8daa30b17a35834c",
+      "files": [
+        "catalog/nginx-web/README.md",
+        "catalog/nginx-web/template.json",
+        "manifest.json",
+        "src/registry.ts",
+        "starters/demo/Dockerfile",
+        "starters/demo/README.md",
+        "starters/demo/server.mjs"
+      ]
+    },
+    "providers": {
+      "repository": "https://github.com/Knotplane/providers",
+      "commit": "c7d5a65fc7a5becb3ccb9ca81e94af0531fb8cf8",
+      "version": "0.1.0",
+      "sha256": "aae8db7d355b461e6fee5d89a21f125fb88e14723b5a193cb2400fded744fcec",
+      "files": [
+        "manifest.json",
+        "src/docker.ts",
+        "src/pitr.ts",
+        "src/resources.ts"
+      ]
+    },
+    "runtime": {
+      "repository": "https://github.com/Knotplane/runtime",
+      "commit": "23a7b19ede1786de3f01e935466b2f2064f7fada",
+      "version": "0.1.0",
+      "sha256": "b98db9e3234ef95c6e57e4d90e91a60ac36b1e0b8c656aca27770753351ac892",
+      "files": [
+        "manifest.json",
+        "src/docker.ts",
+        "src/lifecycle.ts",
+        "src/media.ts",
+        "src/runtime.ts"
+      ]
+    }
+  }
+}

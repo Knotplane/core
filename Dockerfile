@@ -15,6 +15,9 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=web-build /app/dist ./dist
 COPY src ./src
+COPY scripts ./scripts
+COPY LICENSE THIRD_PARTY_NOTICES.md ./
+RUN npm run verify:bundled
 
 ENV NODE_ENV=production
 EXPOSE 4310

@@ -60,6 +60,15 @@ failure classes. They do not contain queue or workflow bodies.
 
 ## Templates
 
+Templates are supplied by the separately versioned
+[`Knotplane/templates`](https://github.com/Knotplane/templates) catalog. Core
+vendors a reviewed catalog revision in `src/bundled/templates`, so an operator
+does not build the catalog repository independently. `templates/catalog` lists
+the bundled entries and `templates/createFromCatalog` stores a selected entry
+as a local template. The initial catalog contains only a supported Docker-image
+source. Git copying, existing-Git registration, and OCI digest selection are
+not represented as available operations.
+
 `templates/create` stores a concrete Changes payload with resources, services,
 and actions. Literal `variables` are rejected, so templates do not become a
 secret store. `templates/plan` passes that payload to the ordinary Changes

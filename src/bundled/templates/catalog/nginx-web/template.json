@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "nginx-web",
+  "name": "Nginx web service",
+  "description": "A Docker image source for a small web service. The selected image tag is stored in the Change plan.",
+  "version": "1.0.0",
+  "source": { "mode": "image", "image": "nginx:1.27-alpine" },
+  "services": {
+    "web": { "kind": "web", "port": 80 }
+  }
+}

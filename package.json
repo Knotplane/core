@@ -1,6 +1,7 @@
 {
   "name": "knotplane",
   "private": true,
+  "license": "Apache-2.0",
   "version": "0.0.1",
   "type": "module",
   "scripts": {
@@ -11,7 +12,9 @@
     "preview:web": "vite preview --config vite.config.ts",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "agent": "node src/agent/main.ts",
-    "test": "node --test --experimental-strip-types test/*.test.ts",
+    "test": "node --test --experimental-strip-types test/*.test.ts test/*.test.mjs",
+    "sync:bundled": "node scripts/sync-bundled-extension.mjs",
+    "verify:bundled": "node scripts/verify-bundled-extensions.mjs",
     "typecheck": "npm run typecheck:server && npm run typecheck:web",
     "typecheck:server": "tsc --noEmit",
     "test:e2e:platform": "node test/e2e/platform.mjs",

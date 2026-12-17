@@ -19,6 +19,14 @@ import {
   validateP0ServiceSource,
 } from "../source-validation.ts";
 import type { ServiceVolume } from "../control/types.ts";
+import {
+  buildContainerCreatePayload,
+  createContainer,
+  startContainer,
+  stopContainer,
+  waitForContainerReadiness,
+  type DockerOperations,
+} from "../bundled/runtime/src/lifecycle.ts";
 
 export type DesiredState = "running" | "stopped";
 
@@ -1258,41 +1266,20 @@ export class Reconciler {
         : {},
     };
     try {
-      const created = await dockerRequest(
-        this.docker,
-        "POST",
-        `/containers/create?name=${encodeURIComponent(name)}`,
-        {
-          Image: image,
-          ...(request.kind === "job"
-            ? { Entrypoint: request.command, Cmd: [] }
-            : {}),
-          ...(env.length > 0 ? { Env: env } : {}),
-          Labels: labels(request, imageId, imageDigest),
-          HostConfig: {
-            NetworkMode: networkName,
-            ...(request.kind === "job"
-              ? { RestartPolicy: { Name: "no" } }
-              : {}),
-            ...(this.mounts(request).length
-              ? { Mounts: this.mounts(request) }
-              : {}),
-            ...(request.limits?.cpu
-              ? { NanoCpus: Math.round(request.limits.cpu * 1_000_000_000) }
-              : {}),
-            ...(request.limits?.memoryMB
-              ? { Memory: request.limits.memoryMB * 1024 * 1024 }
-              : {}),
-            ...(request.limits?.pids ? { PidsLimit: request.limits.pids } : {}),
-          },
-          NetworkingConfig: { EndpointsConfig: endpoints },
-        },
-      ) as { Id?: unknown };
-      if (typeof created.Id !== "string") {
-        throw new Error("Docker did not return a container ID");
-      }
+      const containerId = await createContainer(this.runtimeOperations(), name,
+        buildContainerCreatePayload({
+          image,
+          kind: request.kind,
+          command: request.command,
+          env,
+          labels: labels(request, imageId, imageDigest),
+          networkName,
+          endpoints,
+          mounts: this.mounts(request),
+          limits: request.limits,
+        }));
       return {
-        Id: created.Id,
+        Id: containerId,
         Labels: labels(request, imageId, imageDigest),
         Image: image,
       };
@@ -1528,39 +1515,12 @@ export class Reconciler {
     id: string,
     request: ReconcileRequest,
   ): Promise<void> {
-    const deadline = Date.now() + 30_000;
-    let lastProbeError: Error | null = null;
-    while (Date.now() < deadline) {
-      const inspection = await dockerRequest(
-        this.docker,
-        "GET",
-        `/containers/${dockerPathSegment(id)}/json`,
-      ) as DockerInspection;
-      if (!inspection.State?.Running) {
-        throw new Error("Container exited before it became ready");
-      }
-      const health = inspection.State.Health?.Status;
-      if (health === undefined || health === "healthy") {
-        if (request.kind === "web" && request.port !== undefined) {
-          try {
-            await this.probeServicePort(request, request.port);
-          } catch (error) {
-            lastProbeError = error instanceof Error
-              ? error
-              : new Error("Ingress TCP readiness probe failed");
-            await new Promise<void>((resolve) => setTimeout(resolve, 250));
-            continue;
-          }
-        }
-        return;
-      }
-      if (health === "unhealthy") {
-        throw new Error("Container health check failed");
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 250));
-    }
-    throw lastProbeError ??
-      new Error("Timed out waiting for container readiness");
+    await waitForContainerReadiness(this.runtimeOperations(), id, {
+      web: request.kind === "web" && request.port !== undefined,
+      probe: request.kind === "web" && request.port !== undefined
+        ? () => this.probeServicePort(request, request.port!)
+        : undefined,
+    });
   }
 
   private async probeServicePort(
@@ -1604,30 +1564,17 @@ export class Reconciler {
   }
 
   private async start(id: string): Promise<void> {
-    try {
-      await dockerRequest(
-        this.docker,
-        "POST",
-        `/containers/${dockerPathSegment(id)}/start`,
-      );
-    } catch (error) {
-      if (!(error instanceof DockerApiError) || error.status !== 304) {
-        throw error;
-      }
-    }
+    await startContainer(this.runtimeOperations(), id);
   }
 
   private async stop(id: string): Promise<void> {
-    try {
-      await dockerRequest(
-        this.docker,
-        "POST",
-        `/containers/${dockerPathSegment(id)}/stop?t=10`,
-      );
-    } catch (error) {
-      if (!(error instanceof DockerApiError) || error.status !== 304) {
-        throw error;
-      }
-    }
+    await stopContainer(this.runtimeOperations(), id);
+  }
+
+  private runtimeOperations(): DockerOperations {
+    return {
+      request: (method, path, body) => dockerRequest(this.docker, method, path, body),
+      hasStatus: (error, status) => error instanceof DockerApiError && error.status === status,
+    };
   }
 }

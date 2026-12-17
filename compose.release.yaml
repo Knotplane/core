@@ -1,0 +1,107 @@
+name: knotplane
+
+# This file deliberately contains no `build` sections. Set KNOTPLANE_VERSION
+# to the intended release tag, for example v0.1.0. Git and OCI tags can be
+# moved, so record the three published image digests for an exact restoration.
+# An individual *_IMAGE variable may override its tag with that digest.
+services:
+  control:
+    image: ${KNOTPLANE_CONTROL_IMAGE:-ghcr.io/knotplane/control:${KNOTPLANE_VERSION:?Set KNOTPLANE_VERSION to a published release tag such as v0.1.0}}
+    command: ["node", "src/control/main.ts"]
+    environment:
+      HOST: 0.0.0.0
+      PORT: "4310"
+      DATA_DIR: /data
+      AGENT_SOCKET: /run/knotplane/agent.sock
+      KNOTPLANE_HTTPS_PORT: ${KNOTPLANE_HTTPS_PORT:-8443}
+      KNOTPLANE_PITR_ENABLED: ${KNOTPLANE_PITR_ENABLED:-0}
+      KNOTPLANE_ALERT_ENDPOINT_ALLOWLIST: ${KNOTPLANE_ALERT_ENDPOINT_ALLOWLIST:-}
+      KNOTPLANE_ALERT_SIGNING_KEY: ${KNOTPLANE_ALERT_SIGNING_KEY:-}
+      KNOTPLANE_OTLP_METRICS_ENDPOINT: ${KNOTPLANE_OTLP_METRICS_ENDPOINT:-}
+      KNOTPLANE_OTLP_METRICS_ALLOWLIST: ${KNOTPLANE_OTLP_METRICS_ALLOWLIST:-}
+      KNOTPLANE_MAIL_PROVIDER_URL: ${KNOTPLANE_MAIL_PROVIDER_URL:-}
+      KNOTPLANE_MAIL_PROVIDER_TOKEN: ${KNOTPLANE_MAIL_PROVIDER_TOKEN:-}
+      KNOTPLANE_MAIL_EVENT_SIGNING_KEY: ${KNOTPLANE_MAIL_EVENT_SIGNING_KEY:-}
+      KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY: ${KNOTPLANE_MAIL_PROVIDER_WEBHOOK_SIGNING_KEY:-}
+      KNOTPLANE_MAIL_INBOUND_SIGNING_KEY: ${KNOTPLANE_MAIL_INBOUND_SIGNING_KEY:-}
+      KNOTPLANE_AI_PLANNER_URL: ${KNOTPLANE_AI_PLANNER_URL:-}
+      KNOTPLANE_AI_PLANNER_HOSTS: ${KNOTPLANE_AI_PLANNER_HOSTS:-}
+      KNOTPLANE_AI_PLANNER_TOKEN: ${KNOTPLANE_AI_PLANNER_TOKEN:-}
+      KNOTPLANE_AI_PLANNER_ADAPTER: ${KNOTPLANE_AI_PLANNER_ADAPTER:-}
+      KNOTPLANE_BROWSER_ALLOWED_ORIGINS: ${KNOTPLANE_BROWSER_ALLOWED_ORIGINS:-}
+      KNOTPLANE_GITHUB_CHECKS: ${KNOTPLANE_GITHUB_CHECKS:-0}
+      KNOTPLANE_PROVIDER_INSPECT_HOSTS: ${KNOTPLANE_PROVIDER_INSPECT_HOSTS:-}
+      KNOTPLANE_PROVIDER_MANAGE_HOSTS: ${KNOTPLANE_PROVIDER_MANAGE_HOSTS:-}
+      KNOTPLANE_WEBAUTHN_ORIGIN: ${KNOTPLANE_WEBAUTHN_ORIGIN:-http://localhost:${KNOTPLANE_ADMIN_PORT:-4310}}
+      KNOTPLANE_WEBAUTHN_RP_ID: ${KNOTPLANE_WEBAUTHN_RP_ID:-localhost}
+      KNOTPLANE_WEBAUTHN_RP_NAME: ${KNOTPLANE_WEBAUTHN_RP_NAME:-Knotplane}
+      KNOTPLANE_SITES_PORT: "4311"
+      KNOTPLANE_SITES_URL: ${KNOTPLANE_SITES_URL:-http://sites.localhost:${KNOTPLANE_SITES_PORT:-4311}}
+    volumes:
+      - knotplane-data:/data
+      - knotplane-agent:/run/knotplane
+    networks:
+      - management
+    ports:
+      - "${KNOTPLANE_ADMIN_BIND:-127.0.0.1}:${KNOTPLANE_ADMIN_PORT:-4310}:4310"
+      - "127.0.0.1:${KNOTPLANE_SITES_PORT:-4311}:4311"
+    restart: unless-stopped
+
+  agent:
+    image: ${KNOTPLANE_AGENT_IMAGE:-ghcr.io/knotplane/agent:${KNOTPLANE_VERSION:?Set KNOTPLANE_VERSION to a published release tag such as v0.1.0}}
+    command: ["node", "src/agent/main.ts"]
+    environment:
+      DATA_DIR: /run/knotplane
+      AGENT_SOCKET: /run/knotplane/agent.sock
+      DOCKER_SOCKET: /var/run/docker.sock
+      KNOTPLANE_ROUTE_DIRECTORY: /routes
+      KNOTPLANE_BACKUP_DIRECTORY: /backups
+      KNOTPLANE_BACKUP_MAX_BYTES: ${KNOTPLANE_BACKUP_MAX_BYTES:-67108864}
+      KNOTPLANE_CONTROL_IMAGE: ${KNOTPLANE_CONTROL_IMAGE:-ghcr.io/knotplane/control:${KNOTPLANE_VERSION:?Set KNOTPLANE_VERSION to a published release tag such as v0.1.0}}
+      KNOTPLANE_RUNTIME_IMAGE: ${KNOTPLANE_RUNTIME_IMAGE:-node:24.15.0-bookworm-slim}
+      # Pulled only if Browser Runtime or media processing is requested.
+      KNOTPLANE_MEDIA_WORKER_IMAGE: ${KNOTPLANE_MEDIA_WORKER_IMAGE:-ghcr.io/knotplane/media-worker:${KNOTPLANE_VERSION:?Set KNOTPLANE_VERSION to a published release tag such as v0.1.0}}
+      KNOTPLANE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-knotplane}
+      KNOTPLANE_CONSOLE_TUNNEL_PORT: ${KNOTPLANE_CONSOLE_TUNNEL_PORT:-4322}
+    volumes:
+      - knotplane-agent:/run/knotplane
+      - knotplane-routes:/routes
+      - knotplane-backups:/backups
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - management
+    ports:
+      - "127.0.0.1:${KNOTPLANE_CONSOLE_TUNNEL_PORT:-4322}:4322"
+    restart: unless-stopped
+
+  ingress:
+    image: traefik:v3.8
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --providers.providersThrottleDuration=100ms
+      - --api.dashboard=false
+      - --log.level=INFO
+      - --accesslog=true
+      - --serversTransport.insecureSkipVerify=false
+    volumes:
+      - knotplane-routes:/etc/traefik/dynamic:ro
+      - knotplane-certificates:/certificates
+    networks:
+      - management
+    ports:
+      - "${KNOTPLANE_ROUTE_BIND:-127.0.0.1}:${KNOTPLANE_HTTP_PORT:-8080}:80"
+      - "${KNOTPLANE_ROUTE_BIND:-127.0.0.1}:${KNOTPLANE_HTTPS_PORT:-8443}:443"
+    restart: unless-stopped
+
+volumes:
+  knotplane-data:
+  knotplane-agent:
+  knotplane-routes:
+  knotplane-certificates:
+  knotplane-backups:
+
+networks:
+  management: {}

@@ -1,0 +1,6 @@
+{
+  "name": "templates",
+  "version": "0.1.0",
+  "apiVersion": "knotplane.extensions/v1",
+  "capabilities": ["catalog.read", "template.validate"]
+}

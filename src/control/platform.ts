@@ -10,7 +10,7 @@ export class ApprovalRequired extends Error {
 type Module = { install(store: PlatformDeps["store"]): void; execute(context: PlatformContext, domain: string, action: string, input: Record<string, unknown>): Promise<unknown>; tick(deps: PlatformDeps): Promise<void> };
 const modules: Record<string, string> = {
   databases: "data-plane", documents: "data-plane", buckets: "data-plane", sites: "data-plane", snapshots: "data-plane",
-  queues: "automation", cron: "automation", mail: "automation", actors: "automation", workflows: "automation", templates: "automation",
+  queues: "automation", cron: "automation", mail: "automation", actors: "automation", workflows: "automation", templates: "templates",
   policies: "recovery", pitr: "recovery", alerts: "recovery",
   workers: "runtime", sessions: "runtime", functions: "runtime", usage: "runtime", bindings: "runtime",
   "app-tools": "app-tools",

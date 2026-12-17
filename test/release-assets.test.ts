@@ -1,0 +1,58 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+
+const root = join(import.meta.dirname, "..");
+const read = (...parts: string[]) => readFileSync(join(root, ...parts), "utf8");
+
+test("release Compose pulls pinned GHCR images without a local build", () => {
+  const compose = read("compose.release.yaml");
+  assert.doesNotMatch(compose, /^\s*build:/m, "the release file must work without source or a local build");
+  assert.match(compose, /KNOTPLANE_CONTROL_IMAGE:-ghcr\.io\/knotplane\/control:\$\{KNOTPLANE_VERSION:/);
+  assert.match(compose, /KNOTPLANE_AGENT_IMAGE:-ghcr\.io\/knotplane\/agent:\$\{KNOTPLANE_VERSION:/);
+  assert.match(compose, /KNOTPLANE_MEDIA_WORKER_IMAGE:-ghcr\.io\/knotplane\/media-worker:\$\{KNOTPLANE_VERSION:/);
+  assert.match(compose, /KNOTPLANE_CONTROL_IMAGE: \$\{KNOTPLANE_CONTROL_IMAGE:-ghcr\.io\/knotplane\/control:/);
+  assert.match(compose, /KNOTPLANE_MEDIA_WORKER_IMAGE: \$\{KNOTPLANE_MEDIA_WORKER_IMAGE:-ghcr\.io\/knotplane\/media-worker:/);
+  assert.match(compose, /\$\{KNOTPLANE_ADMIN_BIND:-127\.0\.0\.1\}:\$\{KNOTPLANE_ADMIN_PORT:-4310\}:4310/);
+  assert.match(compose, /\/var\/run\/docker\.sock:\/var\/run\/docker\.sock/);
+  assert.doesNotMatch(compose, /:latest(?:\s|$)/m);
+  assert.match(compose, /record the three published image digests/);
+  const documentation = read("docs", "release-images.md");
+  assert.match(documentation, /gh api/);
+  assert.match(documentation, /repos\/Knotplane\/core\/contents\/compose\.release\.yaml\?ref=vX\.Y\.Z/);
+  assert.match(documentation, /Git tagとOCI tagは、技術的には同名へ付け替えられます/);
+  assert.match(documentation, /KNOTPLANE_CONTROL_IMAGE=ghcr\.io\/knotplane\/control@sha256/);
+});
+
+test("release images include the license and third-party notices", () => {
+  const runtime = read("Dockerfile");
+  const mediaWorker = read("Dockerfile.media-worker");
+  for (const dockerfile of [runtime, mediaWorker]) {
+    assert.match(dockerfile, /^COPY LICENSE THIRD_PARTY_NOTICES\.md \.\/$/m);
+  }
+});
+
+test("release workflow publishes only explicit version tags with minimal permissions", () => {
+  const workflow = read(".github", "workflows", "publish-images.yml");
+  assert.match(workflow, /contents: read/);
+  assert.match(workflow, /preflight:/);
+  assert.match(workflow, /needs: preflight/);
+  assert.match(workflow, /npm run verify:bundled/);
+  assert.doesNotMatch(workflow, /npm ci/);
+  assert.match(workflow, /release:\n    needs: preflight\n    permissions:\n      contents: read\n      packages: write/);
+  assert.match(workflow, /- "v\*"/);
+  assert.doesNotMatch(workflow, /workflow_dispatch:/);
+  assert.match(workflow, /\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+/);
+  assert.match(workflow, /docker\/login-action@[0-9a-f]{40}/);
+  assert.match(workflow, /docker\/setup-qemu-action@[0-9a-f]{40}/);
+  assert.match(workflow, /docker\/build-push-action@[0-9a-f]{40}/);
+  for (const image of ["control", "agent", "media-worker"]) {
+    assert.match(workflow, new RegExp(`image: ${image}`));
+  }
+  assert.match(workflow, /tags: ghcr\.io\/knotplane\/\$\{\{ matrix\.image \}\}:\$\{\{ steps\.version\.outputs\.version \}\}/);
+  assert.doesNotMatch(workflow, /ghcr\.io\/[^\s]+:latest/);
+  assert.match(workflow, /platforms: linux\/amd64,linux\/arm64/);
+  assert.match(workflow, /Refuse to overwrite an existing image tag/);
+  assert.match(workflow, /Could not establish whether image tag already exists/);
+});

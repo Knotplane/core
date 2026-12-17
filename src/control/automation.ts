@@ -3,6 +3,7 @@ import type { Changes } from "./changes.ts";
 import { Groups } from "./groups.ts";
 import type { PlatformContext, PlatformDeps } from "./platform-contract.ts";
 import type { Store } from "./store.ts";
+import { execute as executeTemplates, install as installTemplates } from "./templates.ts";
 
 type RecordValue = Record<string, unknown>;
 type Row = Record<string, string | number | null>;
@@ -120,10 +121,6 @@ export function install(store: Store): void {
       kind TEXT NOT NULL, detail_json TEXT NOT NULL, created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS automation_workflow_events_workflow ON automation_workflow_events(workflow_id, created_at);
-    CREATE TABLE IF NOT EXISTS automation_templates (
-      id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
-      name TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(group_id, name)
-    );
     CREATE TABLE IF NOT EXISTS automation_mailboxes (
       id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
       name TEXT NOT NULL, allowed_from_json TEXT NOT NULL, encrypted_config TEXT, inbound_token_hash TEXT NOT NULL,
@@ -183,6 +180,9 @@ export function install(store: Store): void {
 /** Removes only resources owned by one group. Shared resources are represented by grants elsewhere. */
 export function removeGroup(store: Store, groupId: string): void {
   install(store);
+  // Templates have their own module now. Installing their schema here keeps
+  // cleanup safe for a Group that never used a template.
+  installTemplates(store);
   store.db.exec("SAVEPOINT automation_group_delete");
   try {
     const queueIds = store.db
@@ -961,45 +961,6 @@ function workflowAct(
   };
 }
 
-function templateCreate(
-  context: PlatformContext,
-  input: RecordValue,
-): RecordValue {
-  const store = automationStore(context);
-  const name = named(input.name);
-  const payload = object(input.payload, "payload");
-  if ("variables" in payload)
-    throw new Error("Templates cannot contain literal variables or secrets");
-  const row = { id: id(), name, createdAt: now() };
-  trackOwned(context, "template", row.id, () =>
-    store.db
-      .prepare(
-        "INSERT INTO automation_templates(id, environment_id, group_id, name, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      .run(
-        row.id,
-        context.environmentId,
-        context.groupId,
-        name,
-        json(payload, "payload", 64 * 1024),
-        row.createdAt,
-      ),
-  );
-  return row;
-}
-function templatePlan(context: PlatformContext, input: RecordValue): unknown {
-  const store = automationStore(context);
-  const row = scoped(
-    store,
-    "automation_templates",
-    context,
-    text(input.templateId, "templateId", 64),
-  );
-  const payload = object(parse(String(row.payload_json)), "template");
-  const planned = { ...payload, environmentId: context.environmentId };
-  return (context.changes as Changes).plan(planned);
-}
-
 function mailEndpoint(): string | null {
   const value = process.env.KNOTPLANE_MAIL_PROVIDER_URL;
   if (!value) return null;
@@ -1501,18 +1462,10 @@ export async function execute(
       }));
     }
   }
-  if (domain === "templates") {
-    if (action === "create") return templateCreate(context, input);
-    if (action === "plan") return templatePlan(context, input);
-    if (action === "list") {
-      const store = automationStore(context);
-      return store.db
-        .prepare(
-          "SELECT id, name, created_at AS createdAt FROM automation_templates WHERE environment_id = ? AND group_id = ? ORDER BY name",
-        )
-        .all(context.environmentId, context.groupId);
-    }
-  }
+  // Keep the direct automation entry point compatible for callers that use
+  // it without the Platform module router. Template persistence and planning
+  // themselves live in the dedicated module.
+  if (domain === "templates") return executeTemplates(context, domain, action, input);
   if (domain === "mail") {
     if (action === "create") return mailboxCreate(context, input);
     if (action === "send") return mailSend(context, input);
