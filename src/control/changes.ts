@@ -599,6 +599,9 @@ export class Changes {
       bindings: Object.fromEntries(Object.entries(service.bindings).map(([alias, id]) => [alias, sourceResources.find((item) => item.id === id)?.name ?? ""])),
       ...(service.links ? { links: copy(service.links) } : {}),
       ...(service.spec.preDeploy ? { preDeploy: copy(service.spec.preDeploy) } : {}),
+      // Sync is an explicit desired-state copy. Include an empty declaration
+      // so a source with no volumes removes stale target declarations.
+      volumes: copy(service.spec.volumes ?? []),
       ...(service.spec.rpc ? { rpc: copy(service.spec.rpc) } : {}),
       ...(service.spec.rpcBindings && Object.keys(service.spec.rpcBindings).length ? { rpcBindings: copy(service.spec.rpcBindings) } : {}),
       limits: copy(service.limits),
@@ -687,17 +690,22 @@ export class Changes {
     const preDeploy = service.preDeploy === undefined && current ? current.spec.preDeploy : service.preDeploy;
     const rpc = service.rpc === undefined && current ? current.spec.rpc : service.rpc ?? undefined;
     const rpcBindings = service.rpcBindings === undefined && current ? current.spec.rpcBindings : service.rpcBindings ?? undefined;
+    // A Change may omit volumes while changing an unrelated part of a service.
+    // Keep the current declaration in that case. An explicit empty array is a
+    // deliberate detach request and must reach the Agent as an empty spec.
+    const volumes = (service.volumes === undefined && current ? current.spec.volumes : service.volumes) ?? [];
     const domains = service.domains === undefined && current ? current.spec.domains : service.domains ?? [];
-    return { source: service.image ? { kind: "image", image: service.image } : { kind: "git", ...service.git! }, kind: service.kind, ...(service.port ? { port: service.port } : {}), domains, variables, bindings, ...(links && Object.keys(links).length ? { links } : {}), ...(preDeploy && preDeploy.length ? { preDeploy: [...preDeploy] } : {}), ...(rpc ? { rpc } : {}), ...(rpcBindings && Object.keys(rpcBindings).length ? { rpcBindings } : {}), limits: service.limits } as ServiceSpec;
+    return { source: service.image ? { kind: "image", image: service.image } : { kind: "git", ...service.git! }, kind: service.kind, ...(service.port ? { port: service.port } : {}), domains, variables, bindings, ...(links && Object.keys(links).length ? { links } : {}), ...(preDeploy && preDeploy.length ? { preDeploy: [...preDeploy] } : {}), ...(volumes.length ? { volumes: copy(volumes) } : {}), ...(rpc ? { rpc } : {}), ...(rpcBindings && Object.keys(rpcBindings).length ? { rpcBindings } : {}), limits: service.limits } as ServiceSpec;
   }
 
   private changedFields(left: ServiceSpec, right: ServiceSpec): string[] {
     const normalizedLeft = this.normalizeSpec(left), normalizedRight = this.normalizeSpec(right);
-    return ["source", "kind", "port", "domains", "variables", "bindings", "links", "preDeploy", "rpc", "rpcBindings", "limits"].filter((field) => JSON.stringify(normalizedLeft[field as keyof ServiceSpec]) !== JSON.stringify(normalizedRight[field as keyof ServiceSpec]));
+    return ["source", "kind", "port", "domains", "variables", "bindings", "links", "preDeploy", "volumes", "rpc", "rpcBindings", "limits"].filter((field) => JSON.stringify(normalizedLeft[field as keyof ServiceSpec]) !== JSON.stringify(normalizedRight[field as keyof ServiceSpec]));
   }
   private normalizeSpec(spec: ServiceSpec): ServiceSpec {
     const normalized = copy(spec);
     if (!normalized.links || Object.keys(normalized.links).length === 0) delete normalized.links;
+    if (!normalized.volumes || normalized.volumes.length === 0) delete normalized.volumes;
     if (!normalized.rpcBindings || Object.keys(normalized.rpcBindings).length === 0) delete normalized.rpcBindings;
     if (!normalized.rpc) delete normalized.rpc;
     return normalized;
@@ -711,6 +719,7 @@ export class Changes {
       bindings: Object.fromEntries(Object.entries(service.bindings).map(([alias, id]) => [alias, resources.find((resource) => resource.id === id)?.name ?? ""])),
       ...(service.spec.links && Object.keys(service.spec.links).length ? { links: copy(service.spec.links) } : {}),
       ...(service.spec.preDeploy ? { preDeploy: copy(service.spec.preDeploy) } : {}),
+      ...(service.spec.volumes?.length ? { volumes: copy(service.spec.volumes) } : {}),
       ...(service.spec.rpc ? { rpc: copy(service.spec.rpc) } : {}),
       ...(service.spec.rpcBindings && Object.keys(service.spec.rpcBindings).length ? { rpcBindings: copy(service.spec.rpcBindings) } : {}),
       limits: copy(service.limits),
