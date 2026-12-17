@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { benchmarkConfig, fetchWithDeadline, hasDedicatedBenchmarkTarget, hasExpectedControlInstanceId, hasMatchingControlBinding, percentile, summarizeMeasurements } from "./e2e/release-benchmark-lib.mjs";
+import { benchmarkConfig, benchmarkFailure, fetchWithDeadline, hasDedicatedBenchmarkTarget, hasExpectedControlInstanceId, hasMatchingControlBinding, hasRequiredRunningServices, isTerminalBenchmarkFailure, percentile, summarizeMeasurements, terminalBenchmarkFailure } from "./e2e/release-benchmark-lib.mjs";
 
 test("release benchmark controls are bounded and explicit", () => {
   assert.deepEqual(benchmarkConfig({}), { durationSeconds: 0, iterations: 1, intervalSeconds: 30 });
@@ -33,6 +33,9 @@ test("release benchmark rejects a mismatched control port or instance before sid
   assert.equal(hasMatchingControlBinding({ controlUrl, controlContainerIds: ["control-id"], ports: [{ HostIp: "127.0.0.1", HostPort: "4311" }] }), false);
   assert.equal(hasExpectedControlInstanceId(instanceId, instanceId), true);
   assert.equal(hasExpectedControlInstanceId(instanceId, "31110f1e-67b0-45b5-9cf9-6718d8ed31d8"), false);
+  const running = ["control", "agent", "ingress"].map((Service) => ({ Service, State: "running" }));
+  assert.equal(hasRequiredRunningServices(running), true);
+  assert.equal(hasRequiredRunningServices(running.filter((item) => item.Service !== "ingress")), false);
 });
 
 test("release benchmark fetch timeout and redirect policy apply before a request can mutate state", async () => {
@@ -44,4 +47,12 @@ test("release benchmark fetch timeout and redirect policy apply before a request
   await assert.rejects(() => fetchWithDeadline(stalledFetch, new URL("http://127.0.0.1:4310/api/v1/session"), { method: "GET" }, 20), /timed out/);
   assert.equal(received.redirect, "error");
   assert.ok(received.signal.aborted);
+});
+
+test("release benchmark preserves the original stage and classifies terminal state safely", () => {
+  const terminal = terminalBenchmarkFailure("operation_failed");
+  assert.ok(isTerminalBenchmarkFailure(terminal));
+  const failure = benchmarkFailure("measuring service deploy and restart 1", terminal);
+  assert.equal(failure.benchmarkStage, "measuring service deploy and restart 1");
+  assert.equal(failure.benchmarkFailureClass, "operation_failed");
 });

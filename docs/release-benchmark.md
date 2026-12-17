@@ -31,8 +31,9 @@ The password file must be outside this repository, regular, and mode `0600`.
 The Compose project name must match `knotplane-e2e-*`.
 The Control URL must be an explicit loopback `http` port. Before it reads the
 password, logs in, builds a fixture, or changes Knotplane state, the script
-requires exactly one running Compose `control` container, verifies that its
-Docker `4310/tcp` loopback binding equals that URL, then reads
+requires exactly one running Compose `control`, `agent`, and `ingress`
+container. It then verifies that the Control Docker `4310/tcp` loopback
+binding equals that URL, and reads
 `/data/control.sqlite` read-only inside that container and requires its
 `settings.instance_id` to exactly equal `KNOTPLANE_BENCHMARK_INSTANCE_ID`.
 Obtain the UUID only from the dedicated test instance, for example with the
@@ -42,7 +43,13 @@ production instance.
 All Control API fetches, including login and response bodies, share the bounded
 E2E timeout and reject HTTP redirects. A timeout is recorded as a failed
 iteration when it occurs during a sample, and the reusable benchmark service
-is still stopped in cleanup. Build the local fixture image and start that
+is still stopped in cleanup. Failures record the original benchmark stage and
+a safe classification only (`timeout`, `wait_timeout`, `operation_failed`,
+`service_failed`, `http_client`, `http_server`, `transport`, `assertion`, or
+`operation`); cleanup never
+replaces the original stage, and response bodies, exception messages, cookies,
+and secrets are not emitted. Terminal service/operation states stop waiting immediately rather
+than consuming the full timeout. Build the local fixture image and start that
 dedicated Compose project first. The script creates an image named
 `knotplane-release-benchmark:<unique-id>` and does not remove the project,
 Docker data, or image. Remove those only after inspecting the dedicated test

@@ -55,6 +55,39 @@ export function hasMatchingControlBinding({ controlUrl, controlContainerIds, por
   return ports.filter((item) => item && item.HostPort === controlUrl.port && /^(?:127\.0\.0\.1|::1)$/.test(item.HostIp ?? "")).length === 1;
 }
 
+export function hasRequiredRunningServices(containers) {
+  if (!Array.isArray(containers)) return false;
+  return ["control", "agent", "ingress"].every((service) =>
+    containers.filter((item) => item?.Service === service && String(item.State).toLowerCase() === "running").length === 1,
+  );
+}
+
+export function terminalBenchmarkFailure(classification) {
+  const error = new Error("terminal benchmark state");
+  error.benchmarkFailureClass = classification;
+  error.benchmarkTerminal = true;
+  return error;
+}
+
+export function isTerminalBenchmarkFailure(error) {
+  return Boolean(error && typeof error === "object" && error.benchmarkTerminal === true);
+}
+
+export function benchmarkFailure(stage, error) {
+  const failure = error instanceof Error ? error : new Error("benchmark operation failed");
+  if (!failure.benchmarkStage) failure.benchmarkStage = stage;
+  if (!failure.benchmarkFailureClass) failure.benchmarkFailureClass = classifyBenchmarkFailure(error);
+  return failure;
+}
+
+export function classifyBenchmarkFailure(error) {
+  if (error && typeof error === "object" && typeof error.benchmarkFailureClass === "string") return error.benchmarkFailureClass;
+  if (error instanceof Error && /timed out|abort/i.test(error.message)) return "timeout";
+  if (error instanceof Error && error.name === "AssertionError") return "assertion";
+  if (error instanceof Error && error.name === "TypeError") return "transport";
+  return "operation";
+}
+
 /** Applies a deadline to a fetch, including callers that use a custom fetch implementation. */
 export async function fetchWithDeadline(fetchImpl, url, options, timeoutMs) {
   const signal = AbortSignal.timeout(timeoutMs);

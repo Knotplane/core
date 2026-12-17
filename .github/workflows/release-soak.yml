@@ -9,6 +9,7 @@ on:
         default: "10"
         type: choice
         options:
+          - "2"
           - "10"
           - "60"
           - "240"
@@ -32,8 +33,9 @@ jobs:
     env:
       KNOTPLANE_E2E: "1"
       KNOTPLANE_E2E_COMPOSE_PROJECT: knotplane-e2e-release-soak-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPOSE_PROJECT_NAME: knotplane-e2e-release-soak-${{ github.run_id }}-${{ github.run_attempt }}
       KNOTPLANE_E2E_URL: http://127.0.0.1:4310/api/v1/
-      KNOTPLANE_E2E_TIMEOUT_MS: "300000"
+      KNOTPLANE_E2E_TIMEOUT_MS: "90000"
       KNOTPLANE_ADMIN_BIND: 127.0.0.1
       KNOTPLANE_ADMIN_PORT: "4310"
       KNOTPLANE_SITES_PORT: "4311"
@@ -64,8 +66,8 @@ jobs:
           KNOTPLANE_DURATION_MINUTES: ${{ inputs.duration_minutes }}
         run: |
           case "$KNOTPLANE_DURATION_MINUTES" in
-            10|60|240) ;;
-            *) echo "duration_minutes must be one of 10, 60, or 240" >&2; exit 1 ;;
+            2|10|60|240) ;;
+            *) echo "duration_minutes must be one of 2, 10, 60, or 240" >&2; exit 1 ;;
           esac
           echo "KNOTPLANE_BENCHMARK_DURATION_SECONDS=$((KNOTPLANE_DURATION_MINUTES * 60))" >> "$GITHUB_ENV"
           echo "KNOTPLANE_BENCHMARK_INTERVAL_SECONDS=30" >> "$GITHUB_ENV"
@@ -73,12 +75,20 @@ jobs:
       - name: Build the disposable Control and Agent
         run: docker compose --project-name "$KNOTPLANE_E2E_COMPOSE_PROJECT" build --pull=false control agent
 
-      - name: Start an isolated local Control plane
+      - name: Start an isolated local Control plane and ingress
         run: |
           install -d -m 700 "$(dirname "$KNOTPLANE_E2E_PASSWORD_FILE")"
           umask 077
           node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("base64url"))' > "$KNOTPLANE_E2E_PASSWORD_FILE"
-          docker compose --project-name "$KNOTPLANE_E2E_COMPOSE_PROJECT" up --detach control agent
+          test "$COMPOSE_PROJECT_NAME" = "$KNOTPLANE_E2E_COMPOSE_PROJECT"
+          docker compose --project-name "$COMPOSE_PROJECT_NAME" up --detach control agent ingress
+          running_services="$(docker compose --project-name "$COMPOSE_PROJECT_NAME" ps --status running --services | sort)"
+          expected_services="$(printf '%s\n' agent control ingress)"
+          test "$running_services" = "$expected_services" || {
+            echo "The disposable Control, Agent, and ingress services must all be running" >&2
+            docker compose --project-name "$COMPOSE_PROJECT_NAME" ps >&2
+            exit 1
+          }
           for attempt in $(seq 1 60); do
             instance_id="$(docker compose --project-name "$KNOTPLANE_E2E_COMPOSE_PROJECT" exec -T control node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync("/data/control.sqlite", { readOnly: true }); const row = db.prepare("SELECT value FROM settings WHERE key = ?").get("instance_id"); if (row?.value) process.stdout.write(row.value);' 2>/dev/null || true)"
             if printf '%s' "$instance_id" | grep -Eq '^[0-9a-f]{8}-[0-9a-f-]{27}$'; then

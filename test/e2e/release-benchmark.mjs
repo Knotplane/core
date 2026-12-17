@@ -12,7 +12,7 @@ import fs from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { benchmarkConfig, fetchWithDeadline, hasDedicatedBenchmarkTarget, hasExpectedControlInstanceId, hasMatchingControlBinding, summarizeMeasurements, validBenchmarkInstanceId } from "./release-benchmark-lib.mjs";
+import { benchmarkConfig, benchmarkFailure, classifyBenchmarkFailure, fetchWithDeadline, hasDedicatedBenchmarkTarget, hasExpectedControlInstanceId, hasMatchingControlBinding, hasRequiredRunningServices, isTerminalBenchmarkFailure, summarizeMeasurements, terminalBenchmarkFailure, validBenchmarkInstanceId } from "./release-benchmark-lib.mjs";
 
 const command = promisify(execFile);
 const coreDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -73,43 +73,56 @@ async function verifyControlTarget() {
     throw new Error("KNOTPLANE_BENCHMARK_INSTANCE_ID does not match the dedicated Control database");
 }
 
+async function verifyRequiredComposeServices() {
+  const output = (await compose("ps", "--format", "json")).trim();
+  const containers = output ? output.split("\n").map((line) => JSON.parse(line)) : [];
+  if (!hasRequiredRunningServices(containers))
+    throw new Error("Dedicated Compose project must have one running Control, Agent, and Ingress container");
+}
+
 async function api(path, { method = "POST", body, expect = 200 } = {}) {
   const headers = { accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }), ...(cookie ? { cookie } : {}) };
   const requestUrl = new URL(path.replace(/^\//, ""), controlUrl);
   const response = await fetchWithDeadline(fetch, requestUrl, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, timeoutMs);
+  if (response.status !== expect) {
+    if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429)
+      throw terminalBenchmarkFailure("http_client");
+    const failure = new Error("Control API request failed");
+    failure.benchmarkFailureClass = "http_server";
+    throw failure;
+  }
   const payload = (response.headers.get("content-type") ?? "").includes("application/json")
     ? await response.json()
     : await response.text();
-  if (response.status !== expect) {
-    const message = payload && typeof payload === "object" && "error" in payload ? String(payload.error).slice(0, 300) : `HTTP ${response.status}`;
-    throw new Error(`${method} /${path.replace(/^\//, "")} returned ${response.status}: ${message}`);
-  }
   const session = response.headers.get("set-cookie")?.match(/(?:^|,\s*)kp_session=([^;]+)/);
   if (session) cookie = `kp_session=${session[1]}`;
   return payload;
 }
-function platform(domain, action, body) { return api(`platform/${domain}/${action}`, { body }); }
+function platform(domain, action, body, options = {}) { return api(`platform/${domain}/${action}`, { body, ...options }); }
 async function waitFor(label, task) {
   const deadline = Date.now() + timeoutMs;
   let lastError = "condition was not met";
   while (Date.now() < deadline) {
     try { const value = await task(); if (value) return value; }
-    catch (error) { lastError = error instanceof Error ? error.message : "unknown error"; }
+    catch (error) {
+      if (isTerminalBenchmarkFailure(error)) throw error;
+      lastError = classifyBenchmarkFailure(error);
+    }
     await new Promise((done) => setTimeout(done, 300));
   }
-  throw new Error(`${label} timed out: ${lastError.slice(0, 300)}`);
+  throw terminalBenchmarkFailure(lastError === "timeout" ? "timeout" : "wait_timeout");
 }
 async function waitForOperation(id) {
   return waitFor(`service operation ${id}`, async () => {
     const operation = await api(`operations/${id}`, { method: "GET" });
-    if (operation.state === "failed") throw new Error(operation.error ?? "service reconciliation failed");
+    if (operation.state === "failed") throw terminalBenchmarkFailure("operation_failed");
     return operation.state === "succeeded" ? operation : null;
   });
 }
 async function waitForService(environmentId, serviceId, state) {
   return waitFor(`service ${serviceId} ${state}`, async () => {
     const current = (await api("state", { method: "GET" })).services.find((item) => item.environmentId === environmentId && item.id === serviceId);
-    if (current?.state === "failed") throw new Error(current.lastError ?? "service failed");
+    if (current?.state === "failed") throw terminalBenchmarkFailure("service_failed");
     return current?.state === state ? current : null;
   });
 }
@@ -181,6 +194,7 @@ async function runIteration(index, scope, samples, resourceUsage) {
   stage = `creating benchmark scope ${index}`;
   const environmentScope = { environmentId: scope.environment.id };
   let group = null;
+  let operationFailure = null;
   try {
     group = await measured(samples, "groupCreate", () => platform("groups", "create", { ...environmentScope, name: `measure-${suffix}`, maxResources: 8 }));
     stage = `measuring Micro DB create ${index}`;
@@ -200,19 +214,27 @@ async function runIteration(index, scope, samples, resourceUsage) {
     stage = `measuring service deploy and restart ${index}`;
     await measureServiceLifecycle(scope, samples);
     resourceUsage.push(await containerUsage());
-  } finally {
-    if (group) {
-      stage = `checking group cleanup ${index}`;
+  } catch (error) {
+    operationFailure = benchmarkFailure(stage, error);
+  }
+  let cleanupFailure = null;
+  if (group) {
+    stage = `checking group cleanup ${index}`;
+    try {
       await measured(samples, "groupCleanup", () => platform("groups", "delete", { ...environmentScope, id: group.id }));
-      await assert.rejects(() => platform("databases", "list", { ...environmentScope, groupId: group.id }), /returned 409/);
+      await platform("databases", "list", { ...environmentScope, groupId: group.id }, { expect: 409 });
+    } catch (error) {
+      cleanupFailure = benchmarkFailure(stage, error);
     }
   }
+  if (operationFailure) throw operationFailure;
+  if (cleanupFailure) throw cleanupFailure;
 }
 
 async function main() {
   requireOptIn();
-  stage = "checking dedicated Compose project and fixture image";
-  assert.ok((await compose("ps", "--format", "json")).trim(), `Compose project ${composeProject} is not running`);
+  stage = "checking dedicated Compose services";
+  await verifyRequiredComposeServices();
   stage = "verifying dedicated Control port and instance ownership";
   await verifyControlTarget();
   await commandOutput("docker", ["build", "--pull=false", "-t", image, frontendDirectory]);
@@ -234,7 +256,7 @@ async function main() {
         await runIteration(attempts, scope, samples, resourceUsage);
         completed += 1;
       } catch (error) {
-        failures.push({ iteration: attempts, stage });
+        failures.push({ iteration: attempts, stage: error?.benchmarkStage ?? stage, classification: classifyBenchmarkFailure(error) });
       }
       const remaining = deadline ? deadline - Date.now() : null;
       if (remaining !== null) {
@@ -252,6 +274,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  process.stderr.write(`Knotplane release benchmark failed during ${stage}: ${error instanceof Error ? error.message : String(error)}\n`);
+  process.stderr.write(`Knotplane release benchmark failed during ${error?.benchmarkStage ?? stage}: ${classifyBenchmarkFailure(error)}\n`);
   process.exitCode = 1;
 });
