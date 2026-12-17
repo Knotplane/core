@@ -8,7 +8,12 @@ alias on the same environment network; it is not a general-purpose proxy.
 Use the platform domains below with `environmentId`, and optionally `groupId`:
 
 - `access.create` / `access.update`: `serviceId`, `pathPrefix`, `mode` (`public`
-  or `member`), plus optional `rateLimitId` and `cachePolicyId`.
+  or `member`), plus optional `rateLimitId`, `cachePolicyId`,
+  `sensitivePathAction` (`detect` or explicit `block`), and
+  `maxConcurrentRequests` (1–10,000). On creation, omitted settings use
+  detection and no concurrency limit. On update, omitted settings retain their
+  current values. Send `detect` or `null` explicitly to remove blocking or a
+  concurrency limit.
 - `access.issue`: `policyId`, `userId`, optional `ttlSeconds` (60–3600). It
   returns a short-lived bearer token. Deliver it through a trusted login or SSO
   integration; the proxy never receives the Knotplane dashboard cookie.
@@ -30,6 +35,22 @@ and query string. Entries are LRU-bounded (1,024 entries and 2 MiB per reply),
 and an oversized reply streams in full without caching rather than being
 truncated. Rate-limit identities are likewise bounded in memory. `HEAD` never
 returns a cached response body.
+
+## Request safeguards
+
+Every Route Access policy detects requests for `.env` and `.git` paths,
+including bounded percent-encoded forms. Detection is the default and leaves
+the request behavior unchanged. The proxy reports only a rate-limited policy
+identifier and count, never the path, client address, headers, query, or token.
+Set `sensitivePathAction` to `block` only after reviewing the service's
+expected paths. It then returns `403` before the request is forwarded.
+
+`maxConcurrentRequests` is also off by default. When set, it limits in-flight
+requests for that route policy and returns `429` when full. The reservation is
+released on normal completion, upstream failure, or client disconnect. These
+safeguards are local ingress controls. They do not inspect application bodies,
+classify SQL injection, or protect a host whose network bandwidth is already
+exhausted.
 
 ## Ingress ownership and scaling
 

@@ -104,7 +104,35 @@ test("route policies are environment scoped, issue expiring member tokens, and s
       pathPrefix: "/members",
       mode: "member",
       rateLimitId: rate.id,
+      sensitivePathAction: "block",
+      maxConcurrentRequests: 3,
     }) as { id: string };
+    await execute(context, "access", "update", {
+      serviceId: service.serviceId,
+      id: access.id,
+      pathPrefix: "/members",
+      mode: "member",
+      rateLimitId: rate.id,
+    });
+    const latestSync = calls.filter((call) => call.action === "sync").at(-1)!;
+    const configured = (latestSync.input.config as { policies: Array<Record<string, unknown>> })
+      .policies.find((policy) => policy.id === access.id)!;
+    assert.equal(configured.sensitivePathAction, "block");
+    assert.equal(configured.maxConcurrentRequests, 3);
+    await execute(context, "access", "update", {
+      serviceId: service.serviceId,
+      id: access.id,
+      pathPrefix: "/members",
+      mode: "member",
+      rateLimitId: rate.id,
+      sensitivePathAction: "detect",
+      maxConcurrentRequests: null,
+    });
+    const clearedSync = calls.filter((call) => call.action === "sync").at(-1)!;
+    const cleared = (clearedSync.input.config as { policies: Array<Record<string, unknown>> })
+      .policies.find((policy) => policy.id === access.id)!;
+    assert.equal(cleared.sensitivePathAction, undefined);
+    assert.equal(cleared.maxConcurrentRequests, undefined);
     const issued = await execute(context, "access", "issue", {
       policyId: access.id,
       userId: "member-user",
@@ -118,6 +146,31 @@ test("route policies are environment scoped, issue expiring member tokens, and s
     );
     assert.ok(calls.some((call) => call.action === "sync"));
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("route policy upgrade adds safeguards with non-blocking defaults", () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-route-policy-safeguard-upgrade-"));
+  const store = new Store(directory);
+  try {
+    install(store);
+    store.db.exec("DROP TABLE route_access_policies; CREATE TABLE route_access_policies(id TEXT PRIMARY KEY,service_id TEXT NOT NULL,environment_id TEXT NOT NULL,group_id TEXT NOT NULL,path_prefix TEXT NOT NULL,mode TEXT NOT NULL,rate_limit_id TEXT,cache_policy_id TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)");
+    store.db.prepare("INSERT INTO route_access_policies VALUES(?,?,?,?,?,?,?,?,?,?)").run(
+      "legacy", "service", "environment", "group", "/", "public", null, null, 1, 1,
+    );
+    install(store);
+    const columns = store.db.prepare("PRAGMA table_info(route_access_policies)").all() as Array<{ name: string }>;
+    assert.ok(columns.some((column) => column.name === "sensitive_path_action"));
+    assert.ok(columns.some((column) => column.name === "max_concurrent_requests"));
+    const defaults = store.db.prepare("SELECT sensitive_path_action,max_concurrent_requests FROM route_access_policies WHERE id='legacy'").get() as {
+      sensitive_path_action: string;
+      max_concurrent_requests: number | null;
+    };
+    assert.equal(defaults.sensitive_path_action, "detect");
+    assert.equal(defaults.max_concurrent_requests, null);
+  } finally {
+    store.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });
@@ -237,7 +290,7 @@ test("legacy route and scale rows repair to Route Access without restoring direc
     // exclusive: member access must win over a later scale removal.
     install(store);
     store.db.prepare(
-      "INSERT INTO route_access_policies VALUES(?,?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO route_access_policies(id,service_id,environment_id,group_id,path_prefix,mode,rate_limit_id,cache_policy_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
     ).run(
       "2f14af2d-437f-4e43-bfec-5aae4cbd6f0f", service.serviceId,
       environment.id, environment.id, "/members", "member", null, null,

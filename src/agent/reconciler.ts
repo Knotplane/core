@@ -27,6 +27,8 @@ import {
   waitForContainerReadiness,
   type DockerOperations,
 } from "../bundled/runtime/src/lifecycle.ts";
+import type { IngressTrafficBatch } from "../shared/ingress-traffic.ts";
+import { aggregateIngressTraffic } from "./ingress-traffic.ts";
 
 export type DesiredState = "running" | "stopped";
 
@@ -92,7 +94,7 @@ type DockerContainer = {
 
 type DockerInspection = {
   Id: string;
-  Config?: { Image?: string; Labels?: Record<string, string> };
+  Config?: { Image?: string; Labels?: Record<string, string>; Cmd?: string[] };
   State?: {
     Running?: boolean;
     Status?: string;
@@ -685,6 +687,41 @@ export class Reconciler {
     return decodeDockerLogStream(output.body).slice(-256_000);
   }
 
+  /** Reads bounded, aggregate-only Traefik access data for the internal Control API. */
+  async ingressTraffic(since: number): Promise<IngressTrafficBatch> {
+    if (!Number.isSafeInteger(since) || since < 0) {
+      throw new Error("Ingress traffic since must be a non-negative epoch timestamp");
+    }
+    if (!this.docker.requestBuffer) throw new Error("Docker log streaming is unavailable");
+    // Docker's logs API accepts whole seconds. Align the exclusive boundary so
+    // a caller can resume at `until` without losing its trailing milliseconds.
+    const until = Math.floor((Date.now() - 2_000) / 1_000) * 1_000;
+    const maximumLookbackMs = 24 * 60 * 60_000;
+    const effectiveSince = Math.max(since, until - maximumLookbackMs);
+    const sourceTruncated = effectiveSince !== since;
+    if (effectiveSince >= until) return { until, truncated: sourceTruncated, rows: [] };
+
+    const ingressId = await this.ingressTrafficContainerId();
+    const lineLimit = 2_001;
+    let output: { status: number; body: Buffer };
+    output = await new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Ingress log collection timed out")), 5_000);
+      this.docker.requestBuffer!(
+        "GET",
+        `/containers/${dockerPathSegment(ingressId)}/logs?stdout=true&stderr=true&timestamps=true&since=${Math.floor(effectiveSince / 1000)}&until=${Math.floor(until / 1000)}&tail=${lineLimit}`,
+        undefined,
+        undefined,
+        1_024 * 1_024,
+      ).then(
+        (value) => { clearTimeout(timer); resolve(value); },
+        (error) => { clearTimeout(timer); reject(error); },
+      );
+    });
+    if (output.status < 200 || output.status >= 300) throw new Error("Docker could not retrieve ingress logs");
+    const aggregate = aggregateIngressTraffic(decodeDockerLogStream(output.body), effectiveSince, until, lineLimit);
+    return { ...aggregate, truncated: aggregate.truncated || sourceTruncated };
+  }
+
   private async reconcileOne(
     request: ReconcileRequest,
   ): Promise<ReconcileResult> {
@@ -1240,6 +1277,31 @@ export class Reconciler {
       throw new Error("Expected exactly one Knotplane ingress container");
     }
     return ingress[0].Id;
+  }
+
+  /** Reject a stopped or pre-privacy-filter ingress rather than reporting a false empty batch. */
+  private async ingressTrafficContainerId(): Promise<string> {
+    const ingressId = await this.ingressContainerId();
+    const inspected = await dockerRequest(
+      this.docker,
+      "GET",
+      `/containers/${dockerPathSegment(ingressId)}/json`,
+    ) as DockerInspection;
+    if (!inspected.State?.Running) throw new Error("Knotplane ingress is not running");
+    const command = inspected.Config?.Cmd;
+    const required = [
+      "--accesslog.format=json",
+      "--accesslog.fields.defaultmode=drop",
+      "--accesslog.fields.headers.defaultmode=drop",
+      "--accesslog.fields.names.RouterName=keep",
+      "--accesslog.fields.names.DownstreamStatus=keep",
+      "--accesslog.fields.names.DownstreamContentSize=keep",
+      "--accesslog.fields.names.Duration=keep",
+    ];
+    if (!Array.isArray(command) || required.some((flag) => !command.includes(flag))) {
+      throw new Error("Knotplane ingress does not have the required privacy-filtered access log configuration");
+    }
+    return ingressId;
   }
 
   private async createOrFindContainer(

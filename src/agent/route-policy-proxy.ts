@@ -20,6 +20,10 @@ export type RoutePolicyProxyConfig = {
       key: "ip" | "token" | "user";
     };
     cache?: { ttlSeconds: number; epoch: number };
+    /** Detects .env and .git paths by default. Blocking requires an explicit opt-in. */
+    sensitivePathAction?: "block";
+    /** Disabled unless an explicit positive per-policy limit is supplied. */
+    maxConcurrentRequests?: number;
   }>;
 };
 
@@ -193,6 +197,22 @@ function applicationCookies(value: string | undefined): string | undefined {
   return kept.length ? kept.join("; ") : undefined;
 }
 
+function isSensitivePath(pathname: string): boolean {
+  let decoded = pathname;
+  // Decode a bounded number of layers so encoded dot-files are detected too.
+  // A malformed escape stays as-is and cannot turn this detection into a 5xx.
+  for (let round = 0; round < 2; round += 1) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      break;
+    }
+  }
+  return /(?:^|[\\/])\.(?:env(?:\.[^\\/]*)?|git)(?:[\\/]|$)/i.test(decoded);
+}
+
 async function body(request: http.IncomingMessage): Promise<Buffer> {
   const parts: Buffer[] = [];
   let size = 0;
@@ -215,8 +235,64 @@ export function createRoutePolicyProxyServer(
     ) || !Number.isInteger(config.backendPort) || config.backendPort < 1 ||
     config.backendPort > 65535 || config.signingKey.length < 32
   ) throw new Error("Route policy proxy configuration is invalid");
+  if (config.policies.some((policy) =>
+    policy.sensitivePathAction !== undefined && policy.sensitivePathAction !== "block" ||
+    policy.maxConcurrentRequests !== undefined &&
+      (!Number.isInteger(policy.maxConcurrentRequests) || policy.maxConcurrentRequests < 1 || policy.maxConcurrentRequests > 10_000)
+  )) throw new Error("Route policy proxy configuration is invalid");
   const counters = new Map<string, { resetAt: number; used: number }>();
   const cache = new Map<string, CacheEntry>();
+  const sensitiveDetections = new Map<string, {
+    count: number;
+    lastReportedAt: number;
+    flushTimer?: NodeJS.Timeout;
+  }>();
+  const inFlight = new Map<string, number>();
+  const reportSensitiveDetection = (policyId: string) => {
+    const now = Date.now(), current = sensitiveDetections.get(policyId) ?? {
+      count: 0,
+      lastReportedAt: 0,
+    };
+    current.count += 1;
+    const flush = () => {
+      const pending = sensitiveDetections.get(policyId);
+      if (!pending || pending.count === 0) return;
+      // Do not include a URL, client address, headers, or token in ingress logs.
+      console.warn(`Knotplane sensitive path detections policy=${policyId} count=${pending.count}`);
+      pending.count = 0;
+      pending.lastReportedAt = Date.now();
+      pending.flushTimer = undefined;
+      sensitiveDetections.set(policyId, pending);
+    };
+    if (now - current.lastReportedAt >= 60_000) {
+      sensitiveDetections.set(policyId, current);
+      flush();
+      return;
+    }
+    if (!current.flushTimer) {
+      current.flushTimer = setTimeout(flush, 60_000 - (now - current.lastReportedAt));
+      current.flushTimer.unref();
+    }
+    sensitiveDetections.set(policyId, current);
+  };
+  const reserve = (policy: NonNullable<ReturnType<typeof select>>, response: http.ServerResponse): boolean => {
+    const limit = policy.maxConcurrentRequests;
+    if (!limit) return true;
+    const active = inFlight.get(policy.id) ?? 0;
+    if (active >= limit) return false;
+    inFlight.set(policy.id, active + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const remaining = (inFlight.get(policy.id) ?? 1) - 1;
+      if (remaining > 0) inFlight.set(policy.id, remaining);
+      else inFlight.delete(policy.id);
+    };
+    response.once("finish", release);
+    response.once("close", release);
+    return true;
+  };
   return http.createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://route.local");
     const policy = select(config, url.pathname);
@@ -235,6 +311,14 @@ export function createRoutePolicyProxyServer(
       });
       response.end("Member access required");
       return;
+    }
+    if (isSensitivePath(url.pathname)) {
+      reportSensitiveDetection(policy.id);
+      if (policy.sensitivePathAction === "block") {
+        response.writeHead(403, { "cache-control": "no-store" });
+        response.end("Sensitive path blocked");
+        return;
+      }
     }
     if (policy.rateLimit) {
       const peer = (request.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
@@ -279,6 +363,11 @@ export function createRoutePolicyProxyServer(
         response.end("Rate limit exceeded");
         return;
       }
+    }
+    if (!reserve(policy, response)) {
+      response.writeHead(429, { "cache-control": "no-store" });
+      response.end("Too many concurrent requests");
+      return;
     }
     const isCacheable = cacheable(request, policy);
     const cacheKey = `${policy.id}:${
@@ -393,6 +482,11 @@ export function createRoutePolicyProxyServer(
           response.writeHead(502, { "cache-control": "no-store" });
           response.end("Backend unavailable");
         }
+      });
+      response.once("close", () => {
+        // A disconnected client must not leave an upstream request consuming
+        // the policy's finite concurrency budget until its own timeout.
+        if (!response.writableEnded) upstream.destroy();
       });
       upstream.end(payload);
     } catch (error) {

@@ -2,6 +2,7 @@ import { request } from "node:http";
 import type { DesiredState, ServiceSpec } from "./types.ts";
 import type { ResourceCredentials, ResourceType } from "./resources.ts";
 import type { ConsoleCommandInput, ConsoleCommandResult, ConsoleTunnelInput, ConsoleTunnelResult } from "../agent/console.ts";
+import type { IngressTrafficBatch } from "../shared/ingress-traffic.ts";
 
 export interface GitHubArchiveInput { id: string; sha256: string; }
 
@@ -203,6 +204,10 @@ export class AgentClient {
       undefined,
       this.timeoutMs,
     );
+  }
+  ingressTraffic(since: number): Promise<IngressTrafficBatch> {
+    if (!Number.isSafeInteger(since) || since < 0) return Promise.reject(new Error("Ingress traffic since must be a non-negative epoch timestamp"));
+    return unixRequest<IngressTrafficBatch>(this.socketPath, "GET", `/ingress-traffic?since=${encodeURIComponent(String(since))}`, undefined, this.timeoutMs);
   }
   console(input: ConsoleCommandInput): Promise<ConsoleCommandResult> {
     return unixRequest<ConsoleCommandResult>(this.socketPath, "POST", "/console", input, this.timeoutMs);

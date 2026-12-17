@@ -28,6 +28,7 @@ import { collectRpcUsage, rpcUsage } from "./rpc-runtime.ts";
 import { PasskeyError, PasskeyManager } from "./passkeys.ts";
 import { receiveInboundWebhook, receiveProviderWebhook } from "./automation.ts";
 import { auditMetadata, exportOtlpMetrics, prometheusMetrics } from "./observability.ts";
+import type { TrafficCollector } from "./traffic.ts";
 import { boundedUtf8, jsonContentType } from "./body.ts";
 import { handleSignedRequest } from "./s3-storage.ts";
 import { executeConsole, openConsoleTunnel } from "./console.ts";
@@ -49,6 +50,7 @@ interface AppDependencies {
   platform?: Platform;
   passkeys?: PasskeyManager | null;
   adminBootstrap?: AdminBootstrap;
+  traffic?: TrafficCollector;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
@@ -617,6 +619,19 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (denied) return denied;
     const requested = Number.parseInt(context.req.query("limit") ?? "100", 10);
     return context.json({ events: auditMetadata(store, Number.isInteger(requested) ? requested : 100) });
+  });
+  app.get("/api/v1/observability/traffic", (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const serviceId = context.req.query("serviceId") ?? "";
+    const rawMinutes = context.req.query("minutes") ?? "";
+    const minutes = rawMinutes === "60" ? 60 : rawMinutes === "1440" ? 1440 : null;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(serviceId) || minutes === null)
+      return error("Traffic query is invalid", 400);
+    if (!dependencies.traffic) return error("Traffic collection is unavailable", 503);
+    const traffic = dependencies.traffic.read(serviceId, minutes);
+    if (!traffic) return error("Service not found", 404);
+    return context.json(traffic, 200, { "cache-control": "no-store" });
   });
   app.post("/api/v1/observability/metrics/export", async (context) => {
     const denied = requireOwner(context.req.raw, store);

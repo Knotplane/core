@@ -101,6 +101,13 @@ services:
       - --api.dashboard=false
       - --log.level=INFO
       - --accesslog=true
+      - --accesslog.format=json
+      - --accesslog.fields.defaultmode=drop
+      - --accesslog.fields.headers.defaultmode=drop
+      - --accesslog.fields.names.RouterName=keep
+      - --accesslog.fields.names.DownstreamStatus=keep
+      - --accesslog.fields.names.DownstreamContentSize=keep
+      - --accesslog.fields.names.Duration=keep
       - --serversTransport.insecureSkipVerify=false
       # The public installer enables an exact IP admin route. This resolver is
       # otherwise inert and keeps its short-lived certificate state separately.
@@ -115,6 +122,11 @@ services:
     volumes:
       - knotplane-routes:/etc/traefik/dynamic:ro
       - knotplane-certificates:/certificates
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - management
     ports:

@@ -20,6 +20,13 @@ services:
       - --api.dashboard=false
       - --log.level=INFO
       - --accesslog=true
+      - --accesslog.format=json
+      - --accesslog.fields.defaultmode=drop
+      - --accesslog.fields.headers.defaultmode=drop
+      - --accesslog.fields.names.RouterName=keep
+      - --accesslog.fields.names.DownstreamStatus=keep
+      - --accesslog.fields.names.DownstreamContentSize=keep
+      - --accesslog.fields.names.Duration=keep
       - --serversTransport.insecureSkipVerify=false
       - --certificatesresolvers.preview-dns01.acme.email=${KNOTPLANE_DNS01_EMAIL:?set the ACME account email}
       - --certificatesresolvers.preview-dns01.acme.storage=/certificates/acme-preview-dns01.json

@@ -120,6 +120,11 @@ export function createAgentServer(reconciler: Reconciler, resources?: ResourceRe
         });
         return;
       }
+      if (method === "GET" && pathname === "/ingress-traffic") {
+        const url = new URL(request.url ?? "/", "http://agent.local");
+        respond(response, 200, await reconciler.ingressTraffic(Number(url.searchParams.get("since"))));
+        return;
+      }
       respond(response, 404, { error: "Not found" });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Agent request failed";

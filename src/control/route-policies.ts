@@ -16,6 +16,8 @@ type RouteAccessPolicyRow = {
   mode: "public" | "member";
   rate_limit_id: string | null;
   cache_policy_id: string | null;
+  sensitive_path_action: "detect" | "block";
+  max_concurrent_requests: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -44,8 +46,17 @@ const object = (v: unknown): Row => {
 export function install(store: PlatformDeps["store"]): void {
   new Groups(store);
   store.db.exec(
-    `CREATE TABLE IF NOT EXISTS route_policy_secrets(service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,encrypted_key TEXT NOT NULL,created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS route_policy_targets(service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,target TEXT NOT NULL,updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS route_access_policies(id TEXT PRIMARY KEY,service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,environment_id TEXT NOT NULL,group_id TEXT NOT NULL,path_prefix TEXT NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('public','member')),rate_limit_id TEXT,cache_policy_id TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(service_id,path_prefix)); CREATE TABLE IF NOT EXISTS route_rate_limits(id TEXT PRIMARY KEY,service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,environment_id TEXT NOT NULL,group_id TEXT NOT NULL,name TEXT NOT NULL,limit_count INTEGER NOT NULL,window_seconds INTEGER NOT NULL,key_kind TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(service_id,name)); CREATE TABLE IF NOT EXISTS route_cache_policies(id TEXT PRIMARY KEY,service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,environment_id TEXT NOT NULL,group_id TEXT NOT NULL,name TEXT NOT NULL,ttl_seconds INTEGER NOT NULL,epoch INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(service_id,name)); CREATE INDEX IF NOT EXISTS route_access_scope ON route_access_policies(environment_id,group_id);`,
+    `CREATE TABLE IF NOT EXISTS route_policy_secrets(service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,encrypted_key TEXT NOT NULL,created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS route_policy_targets(service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,target TEXT NOT NULL,updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS route_access_policies(id TEXT PRIMARY KEY,service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,environment_id TEXT NOT NULL,group_id TEXT NOT NULL,path_prefix TEXT NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('public','member')),rate_limit_id TEXT,cache_policy_id TEXT,sensitive_path_action TEXT NOT NULL DEFAULT 'detect' CHECK(sensitive_path_action IN ('detect','block')),max_concurrent_requests INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(service_id,path_prefix)); CREATE TABLE IF NOT EXISTS route_rate_limits(id TEXT PRIMARY KEY,service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,environment_id TEXT NOT NULL,group_id TEXT NOT NULL,name TEXT NOT NULL,limit_count INTEGER NOT NULL,window_seconds INTEGER NOT NULL,key_kind TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(service_id,name)); CREATE TABLE IF NOT EXISTS route_cache_policies(id TEXT PRIMARY KEY,service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,environment_id TEXT NOT NULL,group_id TEXT NOT NULL,name TEXT NOT NULL,ttl_seconds INTEGER NOT NULL,epoch INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(service_id,name)); CREATE INDEX IF NOT EXISTS route_access_scope ON route_access_policies(environment_id,group_id);`,
   );
+  const columns = new Set(
+    (store.db.prepare("PRAGMA table_info(route_access_policies)").all() as Array<{ name: string }>).map((column) => column.name),
+  );
+  if (!columns.has("sensitive_path_action")) {
+    store.db.exec("ALTER TABLE route_access_policies ADD COLUMN sensitive_path_action TEXT NOT NULL DEFAULT 'detect' CHECK(sensitive_path_action IN ('detect','block'))");
+  }
+  if (!columns.has("max_concurrent_requests")) {
+    store.db.exec("ALTER TABLE route_access_policies ADD COLUMN max_concurrent_requests INTEGER");
+  }
 }
 function service(ctx: PlatformContext, serviceId: string): ServiceRow {
   const state = ctx.store.state().services.find((x) => x.id === serviceId);
@@ -293,6 +304,12 @@ function config(
             },
           }
           : {}),
+        ...(p.sensitive_path_action === "block"
+          ? { sensitivePathAction: "block" as const }
+          : {}),
+        ...(Number.isInteger(p.max_concurrent_requests) && Number(p.max_concurrent_requests) > 0
+          ? { maxConcurrentRequests: Number(p.max_concurrent_requests) }
+          : {}),
       };
     }),
   };
@@ -454,8 +471,21 @@ export async function execute(
           : getId(value.rateLimitId, "rateLimitId"),
         cache = value.cachePolicyId == null
           ? null
-          : getId(value.cachePolicyId, "cachePolicyId");
-      if (!prefix || !mode || (cache && mode !== "public")) {
+          : getId(value.cachePolicyId, "cachePolicyId"),
+        requestedSensitivePathAction = value.sensitivePathAction === undefined
+          ? undefined
+          : value.sensitivePathAction === "detect"
+          ? "detect" as const
+          : value.sensitivePathAction === "block"
+          ? "block" as const
+          : null,
+        requestedMaxConcurrentRequests = value.maxConcurrentRequests === undefined
+          ? undefined
+          : value.maxConcurrentRequests == null ||
+            value.maxConcurrentRequests === ""
+          ? null
+          : positive(value.maxConcurrentRequests, "maxConcurrentRequests", 1, 10_000);
+      if (!prefix || !mode || requestedSensitivePathAction === null || (cache && mode !== "public")) {
         throw new Error("Route access policy is invalid");
       }
       for (
@@ -478,6 +508,14 @@ export async function execute(
             "SELECT * FROM route_access_policies WHERE id=? AND service_id=? AND group_id=?",
           ).get(policyId, item.id, ctx.groupId) as RouteAccessPolicyRow | undefined
           : undefined;
+        if (action === "update" && !previous) {
+          throw new Error("Route access policy not found");
+        }
+        const sensitivePathAction = requestedSensitivePathAction ??
+          previous?.sensitive_path_action ?? "detect";
+        const maxConcurrentRequests = requestedMaxConcurrentRequests === undefined
+          ? previous?.max_concurrent_requests ?? null
+          : requestedMaxConcurrentRequests;
         let created = false;
         atomicRouteWrite(ctx.store, () => {
         if (hasScalePolicy(ctx.store, item.id) || !claimIngressOwner(ctx.store, item.id, "route")) {
@@ -488,7 +526,7 @@ export async function execute(
         if (action === "create") {
           new Groups(ctx.store).addMember(ctx.groupId, "route-policy", policyId);
           ctx.store.db.prepare(
-            "INSERT INTO route_access_policies VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO route_access_policies(id,service_id,environment_id,group_id,path_prefix,mode,rate_limit_id,cache_policy_id,sensitive_path_action,max_concurrent_requests,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
           ).run(
             policyId,
             item.id,
@@ -498,14 +536,15 @@ export async function execute(
             mode,
             rate,
             cache,
+            sensitivePathAction,
+            maxConcurrentRequests,
             now,
             now,
           );
           created = true;
         } else {ctx.store.db.prepare(
-            "UPDATE route_access_policies SET path_prefix=?,mode=?,rate_limit_id=?,cache_policy_id=?,updated_at=? WHERE id=? AND service_id=? AND group_id=?",
-          ).run(prefix, mode, rate, cache, now, policyId, item.id, ctx.groupId);
-          if (!previous) throw new Error("Route access policy not found");
+            "UPDATE route_access_policies SET path_prefix=?,mode=?,rate_limit_id=?,cache_policy_id=?,sensitive_path_action=?,max_concurrent_requests=?,updated_at=? WHERE id=? AND service_id=? AND group_id=?",
+          ).run(prefix, mode, rate, cache, sensitivePathAction, maxConcurrentRequests, now, policyId, item.id, ctx.groupId);
         }
         });
         // Agent failure must leave the prior durable policy and ingress owner
@@ -520,8 +559,8 @@ export async function execute(
               ctx.store.db.prepare("DELETE FROM platform_group_members WHERE group_id=? AND resource_kind='route-policy' AND resource_id=?")
                 .run(ctx.groupId, policyId);
             } else if (previous) {
-              ctx.store.db.prepare("UPDATE route_access_policies SET path_prefix=?,mode=?,rate_limit_id=?,cache_policy_id=?,created_at=?,updated_at=? WHERE id=? AND service_id=?")
-                .run(previous.path_prefix, previous.mode, previous.rate_limit_id, previous.cache_policy_id, previous.created_at, previous.updated_at, policyId, item.id);
+              ctx.store.db.prepare("UPDATE route_access_policies SET path_prefix=?,mode=?,rate_limit_id=?,cache_policy_id=?,sensitive_path_action=?,max_concurrent_requests=?,created_at=?,updated_at=? WHERE id=? AND service_id=?")
+                .run(previous.path_prefix, previous.mode, previous.rate_limit_id, previous.cache_policy_id, previous.sensitive_path_action, previous.max_concurrent_requests, previous.created_at, previous.updated_at, policyId, item.id);
             }
             restoreIngressOwner(ctx.store, item.id, previousOwner);
           });
@@ -531,6 +570,8 @@ export async function execute(
           serviceId: item.id,
           pathPrefix: prefix,
           mode,
+            sensitivePathAction,
+            maxConcurrentRequests,
         });
         return { id: policyId };
       });
@@ -551,8 +592,8 @@ export async function execute(
           await sync(ctx, item);
         } catch (error) {
           atomicRouteWrite(ctx.store, () => {
-            ctx.store.db.prepare("INSERT INTO route_access_policies VALUES(?,?,?,?,?,?,?,?,?,?)")
-              .run(previous.id, previous.service_id, previous.environment_id, previous.group_id, previous.path_prefix, previous.mode, previous.rate_limit_id, previous.cache_policy_id, previous.created_at, previous.updated_at);
+            ctx.store.db.prepare("INSERT INTO route_access_policies(id,service_id,environment_id,group_id,path_prefix,mode,rate_limit_id,cache_policy_id,sensitive_path_action,max_concurrent_requests,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+              .run(previous.id, previous.service_id, previous.environment_id, previous.group_id, previous.path_prefix, previous.mode, previous.rate_limit_id, previous.cache_policy_id, previous.sensitive_path_action, previous.max_concurrent_requests, previous.created_at, previous.updated_at);
             restoreIngressOwner(ctx.store, item.id, previousOwner);
           });
           throw error;

@@ -18,6 +18,7 @@ import { createSitesServer } from "./sites-server.ts";
 import { renderDynamicSite } from "./runtime.ts";
 import { PasskeyManager, passkeyConfigFromEnvironment } from "./passkeys.ts";
 import { adminBootstrapFromEnvironment } from "./admin-bootstrap.ts";
+import { TrafficCollector } from "./traffic.ts";
 
 const dataDir = resolve(process.env.DATA_DIR ?? ".data");
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -42,9 +43,11 @@ const githubChecks = new GitHubChecks(store, githubChecksEnabled ? githubApp : n
 const github = new GitHub(store, changes, githubChecks);
 const backups = new Backups(store, resources, agent);
 const serviceVolumeBackups = new ServiceVolumeBackups(store, agent);
+const traffic = new TrafficCollector(store, agent);
 const platform = new Platform({ store, agent, backups, changes });
 backups.recover();
 serviceVolumeBackups.recover();
+const stopTraffic = traffic.start();
 const stopResourceReconciler = resourceReconciler.start();
 const stopReconciler = reconciler.start();
 const app = createApp({
@@ -61,6 +64,7 @@ const app = createApp({
   platform,
   passkeys,
   adminBootstrap,
+  traffic,
   publicDir: resolve("dist/web"),
   sessionTtlMs: 12 * 60 * 60 * 1_000,
 });
@@ -104,6 +108,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     clearInterval(backupTick);
     clearInterval(serviceVolumeBackupTick);
     clearInterval(platformTick);
+    stopTraffic();
     sitesServer.close(() => server.close(() => {
       store.close();
       process.exit(0);

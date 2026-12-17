@@ -185,6 +185,111 @@ test("trusted ingress uses only the right-most valid XFF hop", async () => {
   }
 });
 
+test("route proxy detects sensitive paths, blocks only when enabled, and releases concurrency", async () => {
+  let forwarded = 0;
+  let releaseSlow: (() => void) | undefined;
+  let slowStarted!: () => void;
+  const slowStartedPromise = new Promise<void>((resolve) => { slowStarted = resolve; });
+  const backend = http.createServer((request, response) => {
+    forwarded += 1;
+    if (request.url === "/slow") {
+      slowStarted();
+      releaseSlow = () => response.end("slow");
+      return;
+    }
+    response.end("ok");
+  });
+  const backendPort = await listen(backend);
+  const detect = createRoutePolicyProxyServer({
+    serviceId: "route",
+    backendHost: "localhost",
+    backendPort,
+    signingKey: "k".repeat(32),
+    policies: [{ id: "detect", pathPrefix: "/", mode: "public" }],
+  });
+  const block = createRoutePolicyProxyServer({
+    serviceId: "route",
+    backendHost: "localhost",
+    backendPort,
+    signingKey: "k".repeat(32),
+    policies: [{
+      id: "block",
+      pathPrefix: "/",
+      mode: "public",
+      sensitivePathAction: "block",
+      maxConcurrentRequests: 1,
+    }],
+  });
+  const detectPort = await listen(detect), blockPort = await listen(block);
+  try {
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${detectPort}/%2eenv`)).status,
+      200,
+      "detection is non-blocking by default",
+    );
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${blockPort}/.git/config`)).status,
+      403,
+      "blocking is an explicit route setting",
+    );
+    assert.equal(forwarded, 1, "blocked requests do not reach the service");
+
+    const first = fetch(`http://127.0.0.1:${blockPort}/slow`);
+    await slowStartedPromise;
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${blockPort}/next`)).status,
+      429,
+    );
+    releaseSlow?.();
+    assert.equal((await first).status, 200);
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${blockPort}/next`)).status,
+      200,
+      "a completed request releases its policy slot",
+    );
+  } finally {
+    await Promise.all([close(detect), close(block), close(backend)]);
+  }
+});
+
+test("a disconnected client releases the slot and cancels its upstream request", async () => {
+  let started!: () => void, closed!: () => void, requests = 0;
+  const startedPromise = new Promise<void>((resolve) => { started = resolve; });
+  const closedPromise = new Promise<void>((resolve) => { closed = resolve; });
+  const backend = http.createServer((request, response) => {
+    requests += 1;
+    if (requests === 1) {
+      started();
+      request.once("close", closed);
+      return;
+    }
+    response.end("ok");
+  });
+  const backendPort = await listen(backend);
+  const proxy = createRoutePolicyProxyServer({
+    serviceId: "route",
+    backendHost: "localhost",
+    backendPort,
+    signingKey: "k".repeat(32),
+    policies: [{ id: "public", pathPrefix: "/", mode: "public", maxConcurrentRequests: 1 }],
+  });
+  const port = await listen(proxy);
+  try {
+    const client = http.get(`http://127.0.0.1:${port}/slow`);
+    client.on("error", () => undefined);
+    await startedPromise;
+    client.destroy();
+    await closedPromise;
+    assert.equal(
+      (await fetch(`http://127.0.0.1:${port}/next`)).status,
+      200,
+      "a client disconnect must not retain the concurrency reservation",
+    );
+  } finally {
+    await Promise.all([close(proxy), close(backend)]);
+  }
+});
+
 test("route cache streams oversized replies intact and never shares unsafe or host-specific entries", async () => {
   let largeCalls = 0;
   let hostCalls = 0;

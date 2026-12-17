@@ -111,6 +111,88 @@ function Select(
   );
 }
 
+function AccessRow(
+  { item, invoke, done }: { item: Row; invoke: Invoke; done: Done },
+) {
+  const [sensitivePathAction, setSensitivePathAction] = useState(
+      item.sensitive_path_action === "block" ? "block" : "detect",
+    ),
+    [maxConcurrentRequests, setMaxConcurrentRequests] = useState(
+      item.max_concurrent_requests == null ? "" : String(item.max_concurrent_requests),
+    ),
+    [busy, setBusy] = useState(false);
+  const saveSecurity = async () => {
+    setBusy(true);
+    try {
+      await invoke("access", "update", {
+        serviceId: item.service_id,
+        id: item.id,
+        pathPrefix: item.path_prefix,
+        mode: item.mode,
+        rateLimitId: item.rate_limit_id ?? null,
+        cachePolicyId: item.cache_policy_id ?? null,
+        sensitivePathAction,
+        maxConcurrentRequests: maxConcurrentRequests === ""
+          ? null
+          : Number(maxConcurrentRequests),
+      });
+      await done("ルートの防御設定を更新しました");
+    } catch (reason) {
+      if (!approvalCancelled(reason)) {
+        await done(reason instanceof Error ? reason.message : "更新に失敗しました", true);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="extension-row" key={item.id}>
+      <span>
+        <strong>{item.path_prefix}</strong>
+        <small>{item.mode} / {item.service_id}</small>
+        <label>
+          機密パス
+          <select
+            aria-label={`${item.path_prefix} の機密パス保護`}
+            value={sensitivePathAction}
+            onChange={(event) => setSensitivePathAction(event.target.value)}
+          >
+            <option value="detect">検知のみ</option>
+            <option value="block">遮断</option>
+          </select>
+        </label>
+        <label>
+          同時処理上限
+          <input
+            aria-label={`${item.path_prefix} の同時処理上限`}
+            type="number"
+            min="1"
+            max="10000"
+            placeholder="無効"
+            value={maxConcurrentRequests}
+            onChange={(event) => setMaxConcurrentRequests(event.target.value)}
+          />
+        </label>
+      </span>
+      <span>
+        <button className="quiet" disabled={busy} onClick={() => void saveSecurity()}>
+          {busy ? "保存中…" : "防御を保存"}
+        </button>
+        <button
+          className="quiet"
+          onClick={() =>
+            void invoke("access", "delete", {
+              serviceId: item.service_id,
+              id: item.id,
+            }).then(() => done("ポリシーを削除しました")).catch(reportActionError(done))}
+        >
+          削除
+        </button>
+      </span>
+    </div>
+  );
+}
+
 export function RoutesPanel(
   { items, services, invoke, done }: {
     items: Record<string, Row[]>;
@@ -149,23 +231,7 @@ export function RoutesPanel(
         title="アクセス制御"
         hint="公開ルートをメンバー限定または公開にします。メンバー用トークンは表示・保存しません。"
       >
-        {access.map((item) => (
-          <div className="extension-row" key={item.id}>
-            <span>
-              <strong>{item.path_prefix}</strong>
-              <small>{item.mode} / {item.service_id}</small>
-            </span>
-            <button
-              className="quiet"
-              onClick={() =>
-                void remove("access", item.service_id, item.id).catch(
-                  reportActionError(done),
-                )}
-            >
-              削除
-            </button>
-          </div>
-        ))}
+        {access.map((item) => <AccessRow key={item.id} item={item} invoke={invoke} done={done} />)}
         <ActionForm
           label="ルートを追加"
           submit={async (form) => {
@@ -175,6 +241,10 @@ export function RoutesPanel(
               mode: form.get("mode"),
               rateLimitId: form.get("rateLimitId") || null,
               cachePolicyId: form.get("cachePolicyId") || null,
+              sensitivePathAction: form.get("sensitivePathAction"),
+              maxConcurrentRequests: form.get("maxConcurrentRequests")
+                ? Number(form.get("maxConcurrentRequests"))
+                : null,
             });
             await done("ルートポリシーを保存しました");
           }}
@@ -204,6 +274,15 @@ export function RoutesPanel(
                 <option key={item.id} value={item.id}>{item.name}</option>
               ))}
             </select>
+          </Field>
+          <Field label="機密パス（.env・.git）">
+            <select name="sensitivePathAction" defaultValue="detect">
+              <option value="detect">検知のみ</option>
+              <option value="block">遮断する</option>
+            </select>
+          </Field>
+          <Field label="同時処理上限（任意）">
+            <input name="maxConcurrentRequests" type="number" min="1" max="10000" placeholder="無効" />
           </Field>
         </ActionForm>
       </Card>
