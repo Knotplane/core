@@ -1,0 +1,84 @@
+name: Cross-host cold recovery drill
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: knotplane-host-recovery-drill-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.ref == 'refs/heads/main'
+    name: Create encrypted source-host archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      KNOTPLANE_HOST_DRILL_RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+      KNOTPLANE_HOST_RECOVERY_HELPER_IMAGE: node:24.15.0-bookworm-slim
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.15.0
+      - name: Pull the fixed recovery helper image
+        run: docker pull node:24.15.0-bookworm-slim
+      - name: Build disposable Control and Agent images
+        run: docker compose --project-name "knotplane-host-source-${KNOTPLANE_HOST_DRILL_RUN_ID}" build --pull=false
+      - name: Create the isolated encrypted host archive
+        env:
+          KNOTPLANE_HOST_DRILL_KEY: ${{ secrets.KNOTPLANE_HOST_DRILL_KEY }}
+          KNOTPLANE_HOST_DRILL_MODE: source
+          KNOTPLANE_HOST_DRILL_ARCHIVE: ${{ runner.temp }}/knotplane-host-drill/host-recovery.kphr
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/knotplane-host-drill"
+          node test/e2e/host-transfer.mjs
+      - name: Transfer encrypted archive only
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: knotplane-host-recovery-encrypted-archive
+          path: ${{ runner.temp }}/knotplane-host-drill/host-recovery.kphr
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  destination:
+    if: github.ref == 'refs/heads/main'
+    name: Restore on an independent hosted runner
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      KNOTPLANE_HOST_DRILL_RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+      KNOTPLANE_HOST_RECOVERY_HELPER_IMAGE: node:24.15.0-bookworm-slim
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.15.0
+      - name: Pull the fixed recovery helper image
+        run: docker pull node:24.15.0-bookworm-slim
+      - name: Build disposable Control and Agent images
+        run: docker compose --project-name "knotplane-host-target-${KNOTPLANE_HOST_DRILL_RUN_ID}" build --pull=false
+      - name: Receive encrypted archive only
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: knotplane-host-recovery-encrypted-archive
+          path: ${{ runner.temp }}/knotplane-host-drill
+      - name: Restrict encrypted archive permissions
+        run: |
+          chmod 700 "$RUNNER_TEMP/knotplane-host-drill"
+          chmod 600 "$RUNNER_TEMP/knotplane-host-drill/host-recovery.kphr"
+      - name: Restore and verify on the empty destination host
+        env:
+          KNOTPLANE_HOST_DRILL_KEY: ${{ secrets.KNOTPLANE_HOST_DRILL_KEY }}
+          KNOTPLANE_HOST_DRILL_MODE: destination
+          KNOTPLANE_HOST_DRILL_ARCHIVE: ${{ runner.temp }}/knotplane-host-drill/host-recovery.kphr
+        run: node test/e2e/host-transfer.mjs

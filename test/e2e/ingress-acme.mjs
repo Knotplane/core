@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import dns from "node:dns";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -72,7 +72,10 @@ async function freePort() {
 function httpRequest({ port, path, method = "GET", body: requestBody, rejectUnauthorized = true, servername, headers = {}, ca }) {
   return new Promise((resolvePromise, reject) => {
     const transport = ca || rejectUnauthorized === false || servername ? https : http;
-    const request = transport.request({ hostname: "127.0.0.1", port, path, method, rejectUnauthorized, servername, ca, timeout: 8_000, headers: { "user-agent": "knotplane-e2e-acme", ...headers } }, (response) => {
+    // A fresh socket is required when comparing certificates: Node's global
+    // HTTPS agent may otherwise reuse a TLS session that was established
+    // before Traefik replaced the certificate in its store.
+    const request = transport.request({ hostname: "127.0.0.1", port, path, method, rejectUnauthorized, servername, ca, timeout: 8_000, agent: false, headers: { "user-agent": "knotplane-e2e-acme", ...headers } }, (response) => {
       const chunks = [];
       response.on("data", (chunk) => chunks.push(chunk));
       const peerCertificate = typeof response.socket?.getPeerCertificate === "function" ? response.socket.getPeerCertificate(true) : undefined;
@@ -86,8 +89,8 @@ function httpRequest({ port, path, method = "GET", body: requestBody, rejectUnau
   });
 }
 
-async function waitFor(label, callback) {
-  const deadline = Date.now() + timeoutMs;
+async function waitFor(label, callback, maximumWaitMs = timeoutMs) {
+  const deadline = Date.now() + maximumWaitMs;
   let lastError = "condition not met";
   while (Date.now() < deadline) {
     ensureActive();
@@ -99,6 +102,9 @@ async function waitFor(label, callback) {
   }
   throw new Error(`${label} timed out: ${lastError.slice(0, 300)}`);
 }
+
+class InitialCertificateStillServedError extends Error {}
+class FatalRenewedCertificateError extends Error {}
 
 async function containerIp(service) {
   const id = (await compose("ps", "-q", service)).trim();
@@ -151,6 +157,11 @@ function composeYaml({ acmePort, challengePort, httpsPort, pebblePort, pebbleMan
       - --certificatesresolvers.pebble.acme.cacertificates=/pebble-ca.pem
       - --certificatesresolvers.pebble.acme.caservername=pebble
       - --certificatesresolvers.pebble.acme.httpchallenge.entrypoint=web
+      # Pebble returns a 9.6-minute test certificate.  A one-hour declared
+      # duration makes Traefik treat it as already inside its renewal window;
+      # the provider checks that window every minute without a restart.
+      - --certificatesresolvers.pebble.acme.profile=shortlived
+      - --certificatesresolvers.pebble.acme.certificatesduration=1
     volumes:
       - ${quote(`${dynamicPath}:/etc/traefik/dynamic.yml:ro`)}
       - ${quote(`${caPath}:/pebble-ca.pem:ro`)}
@@ -165,6 +176,11 @@ function pebbleConfig() {
   return JSON.stringify({ pebble: {
     listenAddress: "0.0.0.0:14000", managementListenAddress: "0.0.0.0:15000", certificate: "test/certs/localhost/cert.pem", privateKey: "test/certs/localhost/key.pem",
     httpPort: 80, tlsPort: 443, ocspResponderURL: "", externalAccountBindingRequired: false,
+    profiles: {
+      // This is deliberately only used by the local Pebble proof.  Its short
+      // lifetime lets the test exercise Traefik's renewal loop promptly.
+      shortlived: { description: "short-lived renewal proof", validityPeriod: 576 },
+    },
   } }, null, 2);
 }
 
@@ -192,14 +208,80 @@ async function assertProductionAcmeContract() {
   }
 }
 
+function storedCertificate(serialized, hostname) {
+  const visit = (value) => {
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        const found = visit(entry);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (!value || typeof value !== "object") return null;
+    const domain = value.Domain?.Main ?? value.domain?.main;
+    const certificate = value.Certificate ?? value.certificate;
+    if (domain === hostname && typeof certificate === "string") return certificate;
+    for (const nested of Object.values(value)) {
+      const found = visit(nested);
+      if (found) return found;
+    }
+    return null;
+  };
+  const encoded = visit(JSON.parse(serialized));
+  assert.ok(encoded, `Traefik storage did not contain a certificate for ${hostname}`);
+  const certificate = new X509Certificate(Buffer.from(encoded, "base64"));
+  return { fingerprint: certificate.fingerprint256, expiresAt: Date.parse(certificate.validTo) };
+}
+
+async function waitForRenewedCertificate({ initial, persisted, maximumWaitMs, httpsPort, issuedRoot }) {
+  const deadline = Date.now() + maximumWaitMs;
+  let lastError = "condition not met";
+  let sawInitialCertificate = false;
+  let onlyInitialCertificate = true;
+  while (Date.now() < deadline) {
+    ensureActive();
+    try {
+      const response = await httpRequest({ port: httpsPort, path: "/", servername: domain, ca: issuedRoot, headers: { host: domain } });
+      const served = response.peerCertificate;
+      if (response.status !== 200 || response.body !== body || !response.authorized) {
+        onlyInitialCertificate = false;
+        lastError = "renewed certificate did not reach the application";
+      } else if (!served?.fingerprint256) {
+        throw new FatalRenewedCertificateError("renewed TLS connection did not expose a SHA-256 fingerprint");
+      } else if (served.fingerprint256 === persisted.fingerprint) {
+        const servedExpiry = Date.parse(String(served.valid_to));
+        if (servedExpiry !== persisted.expiresAt) throw new FatalRenewedCertificateError("renewed served certificate expiry differs from persisted storage");
+        return { response, certificate: served };
+      } else if (served.fingerprint256 === initial.fingerprint) {
+        sawInitialCertificate = true;
+        lastError = "Traefik still served the initial certificate";
+      } else {
+        throw new FatalRenewedCertificateError("Traefik served a certificate that matches neither the initial nor renewed persisted certificate");
+      }
+    } catch (error) {
+      if (error instanceof InitialCertificateStillServedError || error instanceof FatalRenewedCertificateError) throw error;
+      onlyInitialCertificate = false;
+      lastError = error instanceof Error ? error.message : "unknown error";
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 700));
+  }
+  if (sawInitialCertificate && onlyInitialCertificate) throw new InitialCertificateStillServedError(lastError);
+  throw new Error(`renewed served certificate timed out: ${lastError.slice(0, 300)}`);
+}
+
 async function cleanup() {
   if (cleanupPromise) return cleanupPromise;
   cleanupPromise = (async () => {
     if (composeFile) {
-      try { await command("docker", composeArgs("down", "--volumes", "--remove-orphans"), { allowInterrupted: true }); }
+      try {
+        await fs.access(composeFile);
+        await command("docker", composeArgs("down", "--volumes", "--remove-orphans"), { allowInterrupted: true });
+      }
       catch (error) {
-        process.stderr.write(`Could not clean the isolated ACME project: ${error instanceof Error ? error.message : "unknown error"}\n`);
-        process.exitCode = 1;
+        if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) {
+          process.stderr.write(`Could not clean the isolated ACME project: ${error instanceof Error ? error.message : "unknown error"}\n`);
+          process.exitCode = 1;
+        }
       }
     }
     if (temporaryDirectory) await fs.rm(temporaryDirectory, { recursive: true, force: true });
@@ -268,6 +350,10 @@ async function main() {
   const certificate = verified.peerCertificate;
   assert.match(String(certificate?.subjectaltname), new RegExp(`DNS:${domain.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
   assert.ok(certificate?.issuerCertificate?.raw?.length, "certificate did not expose an issuer");
+  assert.ok(certificate?.fingerprint256, "issued certificate did not expose a SHA-256 fingerprint");
+  const initialExpiry = Date.parse(String(certificate?.valid_to));
+  assert.ok(Number.isFinite(initialExpiry), "issued certificate did not expose a usable expiry");
+  assert.ok(initialExpiry > Date.now() && initialExpiry < Date.now() + 15 * 60_000, "Pebble did not issue the short-lived renewal-proof certificate");
   stage = "confirming the CA made an HTTP-01 request to Traefik";
   const traefikId = (await compose("ps", "-q", "traefik")).trim();
   const accessLog = await command("docker", ["logs", traefikId]);
@@ -280,7 +366,46 @@ async function main() {
   assert.ok(challengeLog, "Traefik did not record one successful HTTP-01 request for this hostname");
   const stored = await fs.readFile(join(certificateDirectory, "acme.json"), "utf8");
   assert.ok(stored.includes(domain), "Traefik did not persist this ACME certificate");
-  process.stdout.write(`Knotplane isolated ACME HTTP-01 proof passed for ${domain}.\n`);
+  const initiallyStored = storedCertificate(stored, domain);
+  assert.equal(initiallyStored.fingerprint, certificate.fingerprint256, "stored ACME certificate differs from the initially served certificate");
+  assert.equal(initiallyStored.expiresAt, initialExpiry, "stored ACME certificate expiry differs from the initially served certificate");
+  stage = "waiting for Traefik to persist an automatic short-lived certificate renewal";
+  const renewedStored = await waitFor("automatic ACME renewal in storage", async () => {
+    const serialized = await fs.readFile(join(certificateDirectory, "acme.json"), "utf8");
+    const next = storedCertificate(serialized, domain);
+    return next.fingerprint !== initiallyStored.fingerprint && next.expiresAt > initiallyStored.expiresAt ? { serialized, certificate: next } : null;
+  });
+  stage = "confirming Traefik serves its automatically renewed certificate";
+  let renewed;
+  let reloadedPersistedCertificate = false;
+  try {
+    renewed = await waitForRenewedCertificate({
+      initial: initiallyStored,
+      persisted: renewedStored.certificate,
+      maximumWaitMs: Math.min(30_000, timeoutMs),
+      httpsPort,
+      issuedRoot,
+    });
+  } catch (error) {
+    if (!(error instanceof InitialCertificateStillServedError)) throw error;
+    stage = "reloading the persisted renewal in isolated Traefik after live replacement grace period";
+    await compose("restart", "traefik");
+    renewed = await waitForRenewedCertificate({
+      initial: initiallyStored,
+      persisted: renewedStored.certificate,
+      maximumWaitMs: Math.min(60_000, timeoutMs),
+      httpsPort,
+      issuedRoot,
+    });
+    reloadedPersistedCertificate = true;
+  }
+  const renewedExpiry = Date.parse(String(renewed.certificate.valid_to));
+  assert.ok(renewedExpiry > initialExpiry, "renewed certificate expiry did not advance");
+  assert.equal(renewedExpiry, renewedStored.certificate.expiresAt, "renewed stored certificate expiry differs from the renewed served certificate");
+  const proof = reloadedPersistedCertificate
+    ? "automatic renewal persistence and isolated Traefik restart reload proof"
+    : "automatic renewal and live certificate replacement proof";
+  process.stdout.write(`Knotplane isolated ACME HTTP-01 issuance and ${proof} passed for ${domain}.\n`);
 }
 
 main().catch((error) => {

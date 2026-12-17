@@ -18,6 +18,23 @@ the production composition or a public CA. The check also requires one
 Traefik access-log entry whose hostname, HTTP-01 path, and successful status
 occur together, so a certificate cannot pass by bypassing the challenge.
 
+The same isolated run proves timer-driven renewal. Pebble issues a 9.6-minute
+test certificate while Traefik is configured with its one-hour renewal
+duration. The test records the initial served SHA-256 fingerprint and expiry,
+waits for `acme.json` to hold a different certificate with a strictly later
+expiry, then opens a fresh TLS connection and requires its fingerprint and
+expiry to match that persisted certificate. The unique application response
+must remain reachable over the trusted TLS connection. Traefik is not restarted
+for this proof: persistence and live certificate replacement are observed from
+the running isolated process. If and only if every healthy observation during a
+30-second live-replacement grace period still returns the recorded initial
+certificate, the test restarts its isolated Traefik container and verifies that
+the persisted renewed certificate is loaded and reaches the application. That
+fallback has a distinct success message and proves persistence plus restart
+reload, not live replacement. A certificate that matches neither the initial
+nor the renewed persisted fingerprint fails the test rather than taking the
+fallback.
+
 ```sh
 KNOTPLANE_E2E=1 node test/e2e/ingress-acme.mjs
 ```
@@ -63,3 +80,39 @@ Only after DNS has resolved to that host should an operator create a service
 route for the hostname and verify the final certificate chain from a network
 outside the host. A GitHub App webhook uses the same browser-facing HTTPS
 origin. Do not point a production App at a Quick Tunnel.
+
+## Explicit certificate observation
+
+`scripts/tls-check.mjs` observes one DNS hostname supplied by the operator. It
+does not discover hosts, follow redirects, make an HTTP request, or accept IP
+addresses. The TLS handshake validates the public certificate chain and the
+hostname. Use it only for a hostname that the operator owns.
+
+```sh
+node scripts/tls-check.mjs control.example.com \
+  --state /var/lib/knotplane/tls-observations.json --record
+```
+
+The state file is optional for a one-time check. When used, its existing parent
+directory and file must be owner-controlled. The script rejects symlinks and
+group/world-writable state. A later observation reports `unchanged`, `renewed`,
+or `changed`. SHA-256 fingerprints are normalized only from an exact 64-hex
+value or the canonical 32-pair colon-separated form; otherwise the value is
+calculated from the certificate bytes. A renewed certificate has a new
+fingerprint and a strictly later expiry. An unexpected replacement is reported
+as `changed`; investigate it before accepting it. This check does not write DNS
+records, request a certificate, or modify the running ingress.
+
+For a scheduled renewal audit, retain the first observation and require a
+renewal only when the expected renewal window has passed:
+
+```sh
+node scripts/tls-check.mjs control.example.com \
+  --state /var/lib/knotplane/tls-observations.json \
+  --record --min-valid-days 14
+```
+
+`--require-renewal` is useful for a separate renewal drill. It fails unless a
+new certificate with a later expiry is observed than the saved one. Do not put
+this mode in a frequent uptime check, because normal certificate continuity is
+expected between renewals.
