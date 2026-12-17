@@ -38,6 +38,10 @@ services:
       KNOTPLANE_GITHUB_CHECKS: ${KNOTPLANE_GITHUB_CHECKS:-0}
       KNOTPLANE_PROVIDER_INSPECT_HOSTS: ${KNOTPLANE_PROVIDER_INSPECT_HOSTS:-}
       KNOTPLANE_PROVIDER_MANAGE_HOSTS: ${KNOTPLANE_PROVIDER_MANAGE_HOSTS:-}
+      # The public installer sets these for a first-run public admin route.
+      # Empty values preserve local-only development and existing hosts.
+      KNOTPLANE_ADMIN_IP: ${KNOTPLANE_ADMIN_IP:-}
+      KNOTPLANE_ADMIN_ROUTE_DIRECTORY: /routes
       KNOTPLANE_WEBAUTHN_ORIGIN: ${KNOTPLANE_WEBAUTHN_ORIGIN:-http://localhost:${KNOTPLANE_ADMIN_PORT:-4310}}
       KNOTPLANE_WEBAUTHN_RP_ID: ${KNOTPLANE_WEBAUTHN_RP_ID:-localhost}
       KNOTPLANE_WEBAUTHN_RP_NAME: ${KNOTPLANE_WEBAUTHN_RP_NAME:-Knotplane}
@@ -46,6 +50,7 @@ services:
     volumes:
       - knotplane-data:/data
       - knotplane-agent:/run/knotplane
+      - knotplane-routes:/routes
     networks:
       - management
     ports:
@@ -69,6 +74,9 @@ services:
       KNOTPLANE_MEDIA_WORKER_IMAGE: ${KNOTPLANE_MEDIA_WORKER_IMAGE:-ghcr.io/knotplane/media-worker:${KNOTPLANE_VERSION:?Set KNOTPLANE_VERSION to a published release tag such as v0.1.0}}
       KNOTPLANE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-knotplane}
       KNOTPLANE_CONSOLE_TUNNEL_PORT: ${KNOTPLANE_CONSOLE_TUNNEL_PORT:-4322}
+      # DNS service routes opt in through this value. Empty retains the
+      # existing local-only default for source and historical installations.
+      KNOTPLANE_ACME_RESOLVER: ${KNOTPLANE_ACME_RESOLVER:-}
     volumes:
       - knotplane-agent:/run/knotplane
       - knotplane-routes:/routes
@@ -94,6 +102,16 @@ services:
       - --log.level=INFO
       - --accesslog=true
       - --serversTransport.insecureSkipVerify=false
+      # The public installer enables an exact IP admin route. This resolver is
+      # otherwise inert and keeps its short-lived certificate state separately.
+      - --certificatesresolvers.ipcert.acme.storage=/certificates/ipcert.json
+      - --certificatesresolvers.ipcert.acme.httpchallenge.entrypoint=web
+      - --certificatesresolvers.ipcert.acme.profile=shortlived
+      - --certificatesresolvers.ipcert.acme.certificatesduration=160
+      # Dynamic DNS service routes request this resolver only when explicitly
+      # enabled above. The ACME client supports registration without email.
+      - --certificatesresolvers.letsencrypt.acme.storage=/certificates/acme.json
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
     volumes:
       - knotplane-routes:/etc/traefik/dynamic:ro
       - knotplane-certificates:/certificates

@@ -115,6 +115,26 @@
   min-height: 17px;
 }
 
+#setup-view .setup-link-token-help {
+  color: var(--kp-secondary, #a1a5ae);
+  font-size: 11px;
+  line-height: 1.5;
+  margin: -6px 0 0;
+}
+
+#setup-view .optional-field {
+  color: var(--kp-muted, #8d929e);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+#setup-view .auth-card small {
+  color: var(--kp-muted, #8d929e);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
 #login-view.auth-view {
   align-content: center;
   justify-items: center;

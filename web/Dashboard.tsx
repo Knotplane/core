@@ -20,7 +20,7 @@ import { StateRefreshCoordinator, type StateRefreshKind } from "./state-refresh"
 
 export type DashboardProps = {
   onLogout: () => void;
-  afterSetup: boolean;
+  afterSetup: { adminDomain?: string } | null;
   platformTab: string | null;
   navigatePlatform: (tab: string | null) => void;
   children?: ReactNode;
@@ -558,7 +558,13 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
   } | null>(null);
   const [newResourceType, setNewResourceType] = useState<"postgresql" | "mysql" | "mariadb" | "valkey">("postgresql");
   const [notice, setNotice] = useState<{ message: string; error?: boolean } | null>(
-    afterSetup ? { message: "管理者を登録しました" } : null,
+    afterSetup
+      ? {
+        message: afterSetup.adminDomain
+          ? `管理者を登録しました。${afterSetup.adminDomain} のDNSをこのサーバーへ向けて、証明書の発行状況を確認してください。`
+          : "管理者を登録しました",
+      }
+      : null,
   );
   const [syncError, setSyncError] = useState("");
   const [variableScope, setVariableScope] = useState<"project" | "environment">("environment");
@@ -915,7 +921,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
             <Account
               projectId={project?.id ? text(project.id) : null}
               environmentId={environment?.id ? text(environment.id) : null}
-              afterSetup={afterSetup}
+              afterSetup={Boolean(afterSetup)}
               onRefresh={refresh}
               onManualGit={openManualGit}
               openImportRequest={importRequest}

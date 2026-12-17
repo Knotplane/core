@@ -31,6 +31,7 @@ import { auditMetadata, exportOtlpMetrics, prometheusMetrics } from "./observabi
 import { boundedUtf8, jsonContentType } from "./body.ts";
 import { handleSignedRequest } from "./s3-storage.ts";
 import { executeConsole, openConsoleTunnel } from "./console.ts";
+import { adminDomain as normalizedAdminDomain, adminBootstrapFromEnvironment, type AdminBootstrap } from "./admin-bootstrap.ts";
 
 interface AppDependencies {
   store: Store;
@@ -47,10 +48,12 @@ interface AppDependencies {
   serviceVolumeBackups?: ServiceVolumeBackups;
   platform?: Platform;
   passkeys?: PasskeyManager | null;
+  adminBootstrap?: AdminBootstrap;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
 const rateLimits = new Map<string, { count: number; resetAt: number }>();
+const requestAdminContexts = new WeakMap<Request, { store: Store; adminBootstrap: AdminBootstrap }>();
 
 function error(message: string, status = 400): Response {
   return Response.json({ error: message }, { status });
@@ -96,14 +99,45 @@ async function passkeyJsonBody(request: Request): Promise<Record<string, unknown
 function requestOrigin(request: Request): string {
   return new URL(request.url).origin;
 }
-function sameOrigin(request: Request, passkeys: PasskeyManager | null = null): boolean {
+function requestAdminContext(request: Request, store?: Store, adminBootstrap?: AdminBootstrap): { store?: Store; adminBootstrap?: AdminBootstrap } {
+  return store && adminBootstrap ? { store, adminBootstrap } : requestAdminContexts.get(request) ?? {};
+}
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+function publicAdminOrigin(request: Request, origin: string, store?: Store, adminBootstrap?: AdminBootstrap): boolean {
+  const context = requestAdminContext(request, store, adminBootstrap);
+  if (!context.store || !context.adminBootstrap?.enabled) return false;
+  const expected = configuredBrowserOrigins(null, context.store, context.adminBootstrap);
+  return expected.has(origin) && origin.startsWith("https://") && request.headers.get("x-knotplane-admin-origin") === origin;
+}
+function sameOrigin(request: Request, passkeys: PasskeyManager | null = null, store?: Store, adminBootstrap?: AdminBootstrap): boolean {
   const origin = request.headers.get("origin");
-  return !origin || origin === requestOrigin(request) || configuredBrowserOrigins(passkeys).has(origin);
+  const context = requestAdminContext(request, store, adminBootstrap);
+  if (context.adminBootstrap?.enabled) {
+    if (origin) return publicAdminOrigin(request, origin, context.store, context.adminBootstrap) || isLoopbackOrigin(origin) && origin === requestOrigin(request);
+    const marker = request.headers.get("x-knotplane-admin-origin");
+    if (marker && publicAdminOrigin(request, marker, context.store, context.adminBootstrap)) return true;
+    return isLoopbackOrigin(requestOrigin(request));
+  }
+  if (origin) {
+    if (origin === requestOrigin(request)) return true;
+    return configuredBrowserOrigins(passkeys).has(origin);
+  }
+  return true;
 }
 function samePasskeyOrigin(request: Request, passkeys: PasskeyManager | null): boolean {
-  return Boolean(passkeys && request.headers.get("origin") === passkeys.config.origin);
+  const origin = request.headers.get("origin");
+  const context = requestAdminContext(request);
+  if (context.adminBootstrap?.enabled && origin && !publicAdminOrigin(request, origin) && !(origin === passkeys?.config.origin && isLoopbackOrigin(origin))) return false;
+  return Boolean(passkeys && origin === passkeys.config.origin);
 }
-function configuredBrowserOrigins(passkeys: PasskeyManager | null): Set<string> {
+function configuredBrowserOrigins(passkeys: PasskeyManager | null, store?: Store, adminBootstrap?: AdminBootstrap): Set<string> {
   const origins = new Set<string>();
   for (const value of [passkeys?.config.origin, process.env.KNOTPLANE_PUBLIC_ORIGIN]) {
     if (!value) continue;
@@ -113,11 +147,18 @@ function configuredBrowserOrigins(passkeys: PasskeyManager | null): Set<string> 
       if (parsed.origin === value && (parsed.protocol === "https:" || (local && parsed.protocol === "http:"))) origins.add(parsed.origin);
     } catch { /* an invalid optional deployment setting must not become trusted */ }
   }
+  if (adminBootstrap?.enabled && store) {
+    origins.add(`https://${adminBootstrap.publicIp}`);
+    const domain = store.adminDomain();
+    if (domain && normalizedAdminDomain(domain) === domain) origins.add(`https://${domain}`);
+  }
   return origins;
 }
 function githubAppOriginAllowed(request: Request, passkeys: PasskeyManager | null): boolean {
   const origin = request.headers.get("origin");
-  return Boolean(origin && (origin === requestOrigin(request) || configuredBrowserOrigins(passkeys).has(origin)));
+  if (!origin) return false;
+  if (origin === requestOrigin(request) || publicAdminOrigin(request, origin)) return true;
+  return !requestAdminContext(request).adminBootstrap?.enabled && configuredBrowserOrigins(passkeys).has(origin);
 }
 function githubAppPublicUrlAllowed(value: unknown, request: Request, passkeys: PasskeyManager | null): boolean {
   if (typeof value !== "string") return false;
@@ -134,8 +175,15 @@ function githubAppPublicUrlAllowed(value: unknown, request: Request, passkeys: P
  * already been validated at boot and represents the browser-facing origin when
  * TLS is terminated by a reverse proxy; direct HTTPS remains secure as well.
  */
-function secureCookie(request: Request, passkeys: PasskeyManager | null): boolean {
-  return new URL(request.url).protocol === "https:" || [...configuredBrowserOrigins(passkeys)].some((origin) => origin.startsWith("https://"));
+function secureCookie(request: Request, passkeys: PasskeyManager | null, store?: Store, adminBootstrap?: AdminBootstrap): boolean {
+  const context = requestAdminContext(request, store, adminBootstrap);
+  const origin = request.headers.get("origin");
+  if (context.adminBootstrap?.enabled) {
+    if (origin) return publicAdminOrigin(request, origin, context.store, context.adminBootstrap);
+    const marker = request.headers.get("x-knotplane-admin-origin");
+    return Boolean(marker && publicAdminOrigin(request, marker, context.store, context.adminBootstrap));
+  }
+  return new URL(request.url).protocol === "https:" || [...configuredBrowserOrigins(passkeys)].some((value) => value.startsWith("https://"));
 }
 function limited(request: Request): boolean {
   const ip = "local";
@@ -284,7 +332,16 @@ export function createApp(dependencies: AppDependencies): Hono {
   const serviceVolumeBackups = dependencies.serviceVolumeBackups ?? new ServiceVolumeBackups(store, agent);
   const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
   const passkeys = dependencies.passkeys ?? null;
+  const adminBootstrap = dependencies.adminBootstrap ?? adminBootstrapFromEnvironment();
   const app = new Hono();
+  app.use("*", async (context, next) => {
+    requestAdminContexts.set(context.req.raw, { store, adminBootstrap });
+    try {
+      await next();
+    } finally {
+      requestAdminContexts.delete(context.req.raw);
+    }
+  });
 
   const githubAppLanding = async () => {
     const response = await asset(publicDir, "index.html", "text/html; charset=utf-8");
@@ -299,10 +356,11 @@ export function createApp(dependencies: AppDependencies): Hono {
     context.json({
       initialized: store.initialized(),
       authenticated: store.validSession(sessionId(context.req.raw)),
-      passkeysAvailable: Boolean(passkeys),
+      passkeysAvailable: Boolean(passkeys && (!adminBootstrap.enabled || requestOrigin(context.req.raw) === passkeys.config.origin)),
+      ...(adminBootstrap.enabled ? { adminDomainEnabled: true } : {}),
     }));
   app.post("/api/v1/setup", async (context) => {
-    if (!sameOrigin(context.req.raw, passkeys)) {
+    if (!sameOrigin(context.req.raw, passkeys, store, adminBootstrap)) {
       return error("Cross-origin request rejected", 403);
     }
     if (limited(context.req.raw)) return error("Too many setup attempts", 429);
@@ -319,11 +377,22 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (password.length < 12 || password.length > 1024) {
       return error("Password must be between 12 and 1024 characters");
     }
-    const ownerId = store.completeSetup(await hashPassword(password));
+    const requestedDomain = typeof body?.adminDomain === "string" ? body.adminDomain.trim() : "";
+    if (requestedDomain && !adminBootstrap.enabled) return error("Admin domains are not enabled", 400);
+    const domain = requestedDomain ? await adminBootstrap.validateDomain(requestedDomain) : undefined;
+    if (requestedDomain && !domain) return error("Admin domain must resolve directly to this server IP", 400);
+    const passwordHash = await hashPassword(password);
+    if (store.initialized() || store.setupToken() !== token) return error("Knotplane is already initialized", 409);
+    try {
+      adminBootstrap.publish(domain ?? undefined);
+    } catch {
+      return error("Admin route could not be configured", 503);
+    }
+    const ownerId = store.completeSetup(passwordHash, domain ?? undefined);
     const session = store.createSession(ownerId, sessionTtlMs);
     context.header(
       "set-cookie",
-      sessionCookie(session, secureCookie(context.req.raw, passkeys)),
+      sessionCookie(session, secureCookie(context.req.raw, passkeys, store, adminBootstrap)),
     );
     return context.json({ initialized: true }, 201);
   });

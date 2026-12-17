@@ -15,10 +15,22 @@ test("release Compose pulls pinned GHCR images without a local build", () => {
   assert.match(compose, /KNOTPLANE_CONTROL_IMAGE: \$\{KNOTPLANE_CONTROL_IMAGE:-ghcr\.io\/knotplane\/control:/);
   assert.match(compose, /KNOTPLANE_MEDIA_WORKER_IMAGE: \$\{KNOTPLANE_MEDIA_WORKER_IMAGE:-ghcr\.io\/knotplane\/media-worker:/);
   assert.match(compose, /\$\{KNOTPLANE_ADMIN_BIND:-127\.0\.0\.1\}:\$\{KNOTPLANE_ADMIN_PORT:-4310\}:4310/);
+  assert.match(compose, /KNOTPLANE_ADMIN_IP: \$\{KNOTPLANE_ADMIN_IP:-\}/);
+  assert.match(compose, /KNOTPLANE_ADMIN_ROUTE_DIRECTORY: \/routes/);
+  assert.match(compose, /knotplane-routes:\/routes/);
+  assert.match(compose, /KNOTPLANE_ACME_RESOLVER: \$\{KNOTPLANE_ACME_RESOLVER:-\}/);
   assert.match(compose, /\/var\/run\/docker\.sock:\/var\/run\/docker\.sock/);
   assert.match(compose, /image: traefik:v3\.8@sha256:[a-f0-9]{64}/);
   assert.doesNotMatch(compose, /:latest(?:\s|$)/m);
   assert.match(compose, /record the three published image digests/);
+  for (const option of [
+    "certificatesresolvers.ipcert.acme.storage=/certificates/ipcert.json",
+    "certificatesresolvers.ipcert.acme.httpchallenge.entrypoint=web",
+    "certificatesresolvers.ipcert.acme.profile=shortlived",
+    "certificatesresolvers.ipcert.acme.certificatesduration=160",
+    "certificatesresolvers.letsencrypt.acme.storage=/certificates/acme.json",
+    "certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web",
+  ]) assert.match(compose, new RegExp(option.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")));
   for (const environment of [
     "KNOTPLANE_ALERT_MIN_FREE_BYTES",
     "KNOTPLANE_ALERT_TLS_INGRESS_HOST",
@@ -36,6 +48,8 @@ test("release Compose pulls pinned GHCR images without a local build", () => {
   assert.match(documentation, /KNOTPLANE_CONTROL_IMAGE=ghcr\.io\/knotplane\/control@sha256/);
   assert.match(documentation, /SBOMとprovenance/);
   assert.match(documentation, /publicに設定/);
+  assert.match(documentation, /IP address certificates/);
+  assert.match(documentation, /shortlived/);
 });
 
 test("release images include the license and third-party notices", () => {

@@ -34,18 +34,37 @@ type Session = {
   initialized: boolean;
   authenticated: boolean;
   passkeysAvailable: boolean;
+  adminDomainEnabled?: boolean;
 };
+
+type SetupCompletion = { adminDomain?: string } | null;
 
 type SessionContextValue = {
   session: Session;
-  afterSetup: boolean;
+  afterSetup: SetupCompletion;
   clearAfterSetup: () => void;
   refresh: () => Promise<void>;
-  setupCompleted: () => Promise<void>;
+  setupCompleted: (completion?: Exclude<SetupCompletion, null>) => Promise<void>;
 };
 
 const SessionContext = createContext<SessionContextValue | null>(null);
 const platformTabs = new Set(["overview", "observability", "team", "routes", "config", "media", "events", "ai", "data", "automation", "runtime", "recovery", "scale"]);
+
+// A setup URL may carry the initial one-time token in its fragment. Browsers
+// never send fragments in HTTP requests, so this is deliberately captured
+// before routing and immediately removed from the address bar. Keep it only
+// in this module until setup succeeds or the user leaves /setup.
+const setupTokenPattern = /^[A-Za-z0-9_-]{32}$/;
+let linkedSetupToken: string | null = null;
+if (typeof window !== "undefined" && window.location.pathname === "/setup" && window.location.hash) {
+  const token = new URLSearchParams(window.location.hash.slice(1)).get("token");
+  if (token && setupTokenPattern.test(token)) linkedSetupToken = token;
+  window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}`);
+}
+
+function clearLinkedSetupToken() {
+  linkedSetupToken = null;
+}
 
 function useSession() {
   const value = useContext(SessionContext);
@@ -89,7 +108,7 @@ function SessionFailure({ retry }: { retry: () => Promise<void> }) {
 function RootLayout() {
   const [session, setSession] = useState<Session | null>(null);
   const [failed, setFailed] = useState(false);
-  const [afterSetup, setAfterSetup] = useState(false);
+  const [afterSetup, setAfterSetup] = useState<SetupCompletion>(null);
   const request = useRef(0);
   const controller = useRef<AbortController | null>(null);
 
@@ -129,10 +148,10 @@ function RootLayout() {
       value={{
         session,
         afterSetup,
-        clearAfterSetup: () => setAfterSetup(false),
+        clearAfterSetup: () => setAfterSetup(null),
         refresh,
-        setupCompleted: async () => {
-          setAfterSetup(true);
+        setupCompleted: async (completion = {}) => {
+          setAfterSetup(completion);
           await refresh();
         },
       }}
@@ -146,8 +165,18 @@ function SetupPage() {
   const { session, setupCompleted } = useSession();
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [hasLinkedToken] = useState(() => linkedSetupToken !== null);
+
+  useEffect(() => () => {
+    // StrictMode runs an effect cleanup while the same route is still active.
+    // Defer the check so that only an actual route change forgets the token.
+    queueMicrotask(() => {
+      if (window.location.pathname !== "/setup") clearLinkedSetupToken();
+    });
+  }, []);
 
   if (session.initialized) {
+    clearLinkedSetupToken();
     return <Navigate to={session.authenticated ? "/canvas" : "/login"} replace />;
   }
 
@@ -170,13 +199,25 @@ function SetupPage() {
             onSubmit={async (event) => {
               event.preventDefault();
               const form = new FormData(event.currentTarget);
+              const manualToken = String(form.get("token") ?? "").trim();
+              const token = manualToken || linkedSetupToken;
+              const adminDomain = String(form.get("adminDomain") ?? "").trim().toLowerCase();
+              if (!token) {
+                setMessage("セットアップトークンを入力してください。");
+                return;
+              }
+              if (adminDomain && !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(adminDomain)) {
+                setMessage("独自ドメインは control.example.com の形式で入力してください。");
+                return;
+              }
               setBusy(true);
               setMessage("");
               try {
                 await api("setup", {
-                  body: { token: form.get("token"), password: form.get("password") },
+                  body: { token, password: form.get("password"), ...(adminDomain ? { adminDomain } : {}) },
                 });
-                await setupCompleted();
+                clearLinkedSetupToken();
+                await setupCompleted(adminDomain ? { adminDomain } : {});
               } catch (error) {
                 setMessage(error instanceof Error ? error.message : "セットアップに失敗しました");
               } finally {
@@ -187,8 +228,15 @@ function SetupPage() {
             <h2>管理者を登録</h2>
             <label>
               セットアップトークン
-              <input name="token" type="password" autoComplete="one-time-code" required />
+              <input
+                name="token"
+                type="password"
+                autoComplete="one-time-code"
+                required={!hasLinkedToken}
+                aria-describedby={hasLinkedToken ? "setup-link-token-help" : undefined}
+              />
             </label>
+            {hasLinkedToken ? <p id="setup-link-token-help" className="setup-link-token-help">インストールURLのトークンを受け取りました。入力は不要です。</p> : null}
             <label>
               管理者パスワード
               <input
@@ -199,6 +247,20 @@ function SetupPage() {
                 required
               />
             </label>
+            {session.adminDomainEnabled ? (
+              <label>
+                管理画面の独自ドメイン <span className="optional-field">任意</span>
+                <input
+                  name="adminDomain"
+                  type="text"
+                  inputMode="url"
+                  autoComplete="url"
+                  placeholder="control.example.com"
+                  aria-describedby="admin-domain-help"
+                />
+                <small id="admin-domain-help">このサーバーのIPへDNSを向けてから入力してください。証明書が使える状態になるまで少し時間がかかる場合があります。</small>
+              </label>
+            ) : null}
             <button className="button primary" disabled={busy}>
               {busy ? "設定中…" : "はじめる"}
             </button>

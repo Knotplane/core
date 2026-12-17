@@ -270,7 +270,11 @@ export class Store {
     return readFileSync(this.setupTokenPath, "utf8").trim();
   }
 
-  completeSetup(passwordHash: string): string {
+  adminDomain(): string | null {
+    return this.getSetting("admin_domain");
+  }
+
+  completeSetup(passwordHash: string, adminDomain?: string): string {
     if (this.initialized()) throw new Error("Knotplane is already initialized");
     const id = randomUUID();
     const now = Date.now();
@@ -281,6 +285,7 @@ export class Store {
           "INSERT INTO users(id, password_hash, created_at) VALUES (?, ?, ?)",
         )
         .run(id, passwordHash, now);
+      if (adminDomain) this.setting("admin_domain", adminDomain);
       this.setting("initialized", "true");
       this.audit("owner", "setup.completed", id, null);
       this.db.exec("RELEASE SAVEPOINT knotplane_store_mutation");

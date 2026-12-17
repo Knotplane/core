@@ -36,6 +36,16 @@ printf '%s' "$CR_PAT" | docker login ghcr.io --username YOUR_GITHUB_LOGIN --pass
 
 管理画面は既定で `http://localhost:4310` です。アプリのHTTP/HTTPS ingressはそれぞれ `127.0.0.1:8080` と `127.0.0.1:8443` で待ち受けます。外部公開には、公開用のbind設定とWebAuthnのorigin/RP ID、TLS設定を明示してから使います。
 
+## 公開インストーラーの管理画面
+
+公式インストーラーが新しい公開VPSへ設定するreleaseでは、Control自身を直接公開しません。ControlはDocker network内に留まり、Traefikが共有route directoryに書かれた正確な公開IPv4だけをHTTPSでControlへ転送します。`KNOTPLANE_ADMIN_IP`が空の既存・開発環境では、このrouteは作られず、上記のlocalhost設定のままです。
+
+Traefikの`ipcert` resolverはLet’s Encryptの`shortlived` profileを使い、IP address certificatesを`/certificates/ipcert.json`へ保存します。証明書の有効期間は160時間で、Traefikは期限の2日前から2時間ごとに更新を試みます。HTTP-01のため、公開VPSはそのIPv4のTCP 80番と443番をインターネットから受信できる必要があります。80番を別のWebサーバーが使用している環境、NATが異なるIPへ転送する環境、またはこのACME profileを提供しないCAでは、この自動IP HTTPSは利用できません。
+
+管理者セットアップで登録する独自ドメインとアプリの独自ドメインは`letsencrypt` resolverを使います。これはrouteが明示的にresolverを指定した場合だけ証明書を要求し、アカウントemailを必須にしません。管理画面用のIP certificateと同じACME storageを共有しないため、アプリの設定変更やrollbackが初回管理画面の証明書状態を置き換えることはありません。
+
+IP address certificatesを実際に発行するには、Let’s EncryptがIP identifierに対して要求する`shortlived` profileを使う必要があります。Traefik 3.8のACME providerはprofile指定とdefault generated certificateをサポートします。公開CAへ接続しないisolated proofは`test/e2e/ingress-ip-acme.mjs`、実際のVPSではインストーラー後に外部ネットワークからcertificate chainと`https://<IP>/setup`を確認します。
+
 AgentはDocker socketをマウントします。Knotplaneが管理するコンテナを作成・停止するための権限であり、導入先のDockerホスト全体への強い権限です。管理専用のホストまたは適切に隔離したDocker daemonで使ってください。
 
 ## 更新と戻し

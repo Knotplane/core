@@ -17,6 +17,7 @@ import { Platform } from "./platform.ts";
 import { createSitesServer } from "./sites-server.ts";
 import { renderDynamicSite } from "./runtime.ts";
 import { PasskeyManager, passkeyConfigFromEnvironment } from "./passkeys.ts";
+import { adminBootstrapFromEnvironment } from "./admin-bootstrap.ts";
 
 const dataDir = resolve(process.env.DATA_DIR ?? ".data");
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -26,6 +27,8 @@ const agentSocket = resolve(
 const store = new Store(dataDir);
 const passkeyConfig = passkeyConfigFromEnvironment();
 const passkeys = passkeyConfig ? new PasskeyManager(store, passkeyConfig) : null;
+const adminBootstrap = adminBootstrapFromEnvironment();
+adminBootstrap.publish(store.adminDomain() ?? undefined);
 store.setupToken();
 const resources = store.resources;
 const agent = new AgentClient(agentSocket, 10 * 60_000);
@@ -57,6 +60,7 @@ const app = createApp({
   serviceVolumeBackups,
   platform,
   passkeys,
+  adminBootstrap,
   publicDir: resolve("dist/web"),
   sessionTtlMs: 12 * 60 * 60 * 1_000,
 });
