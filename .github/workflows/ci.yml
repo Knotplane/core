@@ -1,0 +1,55 @@
+name: Core CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# CI reads source only. Publishing images and recovery drills remain separate,
+# explicitly scoped workflows.
+permissions:
+  contents: read
+
+concurrency:
+  group: core-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify core
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.15.0
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Check source hygiene
+        run: |
+          # Match only conflict-marker lines. Markdown headings such as `===`
+          # remain valid content and do not trigger this check.
+          if git grep -nE '^(<<<<<<<|=======|>>>>>>>)' -- . ':!package-lock.json'; then
+            echo 'Merge conflict marker found in tracked source.' >&2
+            exit 1
+          fi
+          # TypeScript is checked by tsc below. Parse every tracked JavaScript
+          # entrypoint without introducing a separate lint dependency.
+          git ls-files -z -- '*.js' '*.mjs' '*.cjs' |
+            xargs -0 -r -n1 node --check
+      - name: Verify bundled extensions
+        run: npm run verify:bundled
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build dashboard
+        run: npm run build:web
+      - name: Test
+        run: npm test
