@@ -35,6 +35,7 @@ export interface GroupCleanupTask {
 
 const cleanupAdapters = ["data-plane", "automation", "runtime", "extensions", "scaling", "app-tools", "s3-storage", "route-policies", "event-streams", "config-services", "ai-services", "media-tools"] as const;
 const cleanupAdapterCheck = cleanupAdapters.map((adapter) => `'${adapter}'`).join(",");
+const initializedGroupStores = new WeakSet<Store>();
 
 /** A Group defines lifetime and capability scope. It is not OS isolation. */
 export class Groups {
@@ -44,9 +45,12 @@ export class Groups {
     store.db.exec("CREATE TABLE IF NOT EXISTS platform_groups (id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), name TEXT NOT NULL, expires_at INTEGER, pinned INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL CHECK(state IN ('active','deleting','deleted')), created_at INTEGER NOT NULL, UNIQUE(environment_id, name)); CREATE TABLE IF NOT EXISTS platform_group_members (group_id TEXT NOT NULL REFERENCES platform_groups(id), resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL, ownership TEXT NOT NULL CHECK(ownership IN ('owned','shared','external')), created_at INTEGER NOT NULL, PRIMARY KEY(group_id, resource_kind, resource_id)); CREATE TABLE IF NOT EXISTS platform_capabilities (id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES platform_groups(id), environment_id TEXT NOT NULL REFERENCES environments(id), audience TEXT NOT NULL, operations_json TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS platform_capabilities_token ON platform_capabilities(token_hash, expires_at);");
     store.db.exec(`CREATE TABLE IF NOT EXISTS platform_group_grants (id TEXT PRIMARY KEY, source_group_id TEXT NOT NULL REFERENCES platform_groups(id), target_group_id TEXT NOT NULL REFERENCES platform_groups(id), resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL, operations_json TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_quotas (group_id TEXT PRIMARY KEY REFERENCES platform_groups(id), max_resources INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN (${cleanupAdapterCheck})), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter));`);
     this.migrateCleanupAdapters();
-    this.queueMissingCleanupAdapters();
-    this.queueInactiveScalingCleanup();
-    store.db.exec("INSERT OR IGNORE INTO platform_group_quotas(group_id, max_resources) SELECT id, 1000 FROM platform_groups;");
+    if (!initializedGroupStores.has(store)) {
+      this.queueMissingCleanupAdapters();
+      this.queueInactiveScalingCleanup();
+      store.db.exec("INSERT OR IGNORE INTO platform_group_quotas(group_id, max_resources) SELECT id, 1000 FROM platform_groups;");
+      if (!store.db.isTransaction) initializedGroupStores.add(store);
+    }
   }
 
   assertActiveEnvironment(environmentId: string): { projectId: string; protected: boolean } {
@@ -59,7 +63,7 @@ export class Groups {
 
   list(environmentId: string): PlatformGroup[] {
     const now = Date.now();
-    return (this.store.db.prepare("SELECT g.id, g.environment_id, g.name, g.expires_at, g.pinned, g.state, g.created_at, q.max_resources FROM platform_groups g JOIN platform_group_quotas q ON q.group_id = g.id WHERE g.environment_id = ? AND g.state = 'active' AND (g.expires_at IS NULL OR g.expires_at > ?) ORDER BY g.created_at DESC").all(environmentId, now) as Array<Record<string, unknown>>).map((row) => this.group(row));
+    return (this.store.db.prepare("SELECT g.id, g.environment_id, g.name, g.expires_at, g.pinned, g.state, g.created_at, COALESCE(q.max_resources, 1000) AS max_resources FROM platform_groups g LEFT JOIN platform_group_quotas q ON q.group_id = g.id WHERE g.environment_id = ? AND g.state = 'active' AND (g.expires_at IS NULL OR g.expires_at > ?) ORDER BY g.created_at DESC").all(environmentId, now) as Array<Record<string, unknown>>).map((row) => this.group(row));
   }
 
   get(id: string): PlatformGroup | null {
@@ -105,7 +109,8 @@ export class Groups {
       this.store.db.prepare("UPDATE platform_group_grants SET revoked_at = ? WHERE (source_group_id = ? OR target_group_id = ?) AND revoked_at IS NULL").run(now, id, id);
       const owned = this.store.db.prepare("SELECT resource_kind, resource_id FROM platform_group_members WHERE group_id = ? AND ownership = 'owned'").all(id) as Array<{ resource_kind: string; resource_id: string }>;
       this.store.db.prepare("DELETE FROM platform_group_members WHERE group_id = ? OR (ownership = 'shared' AND EXISTS (SELECT 1 FROM platform_group_grants g WHERE g.source_group_id = ? AND g.target_group_id = platform_group_members.group_id AND g.resource_kind = platform_group_members.resource_kind AND g.resource_id = platform_group_members.resource_id))").run(id, id);
-      for (const adapter of cleanupAdapters) this.store.db.prepare("INSERT OR IGNORE INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) VALUES (?, ?, 'pending', 0, NULL, ?, ?)").run(id, adapter, now, now);
+      const queueCleanup = this.store.db.prepare("INSERT OR IGNORE INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) VALUES (?, ?, 'pending', 0, NULL, ?, ?)");
+      for (const adapter of cleanupAdapters) queueCleanup.run(id, adapter, now, now);
       this.store.db.prepare("UPDATE platform_groups SET state = 'deleted' WHERE id = ?").run(id);
       this.store.db.exec("RELEASE SAVEPOINT platform_group_delete");
       this.audit("platform.group.deleted", id, JSON.stringify({ owned: owned.length }));
@@ -193,7 +198,7 @@ export class Groups {
 
   expire(): Array<{ group: PlatformGroup; owned: Array<{ kind: string; id: string }> }> {
     const now = Date.now();
-    const rows = this.store.db.prepare("SELECT g.id, g.environment_id, g.name, g.expires_at, g.pinned, g.state, g.created_at, q.max_resources FROM platform_groups g JOIN platform_group_quotas q ON q.group_id = g.id WHERE g.state = 'active' AND g.pinned = 0 AND g.expires_at IS NOT NULL AND g.expires_at <= ?").all(now) as Array<Record<string, unknown>>;
+    const rows = this.store.db.prepare("SELECT g.id, g.environment_id, g.name, g.expires_at, g.pinned, g.state, g.created_at, COALESCE(q.max_resources, 1000) AS max_resources FROM platform_groups g LEFT JOIN platform_group_quotas q ON q.group_id = g.id WHERE g.state = 'active' AND g.pinned = 0 AND g.expires_at IS NOT NULL AND g.expires_at <= ?").all(now) as Array<Record<string, unknown>>;
     const deleted = rows.map((row) => this.tombstone(this.group(row)));
     this.queueInactiveScalingCleanup();
     this.store.db.prepare("UPDATE platform_capabilities SET revoked_at = ? WHERE revoked_at IS NULL AND expires_at <= ?").run(now, now);
@@ -228,6 +233,7 @@ export class Groups {
   private migrateCleanupAdapters(): void {
     const current = this.store.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_group_cleanup'").get() as { sql?: string } | undefined;
     if (!current?.sql || cleanupAdapters.every((adapter) => current.sql!.includes(`'${adapter}'`))) return;
+    initializedGroupStores.delete(this.store);
     this.store.db.exec("SAVEPOINT platform_group_cleanup_migration");
     try {
       this.store.db.exec(`ALTER TABLE platform_group_cleanup RENAME TO platform_group_cleanup_legacy; CREATE TABLE platform_group_cleanup (group_id TEXT NOT NULL REFERENCES platform_groups(id), adapter TEXT NOT NULL CHECK(adapter IN (${cleanupAdapterCheck})), state TEXT NOT NULL CHECK(state IN ('pending','failed','completed')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, adapter)); INSERT INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) SELECT group_id, adapter, state, attempts, last_error, created_at, updated_at FROM platform_group_cleanup_legacy; DROP TABLE platform_group_cleanup_legacy;`);
@@ -248,9 +254,11 @@ export class Groups {
   private queueMissingCleanupAdapters(): void {
     const now = Date.now();
     const inactive = this.store.db.prepare("SELECT id FROM platform_groups WHERE state <> 'active'").all() as Array<{ id: string }>;
+    if (inactive.length === 0) return;
+    const queueCleanup = this.store.db.prepare("INSERT OR IGNORE INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) VALUES (?, ?, 'pending', 0, NULL, ?, ?)");
     for (const group of inactive)
       for (const adapter of cleanupAdapters)
-        this.store.db.prepare("INSERT OR IGNORE INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) VALUES (?, ?, 'pending', 0, NULL, ?, ?)").run(group.id, adapter, now, now);
+        queueCleanup.run(group.id, adapter, now, now);
   }
 
   /**
@@ -264,12 +272,16 @@ export class Groups {
     if (!present) return;
     const now = Date.now();
     const stale = this.store.db.prepare("SELECT DISTINCT p.group_id FROM scale_policies p JOIN platform_groups g ON g.id = p.group_id WHERE g.state <> 'active'").all() as Array<{ group_id: string }>;
+    if (stale.length === 0) return;
+    const state = this.store.db.prepare("SELECT state FROM platform_group_cleanup WHERE group_id = ? AND adapter = 'scaling'");
+    const queueCleanup = this.store.db.prepare("INSERT INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) VALUES (?, 'scaling', 'pending', 0, NULL, ?, ?)");
+    const retryCleanup = this.store.db.prepare("UPDATE platform_group_cleanup SET state = 'pending', last_error = NULL, updated_at = ? WHERE group_id = ? AND adapter = 'scaling'");
     for (const row of stale) {
-      const existing = this.store.db.prepare("SELECT state FROM platform_group_cleanup WHERE group_id = ? AND adapter = 'scaling'").get(row.group_id) as { state: string } | undefined;
+      const existing = state.get(row.group_id) as { state: string } | undefined;
       if (!existing)
-        this.store.db.prepare("INSERT INTO platform_group_cleanup(group_id, adapter, state, attempts, last_error, created_at, updated_at) VALUES (?, 'scaling', 'pending', 0, NULL, ?, ?)").run(row.group_id, now, now);
+        queueCleanup.run(row.group_id, now, now);
       else if (existing.state === "completed")
-        this.store.db.prepare("UPDATE platform_group_cleanup SET state = 'pending', last_error = NULL, updated_at = ? WHERE group_id = ? AND adapter = 'scaling'").run(now, row.group_id);
+        retryCleanup.run(now, row.group_id);
     }
   }
 
@@ -282,7 +294,7 @@ export class Groups {
     return Boolean(service);
   }
   private row(id: string): Record<string, unknown> | undefined {
-    return this.store.db.prepare("SELECT g.id, g.environment_id, g.name, g.expires_at, g.pinned, g.state, g.created_at, q.max_resources FROM platform_groups g JOIN platform_group_quotas q ON q.group_id = g.id WHERE g.id = ?").get(id) as Record<string, unknown> | undefined;
+    return this.store.db.prepare("SELECT g.id, g.environment_id, g.name, g.expires_at, g.pinned, g.state, g.created_at, COALESCE(q.max_resources, 1000) AS max_resources FROM platform_groups g LEFT JOIN platform_group_quotas q ON q.group_id = g.id WHERE g.id = ?").get(id) as Record<string, unknown> | undefined;
   }
   private isActive(row: Record<string, unknown>): boolean {
     return row.state === "active" && (row.expires_at === null || Number(row.expires_at) > Date.now());
