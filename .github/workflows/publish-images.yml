@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# A retry waits for a prior publish of the same tag. The registry check below
+# then refuses the already-published tag instead of replacing it.
+concurrency:
+  group: ghcr-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   preflight:
     name: Verify bundled extensions
@@ -90,7 +96,14 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: ghcr.io/knotplane/${{ matrix.image }}:${{ steps.version.outputs.version }}
+          # Store release evidence with the immutable manifest. Consumers pin
+          # the digest recorded by the installer release manifest.
+          provenance: mode=max
+          sbom: true
           labels: |
+            org.opencontainers.image.title=Knotplane ${{ matrix.image }}
+            org.opencontainers.image.description=Knotplane self-hosted control-plane ${{ matrix.image }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0

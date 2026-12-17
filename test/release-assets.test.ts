@@ -16,13 +16,26 @@ test("release Compose pulls pinned GHCR images without a local build", () => {
   assert.match(compose, /KNOTPLANE_MEDIA_WORKER_IMAGE: \$\{KNOTPLANE_MEDIA_WORKER_IMAGE:-ghcr\.io\/knotplane\/media-worker:/);
   assert.match(compose, /\$\{KNOTPLANE_ADMIN_BIND:-127\.0\.0\.1\}:\$\{KNOTPLANE_ADMIN_PORT:-4310\}:4310/);
   assert.match(compose, /\/var\/run\/docker\.sock:\/var\/run\/docker\.sock/);
+  assert.match(compose, /image: traefik:v3\.8@sha256:[a-f0-9]{64}/);
   assert.doesNotMatch(compose, /:latest(?:\s|$)/m);
   assert.match(compose, /record the three published image digests/);
+  for (const environment of [
+    "KNOTPLANE_ALERT_MIN_FREE_BYTES",
+    "KNOTPLANE_ALERT_TLS_INGRESS_HOST",
+    "KNOTPLANE_ALERT_TLS_INGRESS_PORT",
+    "KNOTPLANE_ALERT_TLS_WARNING_MS",
+    "KNOTPLANE_ALERT_MONITOR_INTERVAL_MS",
+    "KNOTPLANE_ALERT_TLS_PROBE_LIMIT",
+  ]) {
+    assert.match(compose, new RegExp(`${environment}: \\$\\{${environment}:-`));
+  }
   const documentation = read("docs", "release-images.md");
   assert.match(documentation, /gh api/);
   assert.match(documentation, /repos\/Knotplane\/core\/contents\/compose\.release\.yaml\?ref=vX\.Y\.Z/);
   assert.match(documentation, /Git tagとOCI tagは、技術的には同名へ付け替えられます/);
   assert.match(documentation, /KNOTPLANE_CONTROL_IMAGE=ghcr\.io\/knotplane\/control@sha256/);
+  assert.match(documentation, /SBOMとprovenance/);
+  assert.match(documentation, /publicに設定/);
 });
 
 test("release images include the license and third-party notices", () => {
@@ -31,11 +44,20 @@ test("release images include the license and third-party notices", () => {
   for (const dockerfile of [runtime, mediaWorker]) {
     assert.match(dockerfile, /^COPY LICENSE THIRD_PARTY_NOTICES\.md \.\/$/m);
   }
+  assert.match(runtime, /licenses\/RAILPACK-MIT\.txt licenses\/SHARP-LIBVIPS-THIRD-PARTY-NOTICES\.md/);
+  assert.match(runtime, /DEBIAN-PACKAGES\.tsv/);
+  assert.match(runtime, /DEBIAN-SOURCE-URLS\.txt/);
+  assert.match(runtime, /LGPL-3\.0\.txt/);
+  assert.match(runtime, /GPL-3\.0\.txt/);
+  assert.match(read("licenses", "RAILPACK-MIT.txt"), /Copyright \(c\) 2025 Railway Corp\./);
+  assert.match(read("licenses", "SHARP-LIBVIPS-THIRD-PARTY-NOTICES.md"), /libvips\s+\| LGPLv3/);
 });
 
 test("release workflow publishes only explicit version tags with minimal permissions", () => {
   const workflow = read(".github", "workflows", "publish-images.yml");
   assert.match(workflow, /contents: read/);
+  assert.match(workflow, /group: ghcr-release-\$\{\{ github\.ref_name \}\}/);
+  assert.match(workflow, /cancel-in-progress: false/);
   assert.match(workflow, /preflight:/);
   assert.match(workflow, /needs: preflight/);
   assert.match(workflow, /npm run verify:bundled/);
@@ -53,6 +75,9 @@ test("release workflow publishes only explicit version tags with minimal permiss
   assert.match(workflow, /tags: ghcr\.io\/knotplane\/\$\{\{ matrix\.image \}\}:\$\{\{ steps\.version\.outputs\.version \}\}/);
   assert.doesNotMatch(workflow, /ghcr\.io\/[^\s]+:latest/);
   assert.match(workflow, /platforms: linux\/amd64,linux\/arm64/);
+  assert.match(workflow, /provenance: mode=max/);
+  assert.match(workflow, /sbom: true/);
+  assert.match(workflow, /org\.opencontainers\.image\.licenses=Apache-2\.0/);
   assert.match(workflow, /Refuse to overwrite an existing image tag/);
   assert.match(workflow, /Could not establish whether image tag already exists/);
 });

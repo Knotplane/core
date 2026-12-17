@@ -1,8 +1,10 @@
 # ビルド済みイメージでの導入
 
-`compose.release.yaml` は、Knotplane のソースcheckoutやローカルビルドを必要としない導入用のCompose定義です。Control、Agent、Browser Runtime用のmedia workerは、同じ明示的なrelease tagで配布されます。タグを省略した起動はできません。
+`compose.release.yaml` は、Knotplane のソースcheckoutやローカルビルドを必要としない導入用のCompose定義です。Control、Agent、Browser Runtime用のmedia workerは、同じ明示的なrelease tagで配布されます。タグを省略した起動はできません。IngressのTraefikは、AMD64とARM64を含む固定manifest digestで指定されています。
 
 Git tagとOCI tagは、技術的には同名へ付け替えられます。releaseを発行したら、Control、Agent、media workerそれぞれのmanifest digestをrelease記録に残します。`v*` のGit tagは削除・force push・再利用を禁止し、GHCRでも既存tagへの再publishを禁止します。公開workflowは既存のimage tagを見つけた時点で停止し、registryの到達性を確認できない時にも停止します。この検査は同時実行を原子的に防ぐものではないため、リポジトリのtag保護とrelease運用も必要です。
+
+各GHCR imageにはBuildKitが生成するSBOMとprovenanceを添付します。releaseのmanifest digest、SBOM、provenanceは同じrelease記録として保存してください。ControlとAgentはApache-2.0と第三者noticeを同梱し、AgentはRailpack 0.46.1のMIT license、Debian binary package一覧、各source packageのDebian source URLも同梱します。
 
 ## 初回導入
 
@@ -71,3 +73,5 @@ Browser Runtimeまたはmedia処理には、同じtagまたは記録済みdigest
 - `ghcr.io/knotplane/media-worker`
 
 検証jobはrepository contentsを読むだけです。画像公開jobだけが、関連packagesへ書き込める `GITHUB_TOKEN` を持ちます。release tagをpushした時だけ、そのtagが指すcommitから画像を発行します。画像は `latest` を付けず、利用者は必ずrelease tagまたは記録済みdigestを指定します。AMD64とARM64の両方を発行対象にします。
+
+最初の発行後に、3つのGHCR packageをpublicに設定します。public packageはDocker loginなしでpullできます。packageごとのvisibilityとrelease digestに紐付くSBOM・provenanceを確認してから、インストーラーのrelease manifestを公開します。

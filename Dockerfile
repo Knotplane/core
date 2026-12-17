@@ -1,4 +1,4 @@
-FROM node:24.15.0-bookworm-slim AS web-build
+FROM --platform=$BUILDPLATFORM node:24.15.0-bookworm-slim AS web-build
 
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -17,6 +17,12 @@ COPY --from=web-build /app/dist ./dist
 COPY src ./src
 COPY scripts ./scripts
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
+COPY licenses/RAILPACK-MIT.txt licenses/SHARP-LIBVIPS-THIRD-PARTY-NOTICES.md ./licenses/
+RUN mkdir -p /app/licenses \
+  && cp /usr/share/common-licenses/LGPL-3 /app/licenses/LGPL-3.0.txt \
+  && cp /usr/share/common-licenses/GPL-3 /app/licenses/GPL-3.0.txt \
+  && dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' | sort > /app/licenses/DEBIAN-PACKAGES.tsv \
+  && awk -F '\t' 'NF == 4 && $3 != "" && $4 != "" { printf "https://sources.debian.org/src/%s/%s/\n", $3, $4 }' /app/licenses/DEBIAN-PACKAGES.tsv | sort -u > /app/licenses/DEBIAN-SOURCE-URLS.txt
 RUN npm run verify:bundled
 
 ENV NODE_ENV=production

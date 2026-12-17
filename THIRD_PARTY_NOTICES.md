@@ -33,9 +33,28 @@ the MPL terms for that file apply.
 
 The release workflow builds on the Node 24.15.0 Debian Bookworm image. The
 agent image also includes Docker CLI 28.5.2 and Buildx 0.39.1, which are
-Apache-2.0, and Railpack 0.46.1, which is MIT. The optional media-worker image
-is based on Microsoft's Playwright 1.57.0 image. Playwright is Apache-2.0,
-while its browser binaries and OS packages have their own notices and licenses.
+Apache-2.0, and Railpack 0.46.1, which is MIT. The media-worker uses Debian
+Bookworm's `chromium` package rather than Microsoft's prebuilt Playwright
+browser image. Copyright files for Chromium and every installed Debian package
+are retained at `/usr/share/doc/<package>/copyright` in the published image.
+The exact package inventory is available with `dpkg-query -W`; corresponding
+Debian source packages and source terms are available at
+<https://sources.debian.org/>.
+
+The media-worker includes `playwright-core` 1.57.x under Apache-2.0. Its exact
+third-party notice file is retained at
+`/app/node_modules/playwright-core/ThirdPartyNotices.txt`, and its source and
+NOTICE are at <https://github.com/microsoft/playwright>. `sharp` 0.34.x is
+Apache-2.0. Its platform-specific `@img/sharp-libvips-*` dependency is
+LGPL-3.0-or-later and retains its installed package notices. The upstream
+sharp-libvips notices and corresponding source material are at
+<https://github.com/lovell/sharp-libvips/blob/main/THIRD-PARTY-NOTICES.md> and
+<https://github.com/lovell/sharp-libvips>.
+
+Every Control and Agent image includes `/app/LICENSE` and
+`/app/THIRD_PARTY_NOTICES.md`. The Agent also includes the exact Railpack 0.46.1
+MIT license text at `/app/licenses/RAILPACK-MIT.txt`. Docker CLI 28.5.2 and
+Buildx 0.39.1 are covered by the Apache-2.0 text at `/app/LICENSE`.
 
 Knotplane releases should publish an SBOM and notices generated for the exact
 image digests. Those release artifacts are the authoritative inventory for the
