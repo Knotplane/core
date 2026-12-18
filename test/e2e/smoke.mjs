@@ -5,6 +5,7 @@
  * This script never creates a platform instance, never deletes Docker data,
  * and only persists an owner password in an explicit mode-0600 retry file.
  */
+import { seedDisposableOwner } from "./seed-disposable-owner.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -192,15 +193,11 @@ async function main() {
   const initialSession = await waitFor("control plane listener", async () => api("session"));
   const password = await ownerPassword();
   if (!initialSession.initialized) {
-    stage = "reading one-time setup token";
-    const token = (await compose("exec", "-T", "control", "cat", "/data/setup-token")).trim();
-    assert.ok(token.length >= 24, "control did not provide the setup token");
-    stage = "initializing owner session";
-    await api("setup", { method: "POST", body: { token, password }, expect: 201 });
-  } else {
-    stage = "logging in with the protected E2E owner credential";
-    await api("login", { method: "POST", body: { password } });
+    stage = "initializing disposable owner fixture";
+    await seedDisposableOwner({ project: composeProject, url: controlUrl, cwd: coreDirectory, password, timeoutMs });
   }
+  stage = "logging in with the protected E2E owner credential";
+  await api("login", { method: "POST", body: { password } });
   assert.ok(sessionCookie, "setup did not create a session cookie");
   assert.equal((await api("session")).authenticated, true);
 

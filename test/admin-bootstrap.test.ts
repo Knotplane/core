@@ -12,6 +12,7 @@ import { Store } from "../src/control/store.ts";
 
 function dependencies(store: Store, bootstrap = adminBootstrapFromEnvironment({ publicIp: undefined })) {
   return createApp({
+    allowPasswordSetupForTests: true,
     store,
     adminBootstrap: bootstrap,
     agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient,
@@ -135,6 +136,52 @@ test("disabled bootstrap removes only its stale managed admin route", () => {
     assert.throws(() => readFileSync(join(routes, "knotplane-admin.yml")));
     assert.equal(readFileSync(join(routes, "user-route.yml"), "utf8"), "http: {}\n");
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("public passkey enrollment uses a host-configured HTTPS domain before owner setup", async () => {
+  const { resolvePasskeyAdminDomain } = await import("../src/control/admin-bootstrap.ts");
+  const { PasskeyManager } = await import("../src/control/passkeys.ts");
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-passkey-admin-"));
+  const routes = join(directory, "routes");
+  const store = new Store(join(directory, "data"));
+  const origin = "https://control.example.test";
+  const bootstrap = adminBootstrapFromEnvironment({
+    publicIp: "8.8.8.8", routeDirectory: routes,
+    resolve4: async (name) => name === "control.example.test" ? ["8.8.8.8"] : ["9.9.9.9"],
+  });
+  try {
+    assert.equal(await resolvePasskeyAdminDomain(bootstrap, "http://localhost:4310", null), undefined);
+    await assert.rejects(resolvePasskeyAdminDomain(bootstrap, "https://8.8.8.8", null), /HTTPS domain/);
+    await assert.rejects(resolvePasskeyAdminDomain(bootstrap, "https://bad.example.test", null), /resolve directly/);
+    await assert.rejects(resolvePasskeyAdminDomain(bootstrap, origin, "changed.example.test"), /existing managed admin domain/);
+    const domain = await resolvePasskeyAdminDomain(bootstrap, origin, null);
+    assert.equal(domain, "control.example.test");
+    bootstrap.publish(domain);
+    assert.match(readFileSync(join(routes, "knotplane-admin.yml"), "utf8"), /rule: Host\("control\.example\.test"\)/);
+    const app = createApp({
+      store, adminBootstrap: bootstrap, passkeyAdminDomain: domain,
+      passkeys: new PasskeyManager(store, { origin, rpID: "control.example.test", rpName: "Knotplane" }),
+      agent: { healthy: async () => true } as unknown as AgentClient,
+      reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,
+      resources: store.resources,
+      resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler,
+      publicDir: store.dataDir, sessionTtlMs: 60_000,
+    });
+    const post = (requestOrigin: string, marker?: string) => app.request(new Request("http://control:4310/api/v1/setup/passkey/options", {
+      method: "POST", headers: { "content-type": "application/json", origin: requestOrigin, ...(marker ? { "x-knotplane-admin-origin": marker } : {}) },
+      body: JSON.stringify({ token: store.setupToken() }),
+    }));
+    assert.equal((await post(origin)).status, 403);
+    assert.equal((await post("https://8.8.8.8", "https://8.8.8.8")).status, 403);
+    const ready = await post(origin, origin);
+    assert.equal(ready.status, 200);
+    assert.match(ready.headers.get("set-cookie")!, /; Secure$/);
+    const session = await app.request(new Request("http://control:4310/api/v1/session", { headers: { "x-knotplane-admin-origin": origin } }));
+    assert.deepEqual(await session.json(), { initialized: false, authenticated: false, passkeysAvailable: true, adminDomainEnabled: true, passkeySetupOrigin: origin });
+  } finally {
+    store.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });

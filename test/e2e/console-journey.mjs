@@ -10,7 +10,7 @@
  *   node test/e2e/console-journey.mjs
  */
 import assert from "node:assert/strict";
-import { createProjectFromHome, submitPasswordSetup } from "./project-home-flow.mjs";
+import { createProjectFromHome, submitPasskeySetup } from "./project-home-flow.mjs";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -84,8 +84,8 @@ async function submitModal(page, { title, fill, submit }) {
   await modal.waitFor({ state: "hidden", timeout: 15_000 });
 }
 
-async function runJourney(page, token, password) {
-  await submitPasswordSetup(page, token, password);
+async function runJourney(page, token) {
+  const password = await submitPasskeySetup(page, token);
   await createProjectFromHome(page, "Journey E2E");
 
   const later = page.getByTestId("github-app-later");
@@ -201,6 +201,8 @@ try {
       ...process.env,
       HOST: "127.0.0.1",
       PORT: String(port),
+      KNOTPLANE_WEBAUTHN_ORIGIN: origin,
+      KNOTPLANE_WEBAUTHN_RP_ID: "localhost",
       DATA_DIR: dataDirectory,
       AGENT_SOCKET: resolve(directory, "agent.sock"),
       KNOTPLANE_SITES_PORT: String(sitesPort),
@@ -209,12 +211,12 @@ try {
   });
   await waitFor("isolated Control plane", async () => (await fetch(`${origin}/api/v1/session`)).status === 200);
   const token = (await readFile(resolve(dataDirectory, "setup-token"), "utf8")).trim();
-  const password = `console-journey-${Math.random().toString(36).slice(2)}-long`;
+
   browser = await chromium.launch({ headless: true, ...(process.env.KNOTPLANE_E2E_EXECUTABLE ? { executablePath: process.env.KNOTPLANE_E2E_EXECUTABLE } : {}) });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
   await page.goto(origin, { waitUntil: "networkidle" });
-  await runJourney(page, token, password);
+  await runJourney(page, token);
   process.stdout.write("Knotplane first-console browser E2E passed.\n");
 } catch (error) {
   process.stderr.write(`Knotplane first-console E2E failed: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}\n`);

@@ -68,7 +68,7 @@ function fixture() {
     close: () => undefined,
   };
   const github = new GitHub(store, changes);
-  const app = createApp({
+  const app = createApp({ allowPasswordSetupForTests: true,
     store, github, githubApp: fakeApp,
     agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient,
     reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,
@@ -182,7 +182,7 @@ test("GitHub App callback pages are no-store and a configured WebAuthn origin ca
   const directory = mkdtempSync(join(tmpdir(), "knotplane-public-origin-"));
   const store = new Store(directory);
   const passkeys = new PasskeyManager(store, { origin: "https://control.example.test", rpID: "example.test", rpName: "Knotplane" });
-  const app = createApp({ store, passkeys, agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient, reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: store.resources, resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler, publicDir: directory, sessionTtlMs: 60_000 });
+  const app = createApp({ allowPasswordSetupForTests: true, store, passkeys, agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient, reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: store.resources, resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler, publicDir: directory, sessionTtlMs: 60_000 });
   try {
     const response = await app.request(new Request("http://internal.local/api/v1/setup", { method: "POST", headers: { "content-type": "application/json", origin: "https://control.example.test" }, body: JSON.stringify({ token: store.setupToken(), password: "a safely long local password" }) }));
     assert.equal(response.status, 201);

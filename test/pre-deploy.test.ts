@@ -93,7 +93,7 @@ test("direct deploys, protected changes, and previews preserve or clear pre-depl
       return { containerId: `worker-${inputs.length}`, state: "running" as const };
     },
   } as unknown as AgentClient);
-  const app = createApp({
+  const app = createApp({ allowPasswordSetupForTests: true,
     store,
     agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient,
     reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,

@@ -35,15 +35,13 @@ docker compose exec -T control cat /data/setup-token
 release tagを指定すれば、`docker compose pull` と `up -d` だけでControlとAgentを起動できます。
 private GHCR packageを使う場合は、先にpackage読取権限のあるDocker loginが必要です。
 
-表示された一回限りのトークンで最初の owner
-パスワードを設定します。設定完了後にこのトークンは削除されます。デモイメージをサービスに使う場合は先にビルドします。`demo/` は `src/bundled/templates/starters/demo/` への互換リンクです。
+表示された一回限りのトークンとパスキーで最初の管理者を登録します。復旧キーは必ず安全な場所に保管してください。登録完了後にセットアップトークンは削除されます。リモート Linux や独自ドメインの初期設定は[パスキー設定](docs/passkeys.md)を参照してください。デモイメージをサービスに使う場合は先にビルドします。`demo/` は `src/bundled/templates/starters/demo/` への互換リンクです。
 
 ```bash
 docker build -t knotplane-demo:local ./demo
 ```
 
-CLI の初期化例です。`login`
-のパスワードは端末履歴やリポジトリに残さないでください。
+CLI の初期化例です。`login` プロンプトでは最初の管理者登録で控えた復旧キーも使えます。端末履歴やリポジトリに残さないでください。
 
 ```bash
 cd ../sdk

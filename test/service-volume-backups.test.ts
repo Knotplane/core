@@ -110,7 +110,7 @@ test("service-volume API is owner and same-origin only and lists jobs with polic
   const { directory, store, backups, agent } = fixture();
   try {
     const project = store.createProject("Volume API"); const environment = store.createEnvironment(project.id, "Development"); const source = service(store, environment.id, "source");
-    const app = createApp({ store, agent, serviceVolumeBackups: backups, publicDir: directory, sessionTtlMs: 60_000,
+    const app = createApp({ allowPasswordSetupForTests: true, store, agent, serviceVolumeBackups: backups, publicDir: directory, sessionTtlMs: 60_000,
       reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: store.resources,
       resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler });
     const body = JSON.stringify({ serviceId: source, volumeName: "state" });

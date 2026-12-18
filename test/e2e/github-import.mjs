@@ -5,7 +5,7 @@
  * test never registers an App or talks to a real repository.
  */
 import assert from "node:assert/strict";
-import { createProjectFromHome, submitPasswordSetup } from "./project-home-flow.mjs";
+import { createProjectFromHome, submitPasskeySetup } from "./project-home-flow.mjs";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -89,6 +89,8 @@ async function main() {
         ...process.env,
         HOST: "127.0.0.1",
         PORT: String(port),
+        KNOTPLANE_WEBAUTHN_ORIGIN: origin,
+        KNOTPLANE_WEBAUTHN_RP_ID: "localhost",
         DATA_DIR: dataDirectory,
         AGENT_SOCKET: resolve(directory, "agent.sock"),
         KNOTPLANE_SITES_PORT: String(sitesPort),
@@ -103,7 +105,7 @@ async function main() {
       await new Promise((done) => setTimeout(done, 100));
     }
     const token = (await readFile(resolve(dataDirectory, "setup-token"), "utf8")).trim();
-    const password = `github-import-${Math.random().toString(36).slice(2)}-long`;
+
     const context = await chromium.launchPersistentContext(resolve(directory, "browser"), {
       headless: true,
       executablePath: process.env.KNOTPLANE_GITHUB_APP_E2E_EXECUTABLE,
@@ -185,7 +187,7 @@ async function main() {
     });
     await page.route("https://github.com/**", (route) => route.abort());
     await page.goto(origin, { waitUntil: "networkidle" });
-    await submitPasswordSetup(page, token, password);
+    await submitPasskeySetup(page, token);
     const projectId = await createProjectFromHome(page, "Import E2E");
     const later = page.getByTestId("github-app-later");
     await later.waitFor({ state: "visible", timeout: 10_000 });

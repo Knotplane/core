@@ -34,7 +34,7 @@ test("failed deployment diagnostics are redacted, encrypted, scoped and expire",
     assert.ok(!encrypted.includes("Database migration failed"));
     store.close();
     store = new Store(dir);
-    const app = createApp({
+    const app = createApp({ allowPasswordSetupForTests: true,
       store, agent, resources: store.resources,
       reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,
       resourceReconciler: { reconcileOne: async () => undefined } as never,

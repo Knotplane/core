@@ -5,6 +5,7 @@
  * idle to zero, first HTTPS request wake, then Group cleanup restoring the
  * ordinary direct route.
  */
+import { seedDisposableOwner } from "./seed-disposable-owner.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -83,11 +84,8 @@ async function waitFor(label, task) {
 async function authenticate() {
   const session = await waitFor("control plane listener", () => api("session", { method: "GET" }));
   const password = await ownerPassword();
-  if (!session.initialized) {
-    const token = (await compose("exec", "-T", "control", "cat", "/data/setup-token")).trim();
-    assert.ok(token.length >= 24, "control did not provide setup token");
-    await api("setup", { body: { token, password }, expect: 201 });
-  } else await api("login", { body: { password } });
+  if (!session.initialized) await seedDisposableOwner({ project: composeProject, url: controlUrl, cwd: coreDirectory, password, timeoutMs });
+  await api("login", { body: { password } });
   assert.ok(cookie, "owner authentication did not issue a session");
 }
 

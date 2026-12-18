@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** Opt-in Control -> Agent -> Traefik route-policy proof; disposable loopback Compose only. */
+import { seedDisposableOwner } from "./seed-disposable-owner.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -119,15 +120,8 @@ async function auth() {
     () => api("session", { method: "GET" }),
   );
   const value = await password();
-  if (!session.initialized) {
-    const setup =
-      (await compose("exec", "-T", "control", "cat", "/data/setup-token"))
-        .trim();
-    await api("setup", {
-      body: { token: setup, password: value },
-      expect: 201,
-    });
-  } else await api("login", { body: { password: value } });
+  if (!session.initialized) await seedDisposableOwner({ project, url: control, cwd: core, password: value, timeoutMs: timeout });
+  await api("login", { body: { password: value } });
 }
 async function operation(id) {
   return wait("deployment", async () => {

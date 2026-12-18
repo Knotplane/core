@@ -3,6 +3,7 @@
  * Opt-in P2 delivery verification. It uses only an already running disposable
  * Compose project and leaves its isolated project/data intact for inspection.
  */
+import { seedDisposableOwner } from "./seed-disposable-owner.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -78,12 +79,8 @@ async function waitForOperation(operationId, expected = "succeeded") {
 async function authenticate() {
   const session = await waitFor("control plane listener", () => api("session"));
   const password = await ownerPassword();
-  if (!session.initialized) {
-    const setup = await command("docker", ["compose", "-p", composeProject, "exec", "-T", "control", "cat", "/data/setup-token"], { cwd: coreDirectory, timeout: timeoutMs, maxBuffer: 1024 * 1024 });
-    const token = setup.stdout.trim();
-    assert.ok(token.length >= 24, "control did not provide a setup token");
-    await api("setup", { method: "POST", body: { token, password }, expect: 201 });
-  } else await api("login", { method: "POST", body: { password } });
+  if (!session.initialized) await seedDisposableOwner({ project: composeProject, url: controlUrl, cwd: coreDirectory, password, timeoutMs });
+  await api("login", { body: { password } });
   assert.equal((await api("session")).authenticated, true);
 }
 

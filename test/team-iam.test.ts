@@ -20,7 +20,7 @@ function request(path: string, body?: unknown, cookie?: string): Request {
 test("team invitation scopes access and revokes active sessions", async () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-team-"));
   const store = new Store(directory);
-  const app = createApp({
+  const app = createApp({ allowPasswordSetupForTests: true,
     store, publicDir: directory, sessionTtlMs: 60_000, resources: store.resources,
     agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient,
     reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,

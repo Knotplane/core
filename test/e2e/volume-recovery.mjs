@@ -3,6 +3,7 @@
  * Opt-in service Volume recovery drill. It operates only on a dedicated
  * Compose project and creates new, disposable Knotplane projects.
  */
+import { seedDisposableOwner } from "./seed-disposable-owner.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -117,12 +118,8 @@ async function waitForVolumeJob(id, expected = "succeeded") {
 async function authenticate() {
   const session = await waitFor("control plane listener", () => api("session"));
   const password = await ownerPassword();
-  if (!session.initialized) {
-    const result = await command("docker", ["compose", "-p", composeProject, "exec", "-T", "control", "cat", "/data/setup-token"]);
-    const token = result.stdout.trim();
-    assert.ok(token.length >= 24, "control did not provide a setup token");
-    await api("setup", { method: "POST", body: { token, password }, expect: 201 });
-  } else await api("login", { method: "POST", body: { password } });
+  if (!session.initialized) await seedDisposableOwner({ project: composeProject, url: controlUrl, cwd: coreDirectory, password, timeoutMs });
+  await api("login", { body: { password } });
   assert.equal((await api("session")).authenticated, true);
 }
 

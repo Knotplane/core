@@ -60,59 +60,80 @@ function stop(child) {
   });
 }
 
-async function runUiFlow(page, token, password) {
+async function runUiFlow(page, token, switchAuthenticator) {
   const visible = async (selector) => page.locator(selector).waitFor({ state: "visible", timeout: 15_000 });
-  const dialogClosed = async () => {
-    try {
-      await page.locator(".passkey-dialog-backdrop").waitFor({ state: "detached", timeout: 15_000 });
-    } catch {
-      const message = await page.locator(".passkey-dialog-backdrop output").innerText().catch(() => "");
-      throw new Error(`Passkey dialog did not complete${message ? `: ${message}` : ""}`);
-    }
-  };
+  const panel = page.getByRole("dialog", { name: "パスキーの管理" });
+  const launch = page.locator("#passkey-open");
+  const revoke = page.getByTestId("passkey-revoke");
 
   await visible("#setup-form");
-  await page.getByRole("button", { name: "代わりにパスワードで設定" }).click();
   await page.locator('#setup-form [name="token"]').fill(token);
-  await page.locator('#setup-form [name="password"]').fill(password);
-  await page.locator('#setup-form button[type="submit"]').click();
+  await page.getByRole("button", { name: "パスキーで設定", exact: true }).click();
+  const recoveryKey = await page.getByTestId("setup-recovery-key").textContent();
+  assert.match(recoveryKey, /^kp-recovery-/);
+  await page.getByRole("checkbox", { name: "復旧キーを保存した" }).check();
+  await page.getByRole("button", { name: "パスキーを登録", exact: true }).click();
   await visible(".projects-home");
+  // The platform excludes already-registered keys on the same authenticator.
+  await switchAuthenticator();
 
-  await page.locator("#passkey-open").click();
-  await visible("#passkey-panel");
+  await launch.click();
+  await panel.waitFor();
+  assert.equal(await panel.evaluate((dialog) => dialog.matches(":modal")), true, "native dialog must be modal");
+  await page.setViewportSize({ width: 375, height: 748 });
+  assert.equal(await panel.evaluate((dialog) => {
+    const bounds = dialog.getBoundingClientRect();
+    return bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight;
+  }), true, "the management dialog must fit on a phone viewport");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.keyboard.press("Escape");
+  await panel.waitFor({ state: "detached" });
+  assert.equal(await launch.evaluate((button) => button === document.activeElement), true, "closing restores the launch focus");
+  await launch.click();
+  await panel.waitFor();
+
   await page.getByTestId("passkey-register").click();
-  await visible('[data-testid="passkey-register-form"]');
-  await page.locator('[data-testid="passkey-register-form"] [name="name"]').fill("E2E virtual authenticator");
-  await page.locator('[data-testid="passkey-register-form"] [name="password"]').fill(password);
+  const register = page.getByTestId("passkey-register-form");
+  await register.waitFor();
+  assert.equal(await page.locator("dialog[open]").count(), 1);
+  assert.equal(await register.locator('[name="name"]').count(), 0);
+  await page.keyboard.press("Escape");
+  await panel.waitFor();
+  await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "passkey-register");
+  await page.getByTestId("passkey-register").click();
+  await register.getByLabel("パスワードまたは復旧キー").fill(recoveryKey);
   await page.getByTestId("passkey-register-submit").click();
-  await dialogClosed();
-  await visible('[data-testid="passkey-revoke"]');
+  await register.waitFor({ state: "detached" });
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="passkey-revoke"]').length === 2);
+  await page.getByRole("button", { name: "パスキー管理を閉じる" }).click();
 
   await page.getByRole("button", { name: "ログアウト" }).click();
   await visible("#login-view");
   await page.getByTestId("passkey-login").click();
   await visible(".projects-home");
-  await page.locator("#passkey-open").click();
-  await visible('[data-testid="passkey-revoke"]');
+  await launch.click();
+  await panel.waitFor();
 
-  await page.getByTestId("passkey-revoke").click();
-  await visible('[data-testid="passkey-revoke-form"]');
-  await page.locator('[data-testid="passkey-revoke-form"] [name="password"]').fill(password);
-  await page.getByTestId("passkey-revoke-submit").click();
-  await dialogClosed();
-  await page.locator('[data-testid="passkey-revoke"]').waitFor({ state: "detached", timeout: 15_000 });
-
+  for (const remaining of [1, 0]) {
+    await revoke.first().click();
+    const form = page.getByTestId("passkey-revoke-form");
+    await form.getByLabel("パスワードまたは復旧キー").fill(recoveryKey);
+    await page.getByTestId("passkey-revoke-submit").click();
+    await form.waitFor({ state: "detached" });
+    await page.waitForFunction((n) => document.querySelectorAll('[data-testid="passkey-revoke"]').length === n, remaining);
+  }
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "ログアウト" }).click();
   await visible("#login-view");
   await page.getByTestId("passkey-login").click();
   await page.getByTestId("passkey-login-status").waitFor({ state: "visible", timeout: 15_000 });
   await page.waitForFunction(async () => (await (await fetch("/api/v1/session")).json()).authenticated === false, undefined, { timeout: 15_000 });
 
-  await page.locator("#login-password").fill(password);
+  await page.locator("#login-password").fill(recoveryKey);
   await page.locator("#login-form button.button.primary").click();
   await visible(".projects-home");
-  const passwordExposed = await page.locator("body").innerText().then((text) => text.includes(password));
-  assert.equal(passwordExposed, false, "The page must not display the test password");
+  const exposed = await page.locator("body").innerText().then((text) => text.includes(recoveryKey));
+  assert.equal(exposed, false, "The page must not display the recovery key after setup");
 }
 
 let directory;
@@ -128,19 +149,22 @@ try {
   control = spawn(process.execPath, ["src/control/main.ts"], { cwd: coreDirectory, stdio: "ignore", env: { ...process.env, HOST: "127.0.0.1", PORT: String(port), DATA_DIR: dataDirectory, AGENT_SOCKET: resolve(directory, "agent.sock"), KNOTPLANE_SITES_PORT: String(sitesPort), KNOTPLANE_SITES_URL: `http://sites.localhost:${sitesPort}`, KNOTPLANE_WEBAUTHN_RP_ID: "localhost", KNOTPLANE_WEBAUTHN_ORIGIN: origin } });
   await waitFor("isolated Control plane", async () => (await fetch(`${origin}/api/v1/session`)).status === 200);
   const token = (await readFile(resolve(dataDirectory, "setup-token"), "utf8")).trim();
-  const password = `passkey-e2e-${Math.random().toString(36).slice(2)}-long`;
   const executablePath = process.env.KNOTPLANE_PASSKEY_E2E_EXECUTABLE;
   browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   const context = await browser.newContext();
   const page = await context.newPage();
   cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable", { enableUI: false });
-  ({ authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } }));
+  const switchAuthenticator = async () => {
+    if (authenticatorId) await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
+    ({ authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } }));
+  };
+  await switchAuthenticator();
   await page.goto(origin, { waitUntil: "networkidle" });
-  await runUiFlow(page, token, password);
+  await runUiFlow(page, token, switchAuthenticator);
   process.stdout.write("Knotplane virtual passkey browser E2E passed.\n");
 } catch (error) {
-  process.stderr.write(`Knotplane passkey E2E failed: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}\n`);
+  process.stderr.write(`Knotplane passkey E2E failed: ${error instanceof Error ? (error.stack ?? error.message).slice(0, 900) : "unknown error"}\n`);
   process.exitCode = 1;
 } finally {
   if (cdp && authenticatorId) await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId }).catch(() => undefined);
