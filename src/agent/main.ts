@@ -1,3 +1,4 @@
+import { DeployFailure } from "../shared/deploy-diagnostics.ts";
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
@@ -128,7 +129,7 @@ export function createAgentServer(reconciler: Reconciler, resources?: ResourceRe
       respond(response, 404, { error: "Not found" });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Agent request failed";
-      respond(response, 400, { error: message });
+      respond(response, 400, { error: message, ...(error instanceof DeployFailure ? { diagnostic: error.diagnostic } : {}) });
     }
   });
 }

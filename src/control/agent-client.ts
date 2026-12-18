@@ -1,3 +1,4 @@
+import { DeployFailure, parseDeployDiagnostic } from "../shared/deploy-diagnostics.ts";
 import { request } from "node:http";
 import type { DesiredState, ServiceSpec } from "./types.ts";
 import type { ResourceCredentials, ResourceType } from "./resources.ts";
@@ -97,7 +98,10 @@ function unixRequest<T>(
               typeof parsed === "object" && parsed && "error" in parsed
                 ? String((parsed as { error: unknown }).error)
                 : `Agent returned HTTP ${response.statusCode}`;
-            reject(new Error(message));
+            const diagnostic = path === "/reconcile" && parsed && typeof parsed === "object" && "diagnostic" in parsed
+              ? parseDeployDiagnostic(parsed.diagnostic)
+              : undefined;
+            reject(diagnostic ? new DeployFailure(message, diagnostic) : new Error(message));
             return;
           }
           resolve(parsed as T);

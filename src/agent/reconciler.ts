@@ -29,6 +29,7 @@ import {
 } from "../bundled/runtime/src/lifecycle.ts";
 import type { IngressTrafficBatch } from "../shared/ingress-traffic.ts";
 import { aggregateIngressTraffic } from "./ingress-traffic.ts";
+import { DeployFailure, redactDeployLogs, type DeployDiagnostic } from "../shared/deploy-diagnostics.ts";
 
 export type DesiredState = "running" | "stopped";
 
@@ -765,6 +766,7 @@ export class Reconciler {
     let stoppedBotContainers: string[] = [];
     let stoppedVolumeContainers: string[] = [];
     let startedCandidate = false;
+    let checkingStartup = false;
     try {
       if (request.kind === "bot") {
         await this.routes.unpublish(request.serviceId);
@@ -802,10 +804,12 @@ export class Reconciler {
         );
       }
       if (!inspection.State?.Running) {
+        checkingStartup = true;
         await this.start(inspection.Id);
         startedCandidate = true;
       }
       await this.waitForReadiness(inspection.Id, request);
+      checkingStartup = false;
       if (request.kind === "web" && (request.domains?.length ?? 0) > 0) {
         await this.routes.publish({
           serviceId: request.serviceId,
@@ -856,7 +860,41 @@ export class Reconciler {
         request.kind === "web" && !hadCurrentRevision && !startedCandidate &&
         container
       ) await this.stop(container.Id).catch(() => undefined);
+      if (checkingStartup && container) {
+        const failure = await this.failureDiagnostic(request, container.Id, "startup", error);
+        if (failure) throw failure;
+      }
       throw error;
+    }
+  }
+
+  private async failureDiagnostic(
+    request: ReconcileRequest,
+    containerId: string,
+    stage: DeployDiagnostic["stage"],
+    error: unknown,
+  ): Promise<DeployFailure | undefined> {
+    if (!this.docker.requestBuffer) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const response = await Promise.race([
+        this.docker.requestBuffer(
+          "GET",
+          `/containers/${dockerPathSegment(containerId)}/logs?stdout=true&stderr=true&timestamps=true&tail=50`,
+          undefined, undefined, 128 * 1024,
+        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Diagnostic timed out")), 750);
+          timer.unref();
+        }),
+      ]);
+      if (response.status < 200 || response.status >= 300) return;
+      const logs = redactDeployLogs(decodeDockerLogStream(response.body), Object.values(request.env ?? {}));
+      if (logs) return new DeployFailure(error instanceof Error ? error.message : "Deployment failed", { stage, logs });
+    } catch {
+      // Diagnostics must not override the original deployment failure.
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -1015,7 +1053,10 @@ export class Reconciler {
       }
     } catch {
       this.updatePreDeployMarker(request, "failed");
-      throw new Error("Pre-deploy did not complete safely");
+      const error = new Error("Pre-deploy did not complete safely");
+      // Docker deletes the one-shot container (and its logs) in finally.
+      const diagnostic = containerId && await this.failureDiagnostic(request, containerId, "pre-deploy", error);
+      throw diagnostic || error;
     } finally {
       if (containerId) {
         await this.docker.request(

@@ -1,3 +1,4 @@
+import type { DeployDiagnostic } from "../shared/deploy-diagnostics.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   chmodSync,
@@ -28,6 +29,9 @@ import {
   validateRpcEnvironment,
 } from "./rpc-contract.ts";
 import { rpcEnvironment, rpcSecrets } from "./rpc-runtime.ts";
+
+const deployDiagnosticTtlMs = 7 * 24 * 60 * 60_000;
+const deployDiagnosticRowLimit = 256;
 
 const internalServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const runtimeAliasPattern = /^[A-Z][A-Z0-9_]{0,62}$/;
@@ -139,6 +143,14 @@ export class Store {
       CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), name TEXT NOT NULL, image TEXT NOT NULL, desired TEXT NOT NULL CHECK(desired IN ('running','stopped')), state TEXT NOT NULL, container_id TEXT, revision_id TEXT NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(environment_id, name));
       CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(id), spec_json TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, service_id TEXT NOT NULL REFERENCES services(id), revision_id TEXT, desired TEXT, state TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, idempotency_key TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(service_id, idempotency_key));
+      CREATE TABLE IF NOT EXISTS operation_diagnostics (
+        operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+        attempt INTEGER NOT NULL,
+        ciphertext TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(operation_id, attempt)
+      );
+      CREATE INDEX IF NOT EXISTS operation_diagnostics_created ON operation_diagnostics(created_at);
       CREATE TABLE IF NOT EXISTS operation_dependencies (
         operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
         depends_on_operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
@@ -1239,6 +1251,52 @@ export class Store {
       throw error;
     }
   }
+  recordDeploymentDiagnostic(operation: OperationRow, diagnostic: DeployDiagnostic): void {
+    const now = Date.now();
+    this.db.exec("SAVEPOINT knotplane_diagnostic");
+    try {
+      this.db.prepare("DELETE FROM operation_diagnostics WHERE created_at <= ?").run(now - deployDiagnosticTtlMs);
+      this.db.prepare(
+        "INSERT OR IGNORE INTO operation_diagnostics (operation_id, attempt, ciphertext, created_at) VALUES (?, ?, ?, ?)",
+      ).run(operation.id, operation.attempts + 1, this.vault.encrypt(diagnostic), now);
+      this.db.prepare(
+        "DELETE FROM operation_diagnostics WHERE rowid IN (SELECT rowid FROM operation_diagnostics ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+      ).run(deployDiagnosticRowLimit);
+      this.db.exec("RELEASE SAVEPOINT knotplane_diagnostic");
+    } catch (failure) {
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_diagnostic; RELEASE SAVEPOINT knotplane_diagnostic");
+      throw failure;
+    }
+  }
+
+  deploymentDiagnostics(operationId: string): Array<DeployDiagnostic & { attempt: number; createdAt: number }> {
+    const rows = this.db.prepare(
+      "SELECT attempt, ciphertext, created_at FROM operation_diagnostics WHERE operation_id = ? AND created_at > ? ORDER BY attempt",
+    ).all(operationId, Date.now() - deployDiagnosticTtlMs) as Array<{ attempt: number; ciphertext: string; created_at: number }>;
+    return rows.map((row) => ({
+      ...this.vault.decrypt<DeployDiagnostic>(row.ciphertext),
+      attempt: row.attempt,
+      createdAt: row.created_at,
+    }));
+  }
+
+  recentDeploymentDiagnostics(serviceId: string): Array<DeployDiagnostic & { operationId: string; revisionId: string; attempt: number; createdAt: number }> {
+    const rows = this.db.prepare(
+      `SELECT d.operation_id, o.revision_id, d.attempt, d.ciphertext, d.created_at
+       FROM operation_diagnostics d JOIN operations o ON o.id = d.operation_id
+       WHERE o.service_id = ? AND d.created_at > ? ORDER BY d.created_at DESC, d.rowid DESC LIMIT 10`,
+    ).all(serviceId, Date.now() - deployDiagnosticTtlMs) as Array<{
+      operation_id: string; revision_id: string; attempt: number; ciphertext: string; created_at: number;
+    }>;
+    return rows.map((row) => ({
+      ...this.vault.decrypt<DeployDiagnostic>(row.ciphertext),
+      operationId: row.operation_id,
+      revisionId: row.revision_id,
+      attempt: row.attempt,
+      createdAt: row.created_at,
+    }));
+  }
+
   failOperation(operation: OperationRow, error: string): void {
     const now = Date.now();
     const attempts = operation.attempts + 1;
