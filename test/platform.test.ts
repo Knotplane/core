@@ -20,7 +20,7 @@ function post(path: string, body: Record<string, unknown>, cookie?: string, toke
 test("platform groups scope capabilities and bind protected approval input", async () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-platform-"));
   const store = new Store(directory);
-  const app = createApp({ store, agent: { healthy: async () => true } as unknown as AgentClient, reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: store.resources, resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler, publicDir: directory, sessionTtlMs: 60_000 });
+  const app = createApp({ allowPasswordSetupForTests: true, store, agent: { healthy: async () => true } as unknown as AgentClient, reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: store.resources, resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler, publicDir: directory, sessionTtlMs: 60_000 });
   try {
     const setup = await app.request(post("/api/v1/setup", { token: store.setupToken(), password: "a safely long local password" }));
     const cookie = setup.headers.get("set-cookie")?.split(";")[0]; assert.ok(cookie);
@@ -46,7 +46,7 @@ test("platform groups scope capabilities and bind protected approval input", asy
 test("platform action names permit the underscore used by MCP actions", async () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-platform-action-"));
   const store = new Store(directory);
-  const app = createApp({ store, agent: { healthy: async () => true } as unknown as AgentClient, reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: store.resources, resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler, publicDir: directory, sessionTtlMs: 60_000 });
+  const app = createApp({ allowPasswordSetupForTests: true, store, agent: { healthy: async () => true } as unknown as AgentClient, reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: store.resources, resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler, publicDir: directory, sessionTtlMs: 60_000 });
   try {
     // Authentication is checked after route validation. A 401 proves the
     // request reached the platform handler instead of being rejected as an

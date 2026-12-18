@@ -10,7 +10,7 @@ import type { Reconciler } from "../src/control/reconciler.ts";
 import type { ResourceReconciler } from "../src/control/resource-reconciler.ts";
 
 function appForPasskeys(store: Store, passkeys: PasskeyManager | null) {
-  return createApp({
+  return createApp({ allowPasswordSetupForTests: true,
     store, passkeys, publicDir: store.dataDir, sessionTtlMs: 60_000,
     agent: { healthy: async () => true } as unknown as AgentClient,
     reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,

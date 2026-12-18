@@ -28,6 +28,12 @@ test("first-owner passkey setup requires the exact origin, setup token, browser 
         method: "POST", headers: { "content-type": "application/json", cookie, ...(browserOrigin ? { origin: browserOrigin } : {}) },
         body: JSON.stringify(body),
       }));
+    const oldSetup = await app.request(new Request("http://local-control/api/v1/setup", {
+      method: "POST", headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({ token, password: "another safely long password" }),
+    }));
+    assert.equal(oldSetup.status, 410);
+    assert.equal(store.owner(), null);
     const verifyBody = { token, response: {}, recoveryKey: `kp-recovery-${"A".repeat(32)}` };
     assert.equal((await post("options", { token }, "", "https://wrong.example.test")).status, 403);
     assert.equal((await post("options", { token }, "", null)).status, 403);

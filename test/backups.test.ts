@@ -134,7 +134,7 @@ test("backup API requires an owner session and same-origin requests without expo
   try {
     const source = runningPostgres(store);
     const agent = { healthy: async () => true, logs: async () => ({ logs: "" }), backupPostgres: async () => ({ bytes: 2048, checksum }) } as unknown as AgentClient;
-    const app = createApp({
+    const app = createApp({ allowPasswordSetupForTests: true,
       store, agent, backups, publicDir: directory, sessionTtlMs: 60_000,
       reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,
       resources: store.resources,

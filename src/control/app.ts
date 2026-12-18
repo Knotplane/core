@@ -52,12 +52,16 @@ interface AppDependencies {
   platform?: Platform;
   passkeys?: PasskeyManager | null;
   adminBootstrap?: AdminBootstrap;
+  passkeyAdminDomain?: string;
+  /** Only for isolated in-process fixture apps. Production never sets this. */
+  allowPasswordSetupForTests?: true;
   traffic?: TrafficCollector;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
 const rateLimits = new Map<string, { count: number; resetAt: number }>();
-const requestAdminContexts = new WeakMap<Request, { store: Store; adminBootstrap: AdminBootstrap }>();
+type RequestAdminContext = { store?: Store; adminBootstrap?: AdminBootstrap; passkeyAdminDomain?: string };
+const requestAdminContexts = new WeakMap<Request, RequestAdminContext>();
 
 function error(message: string, status = 400): Response {
   return Response.json({ error: message }, { status });
@@ -103,8 +107,8 @@ async function passkeyJsonBody(request: Request): Promise<Record<string, unknown
 function requestOrigin(request: Request): string {
   return new URL(request.url).origin;
 }
-function requestAdminContext(request: Request, store?: Store, adminBootstrap?: AdminBootstrap): { store?: Store; adminBootstrap?: AdminBootstrap } {
-  return store && adminBootstrap ? { store, adminBootstrap } : requestAdminContexts.get(request) ?? {};
+function requestAdminContext(request: Request, store?: Store, adminBootstrap?: AdminBootstrap): RequestAdminContext {
+  return requestAdminContexts.get(request) ?? { store, adminBootstrap };
 }
 function isLoopbackOrigin(origin: string): boolean {
   try {
@@ -118,7 +122,8 @@ function publicAdminOrigin(request: Request, origin: string, store?: Store, admi
   const context = requestAdminContext(request, store, adminBootstrap);
   if (!context.store || !context.adminBootstrap?.enabled) return false;
   const expected = configuredBrowserOrigins(null, context.store, context.adminBootstrap);
-  return expected.has(origin) && origin.startsWith("https://") && request.headers.get("x-knotplane-admin-origin") === origin;
+  const configuredDomain = Boolean(context.passkeyAdminDomain) && origin === `https://${context.passkeyAdminDomain}`;
+  return (expected.has(origin) || configuredDomain) && origin.startsWith("https://") && request.headers.get("x-knotplane-admin-origin") === origin;
 }
 function sameOrigin(request: Request, passkeys: PasskeyManager | null = null, store?: Store, adminBootstrap?: AdminBootstrap): boolean {
   const origin = request.headers.get("origin");
@@ -337,9 +342,10 @@ export function createApp(dependencies: AppDependencies): Hono {
   const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
   const passkeys = dependencies.passkeys ?? null;
   const adminBootstrap = dependencies.adminBootstrap ?? adminBootstrapFromEnvironment();
+  const passkeyAdminDomain = dependencies.passkeyAdminDomain;
   const app = new Hono();
   app.use("*", async (context, next) => {
-    requestAdminContexts.set(context.req.raw, { store, adminBootstrap });
+    requestAdminContexts.set(context.req.raw, { store, adminBootstrap, passkeyAdminDomain });
     try {
       await next();
     } finally {
@@ -360,11 +366,12 @@ export function createApp(dependencies: AppDependencies): Hono {
     context.json({
       initialized: store.initialized(),
       authenticated: store.validSession(sessionId(context.req.raw)),
-      passkeysAvailable: Boolean(passkeys && (!adminBootstrap.enabled || requestOrigin(context.req.raw) === passkeys.config.origin)),
+      passkeysAvailable: Boolean(passkeys && (!adminBootstrap.enabled || requestOrigin(context.req.raw) === passkeys.config.origin || publicAdminOrigin(context.req.raw, passkeys.config.origin))),
       ...(adminBootstrap.enabled ? { adminDomainEnabled: true } : {}),
       ...(!store.initialized() && passkeys ? { passkeySetupOrigin: passkeys.config.origin } : {}),
     }));
   app.post("/api/v1/setup", async (context) => {
+    if (!dependencies.allowPasswordSetupForTests) return error("First-owner setup now requires a passkey", 410);
     if (!sameOrigin(context.req.raw, passkeys, store, adminBootstrap)) {
       return error("Cross-origin request rejected", 403);
     }
@@ -411,7 +418,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     const token = store.setupToken();
     if (!token || body.token !== token) return error("Invalid setup token", 401);
     const ceremony = await passkeys.setupRegistrationOptions(token);
-    // An overlapping password setup can finish while options are generated.
+    // An overlapping setup can finish while options are being generated.
     if (store.initialized() || store.setupToken() !== token) return error("Knotplane is already initialized", 409);
     context.header("cache-control", "no-store");
     context.header("set-cookie", setupPasskeyCookie(ceremony.challengeId, ceremony.browserToken, secureCookie(request, passkeys)));
@@ -429,9 +436,8 @@ export function createApp(dependencies: AppDependencies): Hono {
     if (typeof body.recoveryKey !== "string" || !/^kp-recovery-[A-Za-z0-9_-]{32}$/.test(body.recoveryKey)) {
       return error("A valid recovery key is required", 400);
     }
-    // Do not move the Control to another origin while registering the owner's
-    // first credential. Use password setup to choose a different origin first.
-    if (body.adminDomain) return error("Use password setup to configure an admin domain", 400);
+    // Do not enroll a credential on one RP and then move the console to another.
+    if ("adminDomain" in body) return error("Configure the admin domain on the host before setup", 400);
     const secure = secureCookie(request, passkeys);
     let credential: Awaited<ReturnType<PasskeyManager["verifySetupRegistration"]>>;
     try {
@@ -443,8 +449,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     const passwordHash = await hashPassword(body.recoveryKey);
     if (store.initialized() || store.setupToken() !== token) return error("Knotplane is already initialized", 409);
     try {
-      adminBootstrap.publish(undefined);
-      const ownerId = store.completeSetup(passwordHash, undefined, credential);
+      const ownerId = store.completeSetup(passwordHash, passkeyAdminDomain, credential);
       const session = store.createSession(ownerId, sessionTtlMs);
       context.header("cache-control", "no-store");
       context.header("set-cookie", sessionCookie(session, secure));

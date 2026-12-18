@@ -108,8 +108,6 @@ try {
       : {}),
   });
   const context = await browser.newContext({ colorScheme: "light", viewport: { width: 1280, height: 900 } });
-  // This suite exercises password setup; the passkey ceremony has a separate browser test.
-  await context.addInitScript(() => Object.defineProperty(window, "PublicKeyCredential", { value: undefined }));
   const page = await context.newPage();
   const pageErrors = [];
   const failedRequests = [];
@@ -122,7 +120,7 @@ try {
     throw new Error(`Setup form did not render: status=${setupResponse?.status()} url=${page.url()} body=${(await page.locator("body").innerText()).slice(0, 500)} errors=${pageErrors.join(" | ")} failed=${failedRequests.join(" | ")} cause=${error instanceof Error ? error.message : String(error)}`);
   }
   assert.equal(page.url(), `${origin}/setup`, "the token fragment must be removed before the setup form is used");
-  assert.equal(await page.locator('[name="token"]').count(), 0, "a linked token must not render a token input");
+  assert.equal(await page.locator('[name="token"], [name="password"]').count(), 0, "a linked token must not render either input");
   assert.equal((await page.locator("body").textContent()).includes(token), false, "a linked token must not be rendered into the page");
   assert.equal(await page.evaluate((oneTimeToken) => {
     const values = [...Object.values({ ...localStorage }), ...Object.values({ ...sessionStorage })];
@@ -143,7 +141,6 @@ try {
   const manualInput = missing.getByLabel("セットアップトークン");
   assert.ok(await manualInput.isVisible(), "setup without a link must allow manual entry");
   assert.equal(await manualInput.getAttribute("required"), "");
-  await missing.locator('[name="password"]').fill("a safely long local password");
   await missing.locator("#setup-form").evaluate((form) => { form.noValidate = true; });
   await missing.locator("#setup-form button").click();
   assert.equal(await missing.locator("#setup-form output").textContent(), "セットアップトークンを入力してください。");
@@ -153,22 +150,15 @@ try {
   await rejected.goto(`${origin}/setup#token=${invalidToken}`);
   await rejected.locator("#setup-form").waitFor({ state: "visible" });
   assert.equal(await rejected.locator('[name="token"]').count(), 0);
-  await rejected.locator('[name="password"]').fill("a safely long local password");
-  await rejected.locator("#setup-form button").click();
+  await rejected.getByRole("button", { name: "パスキーで設定", exact: true }).click();
+  await rejected.getByRole("checkbox", { name: "復旧キーを保存した" }).check();
+  await rejected.getByRole("button", { name: "パスキーを登録", exact: true }).click();
   await rejected.locator("#setup-form output").getByText("インストールURLのトークンは無効です。セットアップトークンを入力してください。").waitFor({ state: "visible" });
   await rejected.getByLabel("セットアップトークン").waitFor({ state: "visible" });
   assert.equal(await rejected.getByLabel("セットアップトークン").inputValue(), "");
   await rejected.close();
 
-  await page.locator('[name="password"]').fill("short");
-  await page.locator("#setup-form").evaluate((form) => { form.noValidate = true; });
-  await page.locator("#setup-form button").click();
-  await page.locator("#setup-form output").getByText("Password must be between 12 and 1024 characters").waitFor({ state: "visible" });
-  assert.equal(await page.locator('[name="token"]').count(), 0, "a password error must not reveal a token input");
-  await page.locator('[name="password"]').fill("a safely long local password");
-  await page.locator("#setup-form button").click();
-  await page.waitForURL(`${origin}/`);
-  const reused = await page.evaluate(async (oneTimeToken) => {
+  const blocked = await page.evaluate(async (oneTimeToken) => {
     const response = await fetch("/api/v1/setup", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -176,36 +166,31 @@ try {
     });
     return response.status;
   }, token);
-  assert.equal(reused, 409, "a successful setup must consume the one-time token");
+  assert.equal(blocked, 410, "the previous password enrollment endpoint must not create a new owner");
 
-  const domainContext = await browser.newContext({ viewport: { width: 375, height: 760 } });
-  const domainPage = await domainContext.newPage();
-  const fixtureToken = "A".repeat(32);
-  let initialized = false;
-  let receivedSetup = null;
-  await domainPage.route(`${origin}/api/v1/session`, async (route) => {
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ initialized, authenticated: initialized, passkeysAvailable: false, adminDomainEnabled: true }) });
+  const mobile = await browser.newContext({ viewport: { width: 375, height: 760 } });
+  const alternatePage = await mobile.newPage();
+  const alternateOrigin = "https://control.example.test";
+  await alternatePage.route(`${origin}/api/v1/session`, async (route) => {
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({
+      initialized: false, authenticated: false, passkeysAvailable: false, passkeySetupOrigin: alternateOrigin,
+    }) });
   });
-  await domainPage.route(`${origin}/api/v1/setup`, async (route) => {
-    receivedSetup = route.request().postDataJSON();
-    initialized = true;
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ initialized: true }) });
-  });
-  await domainPage.goto(`${origin}/setup#token=${fixtureToken}`);
-  await domainPage.locator('[name="adminDomain"]').waitFor({ state: "visible" });
-  await domainPage.locator('[name="adminDomain"]').fill("not a hostname");
-  await domainPage.locator('[name="password"]').fill("a safely long local password");
-  await domainPage.locator("#setup-form button").click();
-  await domainPage.locator("#setup-form output").getByText("独自ドメインは control.example.com の形式で入力してください。").waitFor({ state: "visible" });
-  assert.equal(receivedSetup, null, "invalid domains must stay client-side and recoverable");
-  await domainPage.locator('[name="adminDomain"]').fill("control.example.test");
-  await domainPage.locator("#setup-form button").click();
-  await page.waitForTimeout(50);
-  assert.deepEqual(receivedSetup, { token: fixtureToken, password: "a safely long local password", adminDomain: "control.example.test" });
-  await domainPage.waitForURL(`${origin}/`);
-  await domainPage.getByText("証明書の発行状況を確認してください。").waitFor({ state: "visible" });
-  await noHorizontalOverflow(domainPage);
-  await domainContext.close();
+  await alternatePage.goto(`${origin}/setup#token=${token}`);
+  const setupLink = alternatePage.getByRole("link", { name: "設定用URLを開く" });
+  await setupLink.waitFor();
+  assert.equal(await setupLink.getAttribute("href"), `${alternateOrigin}/setup`, "the token must not be forwarded to another origin");
+  assert.equal(await alternatePage.locator('#setup-form, input').count(), 0);
+  await noHorizontalOverflow(alternatePage);
+  await mobile.close();
+
+  const olderBrowser = await browser.newContext();
+  await olderBrowser.addInitScript(() => Object.defineProperty(window, "PublicKeyCredential", { value: undefined }));
+  const unsupported = await olderBrowser.newPage();
+  await unsupported.goto(`${origin}/setup#token=${token}`);
+  await unsupported.getByText("このブラウザーではパスキーを使えません。", { exact: false }).waitFor();
+  assert.equal(await unsupported.locator('#setup-form, input').count(), 0);
+  await olderBrowser.close();
   await context.close();
   process.stdout.write("setup link browser test passed\n");
 } finally {

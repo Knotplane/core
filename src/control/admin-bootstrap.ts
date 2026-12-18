@@ -161,3 +161,25 @@ export function adminBootstrapFromEnvironment(options: AdminBootstrapOptions = {
   if (!routeDirectory) throw new Error("KNOTPLANE_ADMIN_ROUTE_DIRECTORY is required with KNOTPLANE_ADMIN_IP");
   return new EnabledAdminBootstrap(publicIp, routeDirectory, options.resolve4 ?? dns.resolve4);
 }
+
+/**
+ * A public-IP install can prepublish a DNS-backed RP before an owner exists.
+ * This value comes only from host configuration, never a browser request.
+ */
+export async function resolvePasskeyAdminDomain(
+  bootstrap: AdminBootstrap, origin: string | undefined, existingDomain: string | null,
+): Promise<string | undefined> {
+  if (!bootstrap.enabled || !origin) return undefined;
+  const url = new URL(origin);
+  if (url.hostname === "localhost" || url.hostname === "127.0.0.1") return undefined;
+  if (url.protocol !== "https:" || url.port || adminDomain(url.hostname) !== url.hostname) {
+    throw new Error("Managed admin passkeys require a public HTTPS domain on port 443 (or loopback)");
+  }
+  if (existingDomain && existingDomain !== url.hostname) {
+    throw new Error("Configured WebAuthn origin does not match the existing managed admin domain");
+  }
+  if (!existingDomain && await bootstrap.validateDomain(url.hostname) !== url.hostname) {
+    throw new Error("Managed admin WebAuthn domain must resolve directly to KNOTPLANE_ADMIN_IP before startup");
+  }
+  return url.hostname;
+}

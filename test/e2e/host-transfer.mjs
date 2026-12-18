@@ -4,6 +4,7 @@
  * different Docker daemons; their only hand-off is the encrypted .kphr file.
  * All values are derived from the transient drill key and are never printed.
  */
+import { seedDisposableOwner } from "./seed-disposable-owner.mjs";
 import { createHmac } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
@@ -153,13 +154,8 @@ async function waitForControl() {
 async function authenticate(password, setupProject) {
   const session = await waitForControl();
   if (!session || typeof session !== "object") throw new Error("Control session response is invalid");
-  if (!session.initialized) {
-    const token = (await compose(setupProject, "exec", "-T", "control", "cat", "/data/setup-token")).trim();
-    check(token.length >= 24, "Control setup token is unavailable");
-    await api("setup", { method: "POST", body: { token, password }, expect: 201 });
-  } else {
-    await api("login", { method: "POST", body: { password } });
-  }
+  if (!session.initialized) await seedDisposableOwner({ project: setupProject, url: controlUrl, cwd: coreDirectory, password, timeoutMs });
+  await api("login", { method: "POST", body: { password } });
   check(cookie.length > 20, "Owner login did not create a session");
 }
 

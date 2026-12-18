@@ -34,7 +34,7 @@ test("control API initializes, authenticates, queues services and hides variable
     healthy: async () => true,
     logs: async () => ({ logs: "" }),
   } as unknown as AgentClient;
-  const app = createApp({
+  const app = createApp({ allowPasswordSetupForTests: true,
     store,
     agent,
     reconciler: {
@@ -188,7 +188,7 @@ test("control API initializes, authenticates, queues services and hides variable
 test("selected sync API requires an owner, same-origin, and an exact derived selection", async () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-selected-sync-api-"));
   const store = new Store(directory);
-  const app = createApp({
+  const app = createApp({ allowPasswordSetupForTests: true,
     store,
     agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient,
     reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler,
@@ -228,7 +228,7 @@ test("selected sync API requires an owner, same-origin, and an exact derived sel
 test("control rejects unsupported sources before creating a service or operation", async () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-source-api-"));
   const store = new Store(directory);
-  const app = createApp({
+  const app = createApp({ allowPasswordSetupForTests: true,
     store,
     agent: {
       healthy: async () => true,

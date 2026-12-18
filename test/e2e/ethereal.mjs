@@ -111,7 +111,7 @@ try {
     const changes = new Changes(store);
     const backups = new Backups(store, store.resources, agent);
     const platform = new Platform({ store, agent, backups, changes });
-    const app = createApp({ store, agent, changes, backups, platform, resources: store.resources, reconciler: { reconcileOne: async () => undefined }, resourceReconciler: { reconcileOne: async () => undefined }, publicDir: resolve("public"), sessionTtlMs: 60000 });
+    const app = createApp({ allowPasswordSetupForTests: true, store, agent, changes, backups, platform, resources: store.resources, reconciler: { reconcileOne: async () => undefined }, resourceReconciler: { reconcileOne: async () => undefined }, publicDir: resolve("public"), sessionTtlMs: 60000 });
     const request = (path, body, cookie) => new Request("http://control.test" + path, { method: "POST", headers: { "content-type": "application/json", origin: "http://control.test", ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) });
     try {
       const setup = await app.request(request("/api/v1/setup", { token: store.setupToken(), password: "a safely long ethereal password" }));

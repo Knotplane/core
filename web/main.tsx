@@ -172,12 +172,13 @@ function SetupPage() {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [hasLinkedToken, setHasLinkedToken] = useState(() => linkedSetupToken !== null);
-  const [preferPassword, setPreferPassword] = useState(false);
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
-  const passkeyAvailable = session.passkeySetupOrigin === window.location.origin && passkeysSupported();
-  const setupWithPasskey = passkeyAvailable && !preferPassword;
-
+  const setupOrigin = session.passkeySetupOrigin;
+  const matchingOrigin = setupOrigin === window.location.origin;
+  const passkeyAvailable = matchingOrigin && passkeysSupported();
+  const loopbackSetupPort = setupOrigin?.match(/^http:\/\/(?:localhost|127\.0\.0\.1)(?::([0-9]+))?$/)?.[1] ??
+    (setupOrigin === "http://localhost" || setupOrigin === "http://127.0.0.1" ? "80" : null);
 
   useEffect(() => () => {
     // StrictMode runs an effect cleanup while the same route is still active.
@@ -199,7 +200,7 @@ function SetupPage() {
         <section id="setup-view" className="auth-view">
           <h1>Knotplane の初期設定</h1>
           <p>最初の管理者アカウントを作成します。</p>
-          <form
+          {passkeyAvailable ? <form
             id="setup-form"
             className="auth-card"
             data-testid="setup-form"
@@ -207,39 +208,28 @@ function SetupPage() {
               event.preventDefault();
               const form = new FormData(event.currentTarget);
               const token = hasLinkedToken ? linkedSetupToken : String(form.get("token") ?? "").trim();
-              const adminDomain = String(form.get("adminDomain") ?? "").trim().toLowerCase();
               if (!token) {
                 setMessage("セットアップトークンを入力してください。");
                 return;
               }
-              if (setupWithPasskey && !recoveryKey) {
+              if (!recoveryKey) {
                 setRecoveryKey(newRecoveryKey());
                 setMessage("");
                 return;
               }
-              if (setupWithPasskey && form.get("recoveryKeySaved") !== "on") {
+              if (form.get("recoveryKeySaved") !== "on") {
                 setMessage("復旧キーを保存してから続けてください。");
-                return;
-              }
-              if (adminDomain && !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(adminDomain)) {
-                setMessage("独自ドメインは control.example.com の形式で入力してください。");
                 return;
               }
               setBusy(true);
               setMessage("");
               try {
-                if (setupWithPasskey) {
-                  const options = await api("setup/passkey/options", { body: { token } });
-                  const response = await createPasskey(options);
-                  await api("setup/passkey/verify", { body: { token, response, recoveryKey } });
-                  setRecoveryKey(null);
-                } else {
-                  await api("setup", {
-                    body: { token, password: form.get("password"), ...(adminDomain ? { adminDomain } : {}) },
-                  });
-                }
+                const options = await api("setup/passkey/options", { body: { token } });
+                const response = await createPasskey(options);
+                await api("setup/passkey/verify", { body: { token, response, recoveryKey } });
+                setRecoveryKey(null);
                 clearLinkedSetupToken();
-                await setupCompleted(adminDomain ? { adminDomain } : {});
+                await setupCompleted();
               } catch (error) {
                 if (hasLinkedToken && error instanceof ApiError && error.status === 401) {
                   clearLinkedSetupToken();
@@ -262,8 +252,7 @@ function SetupPage() {
                 <input name="token" type="password" autoComplete="one-time-code" required />
               </label>
             )}
-            {setupWithPasskey ? (
-              <div className="setup-passkey-fields">
+            <div className="setup-passkey-fields">
                 {recoveryKey ? (
                   <>
                     <p>パスキーが使えなくなったときは、ログイン画面にこの復旧キーを入力します。パスワードマネージャーなど安全な場所に保存してください。</p>
@@ -287,53 +276,33 @@ function SetupPage() {
                 ) : (
                   <p>指紋や顔認証など、端末のロック解除でログインできます。</p>
                 )}
-                {session.adminDomainEnabled ? (
-                  <small>管理画面に独自ドメインを使う場合は、パスワードで設定してから、独自ドメインでパスキーを登録してください。</small>
-                ) : null}
-              </div>
-            ) : (
-              <>
-                <label>
-                  管理者パスワード
-                  <input
-                    name="password"
-                    type="password"
-                    minLength={12}
-                    autoComplete="new-password"
-                    required
-                  />
-                </label>
-                {session.adminDomainEnabled ? (
-                  <label>
-                    管理画面の独自ドメイン <span className="optional-field">任意</span>
-                    <input
-                      name="adminDomain"
-                      type="text"
-                      inputMode="url"
-                      autoComplete="url"
-                      placeholder="control.example.com"
-                      aria-describedby="admin-domain-help"
-                    />
-                    <small id="admin-domain-help">このサーバーのIPへDNSを向けてから入力してください。証明書が使える状態になるまで少し時間がかかる場合があります。</small>
-                  </label>
-                ) : null}
-              </>
-            )}
+            </div>
             <button className="button primary" type="submit" disabled={busy}>
-              {busy ? "設定中…" : setupWithPasskey ? recoveryKey ? "パスキーを登録" : "パスキーで設定" : "管理者アカウントを作成"}
+              {busy ? "設定中…" : recoveryKey ? "パスキーを登録" : "パスキーで設定"}
             </button>
-            {passkeyAvailable ? (
-              <button className="button setup-mode-toggle" type="button" disabled={busy} onClick={() => {
-                setPreferPassword(!preferPassword);
-                setRecoveryKey(null);
-                setCopyStatus("");
-                setMessage("");
-              }}>
-                {setupWithPasskey ? "代わりにパスワードで設定" : "代わりにパスキーで設定"}
-              </button>
-            ) : null}
             <output aria-live="polite">{message}</output>
-          </form>
+          </form> : (
+            <section className="auth-card setup-passkey-fields" aria-labelledby="setup-passkey-unavailable">
+              <h2 id="setup-passkey-unavailable">初回設定にはパスキーが必要です</h2>
+              {!setupOrigin ? (
+                <p>このサーバーの WebAuthn が未設定です。管理者に初期設定用の HTTPS URL を確認してください。</p>
+              ) : !matchingOrigin ? (
+                <>
+                  <p>パスキーを登録できる管理画面のURLが、いま開いているURLと異なります。</p>
+                  <a className="button" href={`${setupOrigin}/setup`}>設定用URLを開く</a>
+                  {loopbackSetupPort ? (
+                    <>
+                      <p>リモートサーバーの場合は、手元の端末で SSH ポート転送を起動してから、上のURLを開いてください。<code>user@your-server</code> は実際の接続先に置き換えます。</p>
+                      <code className="setup-tunnel-command">{`ssh -N -L 127.0.0.1:${loopbackSetupPort}:127.0.0.1:${loopbackSetupPort} user@your-server`}</code>
+                    </>
+                  ) : null}
+                  <p>セットアップトークンは引き継がれません。設定先で手入力するか、設定先のインストールURLを開き直してください。</p>
+                </>
+              ) : (
+                <p>このブラウザーではパスキーを使えません。パスキーに対応したブラウザーでインストールURLを開き直してください。</p>
+              )}
+            </section>
+          )}
         </section>
       </main>
     </>

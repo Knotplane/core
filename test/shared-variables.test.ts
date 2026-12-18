@@ -90,7 +90,7 @@ test("effective shared values cannot shadow Link or RPC aliases", () => {
 
 test("shared variable API is owner-only, same-origin, and does not return values", async () => {
   const value = fixture();
-  const app = createApp({ store: value.store, agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient,
+  const app = createApp({ allowPasswordSetupForTests: true, store: value.store, agent: { healthy: async () => true, logs: async () => ({ logs: "" }) } as unknown as AgentClient,
     reconciler: { reconcileOne: async () => undefined } as unknown as Reconciler, resources: value.store.resources,
     resourceReconciler: { reconcileOne: async () => undefined } as unknown as ResourceReconciler, publicDir: "/tmp", sessionTtlMs: 60_000 });
   const post = (path: string, body: unknown, cookie?: string, origin = "http://control.test") => new Request(`http://control.test${path}`, { method: "POST", headers: { "content-type": "application/json", origin, ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) });

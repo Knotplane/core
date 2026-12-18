@@ -46,7 +46,14 @@
   width: auto;
 }
 
-#setup-view .setup-mode-toggle {
-  min-height: 42px;
-  width: 100%;
+#setup-view .setup-tunnel-command {
+  align-self: start;
+  background: var(--kp-base);
+  border: 1px solid var(--kp-line);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  padding: 8px;
+  user-select: all;
 }

@@ -17,7 +17,7 @@ import { Platform } from "./platform.ts";
 import { createSitesServer } from "./sites-server.ts";
 import { renderDynamicSite } from "./runtime.ts";
 import { PasskeyManager, passkeyConfigFromEnvironment } from "./passkeys.ts";
-import { adminBootstrapFromEnvironment } from "./admin-bootstrap.ts";
+import { adminBootstrapFromEnvironment, resolvePasskeyAdminDomain } from "./admin-bootstrap.ts";
 import { TrafficCollector } from "./traffic.ts";
 
 const dataDir = resolve(process.env.DATA_DIR ?? ".data");
@@ -29,7 +29,8 @@ const store = new Store(dataDir);
 const passkeyConfig = passkeyConfigFromEnvironment();
 const passkeys = passkeyConfig ? new PasskeyManager(store, passkeyConfig) : null;
 const adminBootstrap = adminBootstrapFromEnvironment();
-adminBootstrap.publish(store.adminDomain() ?? undefined);
+const passkeyAdminDomain = await resolvePasskeyAdminDomain(adminBootstrap, passkeyConfig?.origin, store.adminDomain());
+adminBootstrap.publish(store.adminDomain() ?? passkeyAdminDomain);
 store.setupToken();
 const resources = store.resources;
 const agent = new AgentClient(agentSocket, 10 * 60_000);
@@ -64,6 +65,7 @@ const app = createApp({
   platform,
   passkeys,
   adminBootstrap,
+  passkeyAdminDomain,
   traffic,
   publicDir: resolve("dist/web"),
   sessionTtlMs: 12 * 60 * 60 * 1_000,
