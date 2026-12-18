@@ -136,7 +136,7 @@ export async function createPasskey(options: unknown): Promise<unknown> {
     if (!credential) throw new Error("パスキーの登録が完了しませんでした。");
     return credentialJson(credential);
   } catch (error) {
-    if (cancelled(error)) throw new Error("パスキーの登録を取り消しました。もう一度試すか、パスワードに切り替えてください。");
+    if (cancelled(error)) throw new Error("パスキーの登録を取り消しました。端末のパスキー設定を確認して、もう一度試してください。");
     throw error;
   }
 }
@@ -261,173 +261,163 @@ export function PasskeyLogin({ onSuccess }: { onSuccess: () => void }) {
   );
 }
 
-function PasskeySettings({ onRefresh }: { onRefresh: () => void }) {
-  const [passkeys, setPasskeys] = useState<
-    { id: string; name?: string; createdAt?: number; lastUsedAt?: number }[] | null
-  >(null);
-  const [modal, setModal] = useState<"register" | { revoke: { id: string; name?: string } } | null>(null);
+function PasskeySettings({ onClose, onRefresh }: { onClose: () => void; onRefresh: () => void }) {
+  type Passkey = { id: string; createdAt?: number; lastUsedAt?: number };
+  const [passkeys, setPasskeys] = useState<Passkey[] | null>(null);
+  const [view, setView] = useState<"register" | { revoke: Passkey } | null>(null);
   const [notice, setNotice] = useState<Message>(null);
+  const [busy, setBusy] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const trigger = useRef<HTMLElement | null>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const registerButton = useRef<HTMLButtonElement>(null);
+  const passwordInput = useRef<HTMLInputElement>(null);
+
   const reload = async () => {
     try {
-      const data = await api<{
-        passkeys?: { id: string; name?: string; createdAt?: number; lastUsedAt?: number }[];
-      }>("/passkeys");
+      const data = await api<{ passkeys?: Passkey[] }>("/passkeys");
       setPasskeys(data.passkeys ?? []);
     } catch (error) {
       setNotice({ text: message(error), error: true });
     }
   };
   useEffect(() => {
+    const modal = dialog.current;
+    if (!modal) return;
+    if (!modal.open) {
+      trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      modal.showModal();
+      closeButton.current?.focus();
+    }
     void reload();
   }, []);
-  const time = (value?: number) =>
-    value ? new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium" }).format(new Date(value)) : "未使用";
+  useEffect(() => {
+    if (view) passwordInput.current?.focus();
+    else if (returnFocus.current?.isConnected) returnFocus.current.focus();
+    else if (returnFocus.current) (registerButton.current ?? closeButton.current)?.focus();
+  }, [view, passkeys]);
+
+  const dismiss = () => {
+    if (busy) return;
+    dialog.current?.close();
+    onClose();
+    trigger.current?.focus();
+  };
+  const select = (next: NonNullable<typeof view>, element: HTMLElement) => {
+    returnFocus.current = element;
+    setNotice(null);
+    setView(next);
+  };
+  const back = () => {
+    setNotice(null);
+    setView(null);
+  };
+  const time = (value: number) => new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
+  const title = view === "register" ? "パスキーを追加" : view ? "パスキーを削除" : "パスキーの管理";
+  const revoking = view !== null && view !== "register";
+
   return (
-    <section className="passkey-settings">
-      <div>
-        <p className="passkey-eyebrow">SIGN-IN</p>
-        <h2>パスキー</h2>
-        <p>登録した端末のロック解除でログインできます。</p>
-      </div>
-      <button
-        className="passkey-primary"
-        type="button"
-        data-testid="passkey-register"
-        disabled={!passkeysSupported()}
-        onClick={() => setModal("register")}
-      >
-        パスキーを追加
-      </button>
-      <div className="passkey-list" aria-live="polite">
-        {passkeys === null ? (
-          <span className="passkey-loading">読み込み中…</span>
-        ) : passkeys.length ? (
-          passkeys.map((item) => (
-            <div className="passkey-row" key={item.id}>
-              <div>
-                <strong>{item.name || "パスキー"}</strong>
-                <small>
-                  登録 {time(item.createdAt)}
-                  {item.lastUsedAt ? ` · 最終使用 ${time(item.lastUsedAt)}` : ""}
-                </small>
-              </div>
-              <button
-                type="button"
-                className="passkey-remove"
-                data-testid="passkey-revoke"
-                onClick={() => setModal({ revoke: item })}
-              >
-                削除
+    <dialog
+      ref={dialog}
+      id="passkey-panel"
+      className="passkey-dialog"
+      aria-labelledby="passkey-dialog-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (busy) return;
+        if (view) back();
+        else dismiss();
+      }}
+    >
+      <header>
+        <h2 id="passkey-dialog-title">{title}</h2>
+        <button ref={closeButton} type="button" className="passkey-dialog-close" aria-label="パスキー管理を閉じる" disabled={busy} onClick={dismiss}>×</button>
+      </header>
+      {!view ? (
+        <section className="passkey-settings">
+          <p>登録した端末のロック解除でログインできます。</p>
+          <button
+            className="passkey-primary"
+            type="button"
+            ref={registerButton}
+            data-testid="passkey-register"
+            disabled={!passkeysSupported()}
+            onClick={(event) => select("register", event.currentTarget)}
+          >
+            パスキーを追加
+          </button>
+          <div className="passkey-list" aria-live="polite">
+            {passkeys === null ? (
+              notice?.error ? <button type="button" className="button" onClick={() => { setNotice(null); void reload(); }}>再試行</button>
+                : <span className="passkey-loading">読み込み中…</span>
+            ) : passkeys.length ? (
+              passkeys.map((item, index) => (
+                <div className="passkey-row" key={item.id}>
+                  <div>
+                    <strong>パスキー {index + 1}</strong>
+                    <small>
+                      {item.createdAt ? `登録 ${time(item.createdAt)} · ` : ""}
+                      {item.lastUsedAt ? `最終使用 ${time(item.lastUsedAt)}` : "未使用"}
+                    </small>
+                  </div>
+                  <button type="button" className="passkey-remove" aria-label={`パスキー ${index + 1}を削除`}
+                    data-testid="passkey-revoke" onClick={(event) => select({ revoke: item }, event.currentTarget)}>
+                    削除
+                  </button>
+                </div>
+              ))
+            ) : (
+              <p className="passkey-empty">まだパスキーは登録されていません。</p>
+            )}
+          </div>
+        </section>
+      ) : (
+        <>
+          <p>{revoking ? "このパスキーではログインできなくなります。" : "本人確認のあと、端末のパスキー登録画面を開きます。"}</p>
+          <form
+            data-testid={revoking ? "passkey-revoke-form" : "passkey-register-form"}
+            onSubmit={async (event) => {
+              event.preventDefault();
+              if (busy) return;
+              const password = String(new FormData(event.currentTarget).get("password") ?? "");
+              setBusy(true);
+              setNotice(null);
+              try {
+                if (view === "register") {
+                  const options = await api("/passkeys/registration/options", { method: "POST", body: { password } });
+                  const response = await createPasskey(options);
+                  await api("/passkeys/registration/verify", { method: "POST", body: { response } });
+                } else {
+                  await api(`/passkeys/${encodeURIComponent(view.revoke.id)}`, { method: "DELETE", body: { password } });
+                }
+                setView(null);
+                await reload();
+                onRefresh();
+              } catch (error) {
+                setNotice({ text: cancelled(error) ? "登録を取り消しました。もう一度試せます。" : message(error), error: !cancelled(error) });
+              } finally {
+                if (passwordInput.current) passwordInput.current.value = "";
+                setBusy(false);
+              }
+            }}
+          >
+            <label>
+              パスワードまたは復旧キー
+              <input ref={passwordInput} name="password" type="password" autoComplete="current-password" required readOnly={busy} />
+            </label>
+            <div className="passkey-dialog-actions">
+              <button type="button" className="button" disabled={busy} onClick={back}>戻る</button>
+              <button type="submit" className={revoking ? "passkey-danger" : "passkey-primary"} disabled={busy}
+                data-testid={revoking ? "passkey-revoke-submit" : "passkey-register-submit"}>
+                {busy ? "処理中…" : revoking ? "削除する" : "パスキーを登録"}
               </button>
             </div>
-          ))
-        ) : (
-          <p className="passkey-empty">まだパスキーは登録されていません。</p>
-        )}
-      </div>
-      <Output value={notice} />
-      {modal === "register" && (
-        <PasskeyForm
-          title="この端末をパスキーで登録"
-          submit="パスキーを登録"
-          onClose={() => setModal(null)}
-          onSubmit={async ({ password, name }) => {
-            const options = await api("/passkeys/registration/options", {
-              method: "POST",
-              body: { password, ...(name ? { name } : {}) },
-            });
-            const credential = await navigator.credentials.create({
-              publicKey: credentialOptions(options, "create") as PublicKeyCredentialCreationOptions,
-            });
-            if (!credential) throw new Error("パスキーの登録が完了しませんでした。");
-            await api("/passkeys/registration/verify", {
-              method: "POST",
-              body: { response: credentialJson(credential), ...(name ? { name } : {}) },
-            });
-            setModal(null);
-            await reload();
-            onRefresh();
-          }}
-        />
-      )}
-      {modal && typeof modal === "object" && (
-        <PasskeyForm
-          title="パスキーを削除"
-          submit="削除する"
-          danger
-          onClose={() => setModal(null)}
-          onSubmit={async ({ password }) => {
-            await api(`/passkeys/${encodeURIComponent(modal.revoke.id)}`, {
-              method: "DELETE",
-              body: { password },
-            });
-            setModal(null);
-            await reload();
-            onRefresh();
-          }}
-        />
-      )}
-    </section>
-  );
-}
-function PasskeyForm({
-  title,
-  submit,
-  danger,
-  onClose,
-  onSubmit,
-}: {
-  title: string;
-  submit: string;
-  danger?: boolean;
-  onClose: () => void;
-  onSubmit: (value: { password: string; name: string }) => Promise<void>;
-}) {
-  const [status, setStatus] = useState<Message>(null);
-  const [busy, setBusy] = useState(false);
-  return (
-    <Modal title={title} onClose={onClose} className="passkey-dialog">
-      <p>
-        {danger
-          ? "削除後はこの端末ではログインできません。"
-          : "端末のロック解除で、このControlにログインできるようにします。"}
-      </p>
-      <form
-        data-testid={danger ? "passkey-revoke-form" : "passkey-register-form"}
-        onSubmit={(event) => {
-          event.preventDefault();
-          const form = new FormData(event.currentTarget);
-          setBusy(true);
-          void onSubmit({
-            password: String(form.get("password") ?? ""),
-            name: String(form.get("name") ?? "").trim(),
-          })
-            .catch((error) => setStatus({ text: message(error), error: true }))
-            .finally(() => setBusy(false));
-        }}
-      >
-        <>
-          {!danger && (
-            <label>
-              表示名
-              <input name="name" maxLength={80} autoComplete="off" placeholder="例 このMac" />
-            </label>
-          )}
+          </form>
         </>
-        <label>
-          パスワードまたは復旧キー
-          <input name="password" type="password" autoComplete="current-password" required />
-        </label>
-        <button
-          className={danger ? "passkey-danger" : "passkey-primary"}
-          disabled={busy}
-          data-testid={danger ? "passkey-revoke-submit" : "passkey-register-submit"}
-        >
-          {submit}
-        </button>
-        <Output value={status} />
-      </form>
-    </Modal>
+      )}
+      <Output value={notice} />
+    </dialog>
   );
 }
 
@@ -1378,16 +1368,7 @@ function ManifestForm({
 }
 
 export function PasskeyPanel({ onClose, onRefresh }: { onClose: () => void; onRefresh: () => void }) {
-  return createPortal(
-    <aside id="passkey-panel" className="passkey-panel" aria-label="パスキーの管理">
-      <header>
-        <h2>パスキー</h2>
-        <button type="button" className="quiet" aria-label="パスキー管理を閉じる" onClick={onClose}>×</button>
-      </header>
-      <PasskeySettings onRefresh={onRefresh} />
-    </aside>,
-    document.body,
-  );
+  return createPortal(<PasskeySettings onClose={onClose} onRefresh={onRefresh} />, document.body);
 }
 
 export function Account(props: AccountProps) {
