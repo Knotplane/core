@@ -107,7 +107,9 @@ try {
       ? { executablePath: process.env.KNOTPLANE_E2E_CHROMIUM_EXECUTABLE }
       : {}),
   });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await browser.newContext({ colorScheme: "light", viewport: { width: 1280, height: 900 } });
+  // This suite exercises password setup; the passkey ceremony has a separate browser test.
+  await context.addInitScript(() => Object.defineProperty(window, "PublicKeyCredential", { value: undefined }));
   const page = await context.newPage();
   const pageErrors = [];
   const failedRequests = [];
@@ -127,6 +129,13 @@ try {
     return values.some((value) => String(value).includes(oneTimeToken));
   }, token), false, "the token must not enter browser storage");
   await noHorizontalOverflow(page);
+  const cardColors = () => page.locator("#setup-form").evaluate((card) => {
+    const style = getComputedStyle(card);
+    return [style.backgroundColor, style.color];
+  });
+  assert.deepEqual(await cardColors(), ["rgb(255, 255, 255)", "rgb(23, 23, 23)"]);
+  await page.emulateMedia({ colorScheme: "dark" });
+  assert.deepEqual(await cardColors(), ["rgb(25, 25, 25)", "rgb(250, 250, 250)"]);
 
   const missing = await context.newPage();
   await missing.goto(`${origin}/setup`);
