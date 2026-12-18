@@ -80,6 +80,12 @@ async function runUiFlow(page, token, switchAuthenticator) {
   await launch.click();
   await panel.waitFor();
   assert.equal(await panel.evaluate((dialog) => dialog.matches(":modal")), true, "native dialog must be modal");
+  await page.setViewportSize({ width: 375, height: 748 });
+  assert.equal(await panel.evaluate((dialog) => {
+    const bounds = dialog.getBoundingClientRect();
+    return bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight;
+  }), true, "the management dialog must fit on a phone viewport");
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.keyboard.press("Escape");
   await panel.waitFor({ state: "detached" });
   assert.equal(await launch.evaluate((button) => button === document.activeElement), true, "closing restores the launch focus");
