@@ -256,7 +256,8 @@ async function verifyCallbackFailureLifecycle(page, origin, password) {
   assert.equal(attempts.length, 3, "cancelling while signed out must discard callback credentials");
   await page.locator("#login-password").fill(password);
   await page.getByRole("button", { name: "パスワードでログイン" }).click();
-  await page.locator("#dashboard-view").waitFor({ state: "visible", timeout: 10_000 });
+  await page.waitForURL(origin + "/");
+  await page.getByRole("heading", { name: "プロジェクト", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
 
   succeed = true;
   await page.goto(`${origin}/github-app/callback?state=reauth-state&code=reauth-code`, { waitUntil: "networkidle" });
