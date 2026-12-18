@@ -9,9 +9,9 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright-core";
+import { submitPasskeySetup } from "./project-home-flow.mjs";
 
-if (process.env.KNOTPLANE_E2E !== "1" || !process.env.KNOTPLANE_E2E_CHROMIUM_EXECUTABLE)
-  throw new Error("Set KNOTPLANE_E2E=1 and KNOTPLANE_E2E_CHROMIUM_EXECUTABLE to an installed Chrome/Chromium binary.");
+if (process.env.KNOTPLANE_E2E !== "1") throw new Error("Set KNOTPLANE_E2E=1.");
 const root = new URL("../..", import.meta.url);
 await access(new URL("dist/web/index.html", root));
 
@@ -30,7 +30,7 @@ const temporaryDirectory = await mkdtemp(resolve(tmpdir(), "knotplane-projects-h
 const dataDirectory = resolve(temporaryDirectory, "data");
 const port = await freePort();
 const sitesPort = await freePort();
-const origin = `http://127.0.0.1:${port}`;
+const origin = `http://localhost:${port}`;
 let control;
 let browser;
 let controlErrors = "";
@@ -43,6 +43,8 @@ try {
       DATA_DIR: dataDirectory,
       HOST: "127.0.0.1",
       PORT: String(port),
+      KNOTPLANE_WEBAUTHN_ORIGIN: origin,
+      KNOTPLANE_WEBAUTHN_RP_ID: "localhost",
       KNOTPLANE_SITES_PORT: String(sitesPort),
       KNOTPLANE_SITES_URL: `http://127.0.0.1:${sitesPort}`,
       AGENT_SOCKET: resolve(temporaryDirectory, "missing-agent.sock"),
@@ -65,7 +67,8 @@ try {
   page.on("pageerror", (error) => pageErrors.push(error.message));
 
   const post = (ctx, path, data) => ctx.request.post(`${origin}/api/v1/${path}`, { headers: { origin }, data });
-  assert.equal((await post(context, "setup", { token, password: "disposable browser test password" })).status(), 201);
+  await page.goto(origin + "/setup");
+  await submitPasskeySetup(page, token);
   await page.route(`${origin}/api/v1/state`, (route) => route.fulfill({ status: 503 }), { times: 1 });
   await page.goto(origin);
   await page.getByRole("heading", { name: "プロジェクト", exact: true }).waitFor();

@@ -6,7 +6,7 @@
  * store and browser data are removed in finally.
  */
 import assert from "node:assert/strict";
-import { createProjectFromHome, submitPasswordSetup } from "./project-home-flow.mjs";
+import { createProjectFromHome, submitPasskeySetup } from "./project-home-flow.mjs";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -438,6 +438,8 @@ try {
       ...process.env,
       HOST: "127.0.0.1",
       PORT: String(port),
+      KNOTPLANE_WEBAUTHN_ORIGIN: origin,
+      KNOTPLANE_WEBAUTHN_RP_ID: "localhost",
       DATA_DIR: dataDirectory,
       AGENT_SOCKET: resolve(directory, "agent.sock"),
       KNOTPLANE_SITES_PORT: String(sitesPort),
@@ -450,7 +452,7 @@ try {
     async () => (await fetch(origin + "/api/v1/session")).status === 200,
   );
   const token = (await readFile(resolve(dataDirectory, "setup-token"), "utf8")).trim();
-  const password = "github-app-e2e-" + Math.random().toString(36).slice(2) + "-long";
+
   const executablePath =
     process.env.KNOTPLANE_GITHUB_APP_E2E_EXECUTABLE || process.env.KNOTPLANE_PASSKEY_E2E_EXECUTABLE;
   browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
@@ -479,7 +481,7 @@ try {
     }
   });
   await page.goto(origin, { waitUntil: "networkidle" });
-  await submitPasswordSetup(page, token, password);
+  const password = await submitPasskeySetup(page, token);
   await createProjectFromHome(page, "GitHub App E2E");
   const outputDirectory = process.env.KNOTPLANE_GITHUB_APP_E2E_OUTPUT || resolve(directory, "screenshots");
   await firstRunGitHubChoice(
