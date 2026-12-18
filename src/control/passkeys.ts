@@ -5,7 +5,7 @@ import {
   verifyRegistrationResponse,
 } from "@simplewebauthn/server";
 import { isoUint8Array } from "@simplewebauthn/server/helpers";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Store } from "./store.ts";
 
 const CHALLENGE_TTL_MS = 5 * 60_000;
@@ -131,14 +131,7 @@ export class PasskeyManager {
     if (this.list(userId).length >= MAX_PASSKEYS) throw new PasskeyError("Passkey limit reached");
     const name = this.name(requestedName);
     const existing = this.store.db.prepare("SELECT credential_id, transports_json FROM passkeys WHERE user_id = ?").all(userId) as { credential_id: string; transports_json: string | null }[];
-    const options = await generateRegistrationOptions({
-      rpName: this.config.rpName, rpID: this.config.rpID,
-      userID: isoUint8Array.fromUTF8String(userId), userName: "owner", userDisplayName: "Knotplane owner",
-      timeout: 60_000, attestationType: "none",
-      excludeCredentials: existing.map((key) => ({ id: key.credential_id, transports: parseTransports(key.transports_json) })),
-      authenticatorSelection: { residentKey: "required", userVerification: "required" },
-      supportedAlgorithmIDs: [-7, -257],
-    });
+    const options = await this.createRegistrationOptions(userId, existing);
     this.createChallenge("registration", options.challenge, userId, sessionId, null);
     // Name is intentionally kept only in the request and must be repeated on verify.
     void name;
@@ -149,21 +142,68 @@ export class PasskeyManager {
     const name = this.name(requestedName);
     const challenge = this.consumeChallenge("registration", userId, sessionId, null);
     try {
-      const verification = await verifyRegistrationResponse({
-        response: response as never, expectedChallenge: challenge.challenge,
-        expectedOrigin: this.config.origin, expectedRPID: this.config.rpID,
-        requireUserVerification: true, supportedAlgorithmIDs: [-7, -257],
-      });
-      if (!verification.verified || !verification.registrationInfo) throw new PasskeyError("Passkey registration failed");
-      const info = verification.registrationInfo;
-      const credentialId = info.credential.id;
-      if (!credentialIdPattern.test(credentialId) || info.credential.publicKey.length < 16 || info.credential.publicKey.length > 8192) throw new PasskeyError("Passkey registration failed");
-      this.store.db.prepare("INSERT INTO passkeys(id, user_id, name, credential_id, public_key, counter, transports_json, backup_eligible, backed_up, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)")
-        .run(randomUUID(), userId, name, credentialId, Buffer.from(info.credential.publicKey).toString("base64url"), info.credential.counter, JSON.stringify(info.credential.transports ?? []), info.credentialDeviceType === "multiDevice" ? 1 : 0, info.credentialBackedUp ? 1 : 0, Date.now());
+      const info = await this.verifiedRegistration(challenge.challenge, response);
+      this.insertPasskey(userId, name, info);
     } catch (failure) {
       if (failure instanceof PasskeyError) throw failure;
       throw new PasskeyError("Passkey registration failed");
     }
+  }
+
+  async setupRegistrationOptions(setupToken: string): Promise<AuthenticationOptions> {
+    this.cleanup();
+    // The provisional owner ID is the WebAuthn user handle. It becomes a
+    // database user only after the first credential has been verified.
+    const ownerId = randomUUID();
+    const browserToken = randomBytes(32).toString("base64url");
+    const options = await this.createRegistrationOptions(ownerId, []);
+    this.createChallenge("registration", options.challenge, null, this.setupBinding(setupToken), browserToken, ownerId);
+    return { options: options as unknown as Record<string, unknown>, challengeId: ownerId, browserToken };
+  }
+
+  async verifySetupRegistration(setupToken: string, challengeBinding: string | undefined, response: unknown) {
+    const [ownerId, browserToken] = (challengeBinding ?? "").split(".", 2);
+    if (!ownerId || !browserToken || !/^[0-9a-f-]{36}$/.test(ownerId) || !credentialIdPattern.test(browserToken)) {
+      throw new PasskeyError("Passkey ceremony expired or invalid");
+    }
+    const challenge = this.consumeChallenge("registration", null, this.setupBinding(setupToken), { id: ownerId, token: browserToken });
+    const info = await this.verifiedRegistration(challenge.challenge, response);
+    // The caller saves this within the same transaction as owner creation.
+    return { ownerId, save: () => this.insertPasskey(ownerId, "Passkey", info) };
+  }
+
+  private setupBinding(setupToken: string): string {
+    return `setup:${createHash("sha256").update(setupToken).digest("base64url")}`;
+  }
+
+  private createRegistrationOptions(userId: string, existing: { credential_id: string; transports_json: string | null }[]) {
+    return generateRegistrationOptions({
+      rpName: this.config.rpName, rpID: this.config.rpID,
+      userID: isoUint8Array.fromUTF8String(userId), userName: "owner", userDisplayName: "Knotplane owner",
+      timeout: 60_000, attestationType: "none",
+      excludeCredentials: existing.map((key) => ({ id: key.credential_id, transports: parseTransports(key.transports_json) })),
+      authenticatorSelection: { residentKey: "required", userVerification: "required" },
+      supportedAlgorithmIDs: [-7, -257],
+    });
+  }
+
+  private async verifiedRegistration(challenge: string, response: unknown) {
+    const verification = await verifyRegistrationResponse({
+      response: response as never, expectedChallenge: challenge,
+      expectedOrigin: this.config.origin, expectedRPID: this.config.rpID,
+      requireUserVerification: true, supportedAlgorithmIDs: [-7, -257],
+    });
+    if (!verification.verified || !verification.registrationInfo) throw new PasskeyError("Passkey registration failed");
+    const info = verification.registrationInfo;
+    if (!credentialIdPattern.test(info.credential.id) || info.credential.publicKey.length < 16 || info.credential.publicKey.length > 8192) {
+      throw new PasskeyError("Passkey registration failed");
+    }
+    return info;
+  }
+
+  private insertPasskey(userId: string, name: string, info: NonNullable<Awaited<ReturnType<typeof verifyRegistrationResponse>>["registrationInfo"]>): void {
+    this.store.db.prepare("INSERT INTO passkeys(id, user_id, name, credential_id, public_key, counter, transports_json, backup_eligible, backed_up, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)")
+      .run(randomUUID(), userId, name, info.credential.id, Buffer.from(info.credential.publicKey).toString("base64url"), info.credential.counter, JSON.stringify(info.credential.transports ?? []), info.credentialDeviceType === "multiDevice" ? 1 : 0, info.credentialBackedUp ? 1 : 0, Date.now());
   }
 
   async authenticationOptions(): Promise<AuthenticationOptions> {
@@ -225,7 +265,7 @@ export class PasskeyManager {
     this.cleanup();
     let row: Challenge | undefined;
     if (browser) {
-      row = this.store.db.prepare("SELECT id, purpose, user_id, session_id, browser_token, challenge FROM passkey_challenges WHERE id = ? AND purpose = 'authentication' AND expires_at > ?").get(browser.id, Date.now()) as Challenge | undefined;
+      row = this.store.db.prepare("SELECT id, purpose, user_id, session_id, browser_token, challenge FROM passkey_challenges WHERE id = ? AND purpose = ? AND expires_at > ?").get(browser.id, purpose, Date.now()) as Challenge | undefined;
       const expected = row?.browser_token;
       if (!expected || expected.length !== browser.token.length || !timingSafeEqual(Buffer.from(expected), Buffer.from(browser.token))) row = undefined;
     } else row = this.store.db.prepare("SELECT id, purpose, user_id, session_id, browser_token, challenge FROM passkey_challenges WHERE purpose = ? AND user_id IS ? AND session_id IS ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1").get(purpose, userId, sessionId, Date.now()) as Challenge | undefined;

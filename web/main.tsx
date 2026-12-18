@@ -26,7 +26,8 @@ import "../public/platform.css";
 import "../public/passkey.css";
 import "../public/github-app.css";
 import "./auth.css";
-import { GitHubReturn, PasskeyLogin } from "./Account";
+import "./passkey-setup.css";
+import { createPasskey, GitHubReturn, newRecoveryKey, PasskeyLogin, passkeysSupported } from "./Account";
 import { ApiError, api, setAuthenticationFailureHandler } from "./api";
 import { Dashboard } from "./Dashboard";
 import { ProjectsHome } from "./ProjectsHome";
@@ -36,6 +37,7 @@ type Session = {
   authenticated: boolean;
   passkeysAvailable: boolean;
   adminDomainEnabled?: boolean;
+  passkeySetupOrigin?: string;
 };
 
 type SetupCompletion = { adminDomain?: string } | null;
@@ -170,6 +172,12 @@ function SetupPage() {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [hasLinkedToken, setHasLinkedToken] = useState(() => linkedSetupToken !== null);
+  const [preferPassword, setPreferPassword] = useState(false);
+  const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
+  const [copyStatus, setCopyStatus] = useState("");
+  const passkeyAvailable = session.passkeySetupOrigin === window.location.origin && passkeysSupported();
+  const setupWithPasskey = passkeyAvailable && !preferPassword;
+
 
   useEffect(() => () => {
     // StrictMode runs an effect cleanup while the same route is still active.
@@ -189,13 +197,8 @@ function SetupPage() {
       <Header />
       <main>
         <section id="setup-view" className="auth-view">
-          <p className="kicker">WELCOME TO KNOTPLANE</p>
-          <h1>
-            最初のデプロイを
-            <br />
-            始めよう。
-          </h1>
-          <p>このマシンでサービス、データ、環境を安全に管理します。</p>
+          <h1>Knotplane の初期設定</h1>
+          <p>最初の管理者アカウントを作成します。</p>
           <form
             id="setup-form"
             className="auth-card"
@@ -209,6 +212,15 @@ function SetupPage() {
                 setMessage("セットアップトークンを入力してください。");
                 return;
               }
+              if (setupWithPasskey && !recoveryKey) {
+                setRecoveryKey(newRecoveryKey());
+                setMessage("");
+                return;
+              }
+              if (setupWithPasskey && form.get("recoveryKeySaved") !== "on") {
+                setMessage("復旧キーを保存してから続けてください。");
+                return;
+              }
               if (adminDomain && !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(adminDomain)) {
                 setMessage("独自ドメインは control.example.com の形式で入力してください。");
                 return;
@@ -216,9 +228,16 @@ function SetupPage() {
               setBusy(true);
               setMessage("");
               try {
-                await api("setup", {
-                  body: { token, password: form.get("password"), ...(adminDomain ? { adminDomain } : {}) },
-                });
+                if (setupWithPasskey) {
+                  const options = await api("setup/passkey/options", { body: { token } });
+                  const response = await createPasskey(options);
+                  await api("setup/passkey/verify", { body: { token, response, recoveryKey } });
+                  setRecoveryKey(null);
+                } else {
+                  await api("setup", {
+                    body: { token, password: form.get("password"), ...(adminDomain ? { adminDomain } : {}) },
+                  });
+                }
                 clearLinkedSetupToken();
                 await setupCompleted(adminDomain ? { adminDomain } : {});
               } catch (error) {
@@ -243,33 +262,76 @@ function SetupPage() {
                 <input name="token" type="password" autoComplete="one-time-code" required />
               </label>
             )}
-            <label>
-              管理者パスワード
-              <input
-                name="password"
-                type="password"
-                minLength={12}
-                autoComplete="new-password"
-                required
-              />
-            </label>
-            {session.adminDomainEnabled ? (
-              <label>
-                管理画面の独自ドメイン <span className="optional-field">任意</span>
-                <input
-                  name="adminDomain"
-                  type="text"
-                  inputMode="url"
-                  autoComplete="url"
-                  placeholder="control.example.com"
-                  aria-describedby="admin-domain-help"
-                />
-                <small id="admin-domain-help">このサーバーのIPへDNSを向けてから入力してください。証明書が使える状態になるまで少し時間がかかる場合があります。</small>
-              </label>
-            ) : null}
+            {setupWithPasskey ? (
+              <div className="setup-passkey-fields">
+                {recoveryKey ? (
+                  <>
+                    <p>パスキーが使えなくなったときは、ログイン画面にこの復旧キーを入力します。パスワードマネージャーなど安全な場所に保存してください。</p>
+                    <div className="setup-recovery-key">
+                      <code data-testid="setup-recovery-key">{recoveryKey}</code>
+                      <button className="button" type="button" disabled={busy} onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(recoveryKey);
+                          setCopyStatus("コピーしました。");
+                        } catch {
+                          setCopyStatus("復旧キーを選択してコピーしてください。");
+                        }
+                      }}>コピー</button>
+                    </div>
+                    <span className="setup-copy-status" aria-live="polite">{copyStatus}</span>
+                    <label className="setup-recovery-confirm">
+                      <input name="recoveryKeySaved" type="checkbox" disabled={busy} required />
+                      復旧キーを保存した
+                    </label>
+                  </>
+                ) : (
+                  <p>指紋や顔認証など、端末のロック解除でログインできます。</p>
+                )}
+                {session.adminDomainEnabled ? (
+                  <small>管理画面に独自ドメインを使う場合は、パスワードで設定してから、独自ドメインでパスキーを登録してください。</small>
+                ) : null}
+              </div>
+            ) : (
+              <>
+                <label>
+                  管理者パスワード
+                  <input
+                    name="password"
+                    type="password"
+                    minLength={12}
+                    autoComplete="new-password"
+                    required
+                  />
+                </label>
+                {session.adminDomainEnabled ? (
+                  <label>
+                    管理画面の独自ドメイン <span className="optional-field">任意</span>
+                    <input
+                      name="adminDomain"
+                      type="text"
+                      inputMode="url"
+                      autoComplete="url"
+                      placeholder="control.example.com"
+                      aria-describedby="admin-domain-help"
+                    />
+                    <small id="admin-domain-help">このサーバーのIPへDNSを向けてから入力してください。証明書が使える状態になるまで少し時間がかかる場合があります。</small>
+                  </label>
+                ) : null}
+              </>
+            )}
             <button className="button primary" disabled={busy}>
-              {busy ? "設定中…" : "はじめる"}
+              {busy ? "設定中…" : setupWithPasskey ? recoveryKey ? "パスキーを登録" : "パスキーで設定" : "管理者アカウントを作成"}
             </button>
+            {passkeyAvailable ? (
+              <button className="button setup-mode-toggle" type="button" disabled={busy} onClick={() => {
+                setPreferPassword(!preferPassword);
+                setRecoveryKey(null);
+                setCopyStatus("");
+                setMessage("");
+              }}>
+                {setupWithPasskey ? "代わりにパスワードで設定" : "代わりにパスキーで設定"}
+              </button>
+            ) : null}
             <output aria-live="polite">{message}</output>
           </form>
         </section>
@@ -293,7 +355,7 @@ function LoginPanel() {
         <section id="login-view" className="auth-view">
           <p className="kicker">KNOTPLANE CONTROL</p>
           <h1>Knotplane にログイン</h1>
-          <p>パスキーまたはパスワードで、安全にControlを開きます。</p>
+          <p>パスキー、パスワード、または復旧キーでログインできます。</p>
           <form
             id="login-form"
             className="auth-card"
@@ -316,7 +378,7 @@ function LoginPanel() {
             <h2>ログイン</h2>
             {session.passkeysAvailable ? <PasskeyLogin onSuccess={() => void refresh()} /> : null}
             <label>
-              パスワード
+              パスワードまたは復旧キー
               <input
                 id="login-password"
                 name="password"
