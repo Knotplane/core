@@ -1516,25 +1516,58 @@ function ServiceConsole({ service }: { service: Service }) {
   );
 }
 
+type DeploymentLog = {
+  operationId: string;
+  revisionId: string;
+  stage: "pre-deploy" | "startup";
+  attempt: number;
+  createdAt: number;
+  logs: string;
+};
+
 function Logs({ service }: { service: Service }) {
-  const [value, setValue] = useState("読み込み中…");
+  const [result, setResult] = useState<{ id: string; value: string }>();
+  const [history, setHistory] = useState<{ id: string; items: DeploymentLog[]; error?: string }>();
+  const [reload, setReload] = useState(0);
   useEffect(() => {
     let active = true;
     void api<{ logs?: string }>(`/services/${service.id}/logs?tail=100`)
       .then((result) => {
-        if (active) setValue(result.logs || "ログはありません。");
+        if (active) setResult({ id: service.id, value: result.logs || "ログはありません。" });
       })
       .catch((error) => {
-        if (active) setValue(message(error));
+        if (active) setResult({ id: service.id, value: message(error) });
+      });
+    void api<{ diagnostics: DeploymentLog[] }>(`/services/${service.id}/deploy-diagnostics`)
+      .then(({ diagnostics }) => {
+        if (active) setHistory({ id: service.id, items: diagnostics });
+      })
+      .catch((error) => {
+        if (active) setHistory({ id: service.id, items: [], error: message(error) });
       });
     return () => {
       active = false;
     };
-  }, [service.id]);
+  }, [service.id, service.state, reload]);
+  const currentHistory = history?.id === service.id ? history : undefined;
   return (
     <div className="inspector-tab">
-      <p className="kicker">SERVICE LOGS</p>
-      <pre id="logs">{value}</pre>
+      <button type="button" className="button soft" onClick={() => setReload((value) => value + 1)}>ログを更新</button>
+      <section aria-label="デプロイ失敗ログ">
+        <p className="kicker">デプロイ失敗ログ</p>
+        {!currentHistory ? <p>読み込み中…</p> : currentHistory.error ? <p role="alert">{currentHistory.error}</p> :
+          !currentHistory.items.length ? <p>保存された失敗ログはありません。</p> :
+          currentHistory.items.map((item, index) => (
+            <details key={`${item.operationId}:${item.attempt}`} open={index === 0 || undefined}>
+              <summary>
+                {item.stage === "pre-deploy" ? "事前処理" : "起動"}失敗 · {item.revisionId.slice(0, 8)} · 試行 {item.attempt} · {new Date(item.createdAt).toLocaleString()}
+              </summary>
+              <pre>{item.logs}</pre>
+            </details>
+          ))}
+      </section>
+      <p className="kicker">サービスログ（最新）</p>
+      <pre id="logs">{result?.id === service.id ? result.value : "読み込み中…"}</pre>
     </div>
   );
 }

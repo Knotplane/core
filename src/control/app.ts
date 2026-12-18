@@ -1342,6 +1342,14 @@ export function createApp(dependencies: AppDependencies): Hono {
       );
     }
   });
+  app.get("/api/v1/services/:id/deploy-diagnostics", (context) => {
+    const serviceId = context.req.param("id");
+    const denied = requireServiceScope(context.req.raw, store, "viewer", serviceId);
+    if (denied) return denied;
+    if (!store.logScopeFor(serviceId)) return error("Service not found", 404);
+    context.header("Cache-Control", "no-store");
+    return context.json({ diagnostics: store.recentDeploymentDiagnostics(serviceId) });
+  });
   app.get("/api/v1/services/:id/logs", (context) => {
     const denied = requireServiceScope(context.req.raw, store, "viewer", context.req.param("id"));
     if (denied) return denied;
@@ -1468,6 +1476,16 @@ export function createApp(dependencies: AppDependencies): Hono {
         404,
       );
     }
+  });
+  app.get("/api/v1/operations/:id/diagnostics", (context) => {
+    const denied = requireAuth(context.req.raw, store);
+    if (denied) return denied;
+    const operation = store.getOperation(context.req.param("id"));
+    if (!operation) return error("Operation not found", 404);
+    const scopeDenied = requireServiceScope(context.req.raw, store, "viewer", operation.serviceId);
+    if (scopeDenied) return scopeDenied;
+    context.header("Cache-Control", "no-store");
+    return context.json({ diagnostics: store.deploymentDiagnostics(operation.id) });
   });
   app.get("/api/v1/operations/:id", (context) => {
     const denied = requireAuth(context.req.raw, store);

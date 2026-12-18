@@ -1,3 +1,4 @@
+import { DeployFailure } from "../shared/deploy-diagnostics.ts";
 import type { AgentClient } from "./agent-client.ts";
 import type { Store } from "./store.ts";
 import { collectRpcUsage } from "./rpc-runtime.ts";
@@ -139,6 +140,13 @@ export class Reconciler {
         }
         this.store.completeOperation(operation, result);
       } catch (error) {
+        if (error instanceof DeployFailure) {
+          try {
+            this.store.recordDeploymentDiagnostic(operation, error.diagnostic);
+          } catch {
+            // A failed diagnostic write must not prevent failure bookkeeping.
+          }
+        }
         this.store.failOperation(
           operation,
           this.store.redactSecretsForService(
