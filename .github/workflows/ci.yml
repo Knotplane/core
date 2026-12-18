@@ -53,3 +53,18 @@ jobs:
         run: npm run build:web
       - name: Test
         run: npm test
+      - name: Verify initial setup in a browser
+        env:
+          KNOTPLANE_E2E: "1"
+          KNOTPLANE_E2E_SETUP_LINK: "1"
+        run: |
+          export KNOTPLANE_E2E_HELPER_DIR="$(mktemp -d)"
+          trap 'rm -rf "$KNOTPLANE_E2E_HELPER_DIR"' EXIT
+          mkdir "$KNOTPLANE_E2E_HELPER_DIR/node_modules"
+          ln -s "$PWD/node_modules/playwright-core" "$KNOTPLANE_E2E_HELPER_DIR/node_modules/playwright"
+          if command -v google-chrome >/dev/null; then
+            export KNOTPLANE_E2E_CHROMIUM_EXECUTABLE="$(command -v google-chrome)"
+          else
+            ./node_modules/.bin/playwright-core install --with-deps chromium
+          fi
+          node test/e2e/setup-link.mjs
