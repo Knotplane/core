@@ -27,7 +27,7 @@ import "../public/passkey.css";
 import "../public/github-app.css";
 import "./auth.css";
 import { GitHubReturn, PasskeyLogin } from "./Account";
-import { api, setAuthenticationFailureHandler } from "./api";
+import { ApiError, api, setAuthenticationFailureHandler } from "./api";
 import { Dashboard } from "./Dashboard";
 
 type Session = {
@@ -165,7 +165,7 @@ function SetupPage() {
   const { session, setupCompleted } = useSession();
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
-  const [hasLinkedToken] = useState(() => linkedSetupToken !== null);
+  const [hasLinkedToken, setHasLinkedToken] = useState(() => linkedSetupToken !== null);
 
   useEffect(() => () => {
     // StrictMode runs an effect cleanup while the same route is still active.
@@ -199,8 +199,7 @@ function SetupPage() {
             onSubmit={async (event) => {
               event.preventDefault();
               const form = new FormData(event.currentTarget);
-              const manualToken = String(form.get("token") ?? "").trim();
-              const token = manualToken || linkedSetupToken;
+              const token = hasLinkedToken ? linkedSetupToken : String(form.get("token") ?? "").trim();
               const adminDomain = String(form.get("adminDomain") ?? "").trim().toLowerCase();
               if (!token) {
                 setMessage("セットアップトークンを入力してください。");
@@ -219,24 +218,27 @@ function SetupPage() {
                 clearLinkedSetupToken();
                 await setupCompleted(adminDomain ? { adminDomain } : {});
               } catch (error) {
-                setMessage(error instanceof Error ? error.message : "セットアップに失敗しました");
+                if (hasLinkedToken && error instanceof ApiError && error.status === 401) {
+                  clearLinkedSetupToken();
+                  setHasLinkedToken(false);
+                  setMessage("インストールURLのトークンは無効です。セットアップトークンを入力してください。");
+                } else {
+                  setMessage(error instanceof Error ? error.message : "セットアップに失敗しました");
+                }
               } finally {
                 setBusy(false);
               }
             }}
           >
             <h2>管理者を登録</h2>
-            <label>
-              セットアップトークン
-              <input
-                name="token"
-                type="password"
-                autoComplete="one-time-code"
-                required={!hasLinkedToken}
-                aria-describedby={hasLinkedToken ? "setup-link-token-help" : undefined}
-              />
-            </label>
-            {hasLinkedToken ? <p id="setup-link-token-help" className="setup-link-token-help">インストールURLのトークンを受け取りました。入力は不要です。</p> : null}
+            {hasLinkedToken ? (
+              <p className="setup-link-token-help">インストールURLのトークンを受け取りました。</p>
+            ) : (
+              <label>
+                セットアップトークン
+                <input name="token" type="password" autoComplete="one-time-code" required />
+              </label>
+            )}
             <label>
               管理者パスワード
               <input

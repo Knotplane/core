@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Browser proof for a first-run setup link. It starts a disposable loopback
- * Control with its own data directory and a Vite UI proxy. No Docker socket,
+ * Control with its own data directory and the built UI. No Docker socket,
  * production Control, or remote address is used.
  *
  * KNOTPLANE_E2E=1 KNOTPLANE_E2E_SETUP_LINK=1 \
@@ -120,7 +120,7 @@ try {
     throw new Error(`Setup form did not render: status=${setupResponse?.status()} url=${page.url()} body=${(await page.locator("body").innerText()).slice(0, 500)} errors=${pageErrors.join(" | ")} failed=${failedRequests.join(" | ")} cause=${error instanceof Error ? error.message : String(error)}`);
   }
   assert.equal(page.url(), `${origin}/setup`, "the token fragment must be removed before the setup form is used");
-  assert.equal(await page.locator('[name="token"]').inputValue(), "", "a linked token must not be rendered into an input");
+  assert.equal(await page.locator('[name="token"]').count(), 0, "a linked token must not render a token input");
   assert.equal((await page.locator("body").textContent()).includes(token), false, "a linked token must not be rendered into the page");
   assert.equal(await page.evaluate((oneTimeToken) => {
     const values = [...Object.values({ ...localStorage }), ...Object.values({ ...sessionStorage })];
@@ -131,20 +131,31 @@ try {
   const missing = await context.newPage();
   await missing.goto(`${origin}/setup`);
   await missing.locator("#setup-form").waitFor({ state: "visible" });
+  const manualInput = missing.getByLabel("セットアップトークン");
+  assert.ok(await manualInput.isVisible(), "setup without a link must allow manual entry");
+  assert.equal(await manualInput.getAttribute("required"), "");
   await missing.locator('[name="password"]').fill("a safely long local password");
   await missing.locator("#setup-form").evaluate((form) => { form.noValidate = true; });
   await missing.locator("#setup-form button").click();
   assert.equal(await missing.locator("#setup-form output").textContent(), "セットアップトークンを入力してください。");
 
-  await page.locator('[name="token"]').fill("invalid-token");
-  await page.locator('[name="password"]').fill("a safely long local password");
-  await page.locator("#setup-form button").click();
-  await page.locator("#setup-form output").getByText("Invalid setup token").waitFor({ state: "visible" });
-  await page.locator('[name="token"]').fill("");
+  const rejected = await context.newPage();
+  const invalidToken = (token[0] === "A" ? "B" : "A") + token.slice(1);
+  await rejected.goto(`${origin}/setup#token=${invalidToken}`);
+  await rejected.locator("#setup-form").waitFor({ state: "visible" });
+  assert.equal(await rejected.locator('[name="token"]').count(), 0);
+  await rejected.locator('[name="password"]').fill("a safely long local password");
+  await rejected.locator("#setup-form button").click();
+  await rejected.locator("#setup-form output").getByText("インストールURLのトークンは無効です。セットアップトークンを入力してください。").waitFor({ state: "visible" });
+  await rejected.getByLabel("セットアップトークン").waitFor({ state: "visible" });
+  assert.equal(await rejected.getByLabel("セットアップトークン").inputValue(), "");
+  await rejected.close();
+
   await page.locator('[name="password"]').fill("short");
   await page.locator("#setup-form").evaluate((form) => { form.noValidate = true; });
   await page.locator("#setup-form button").click();
   await page.locator("#setup-form output").getByText("Password must be between 12 and 1024 characters").waitFor({ state: "visible" });
+  assert.equal(await page.locator('[name="token"]').count(), 0, "a password error must not reveal a token input");
   await page.locator('[name="password"]').fill("a safely long local password");
   await page.locator("#setup-form button").click();
   await page.waitForURL(`${origin}/canvas`);
