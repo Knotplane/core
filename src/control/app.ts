@@ -594,6 +594,7 @@ export function createApp(dependencies: AppDependencies): Hono {
       agentOnline: await agent.healthy(),
       localHttpsPort: Number.parseInt(process.env.KNOTPLANE_HTTPS_PORT ?? "8443", 10),
       sitesUrl: process.env.KNOTPLANE_SITES_URL ?? "http://sites.localhost:4311",
+      projectCreationAllowed: principal.owner,
       projects: principal.owner
         ? state.projects
         : state.projects.filter((project) => visibleProjects.has(project.id)),

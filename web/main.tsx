@@ -29,6 +29,7 @@ import "./auth.css";
 import { GitHubReturn, PasskeyLogin } from "./Account";
 import { ApiError, api, setAuthenticationFailureHandler } from "./api";
 import { Dashboard } from "./Dashboard";
+import { ProjectsHome } from "./ProjectsHome";
 
 type Session = {
   initialized: boolean;
@@ -48,6 +49,9 @@ type SessionContextValue = {
 };
 
 const SessionContext = createContext<SessionContextValue | null>(null);
+const projectSearch = (search: Record<string, unknown>): { project?: string } => ({
+  project: typeof search.project === "string" && search.project.length <= 128 ? search.project || undefined : undefined,
+});
 const platformTabs = new Set(["overview", "observability", "team", "routes", "config", "media", "events", "ai", "data", "automation", "runtime", "recovery", "scale"]);
 
 // A setup URL may carry the initial one-time token in its fragment. Browsers
@@ -332,11 +336,6 @@ function LoginPanel() {
   );
 }
 
-function LandingPage() {
-  const { session } = useSession();
-  return <Navigate to={!session.initialized ? "/setup" : session.authenticated ? "/canvas" : "/login"} replace />;
-}
-
 function CallbackPage() {
   const { session } = useSession();
   const navigate = useNavigate();
@@ -360,12 +359,11 @@ function CallbackPage() {
 function AuthenticatedLayout() {
   const { session, afterSetup, clearAfterSetup, refresh } = useSession();
   const navigate = useNavigate();
-  const platformMatch = useMatch({
-    from: "/authenticated/platform/$tab",
-    shouldThrow: false,
-    select: (match) => match.params.tab,
-  });
-  const platformTab = platformMatch && platformTabs.has(platformMatch) ? platformMatch : null;
+  const homeMatch = useMatch({ from: "/authenticated/", shouldThrow: false });
+  const canvasMatch = useMatch({ from: "/authenticated/canvas", shouldThrow: false });
+  const platformMatch = useMatch({ from: "/authenticated/platform/$tab", shouldThrow: false });
+  const platformTab = platformMatch?.params.tab ?? null;
+  const project = canvasMatch?.search.project ?? platformMatch?.search.project;
 
   const logout = useCallback(async () => {
     await api("logout", { method: "POST", body: {} });
@@ -377,15 +375,27 @@ function AuthenticatedLayout() {
   const navigatePlatform = useCallback(
     (tab: string | null) => {
       if (tab && platformTabs.has(tab)) {
-        void navigate({ to: "/platform/$tab", params: { tab } });
+        void navigate({ to: "/platform/$tab", params: { tab }, search: { project } });
       } else {
-        void navigate({ to: "/canvas" });
+        void navigate({ to: "/canvas", search: { project } });
       }
     },
-    [navigate],
+    [navigate, project],
+  );
+  const navigateProject = useCallback(
+    (id: string) => {
+      if (platformTab) {
+        void navigate({ to: "/platform/$tab", params: { tab: platformTab }, search: { project: id } });
+      } else {
+        void navigate({ to: "/canvas", search: { project: id } });
+      }
+    },
+    [navigate, platformTab],
   );
 
+  if (!session.initialized) return <Navigate to="/setup" replace />;
   if (!session.authenticated) return <Navigate to="/login" replace />;
+  if (homeMatch) return <ProjectsHome onLogout={logout} afterSetup={afterSetup} clearAfterSetup={clearAfterSetup} />;
 
   return (
     <>
@@ -394,6 +404,8 @@ function AuthenticatedLayout() {
         onLogout={logout}
         platformTab={platformTab}
         navigatePlatform={navigatePlatform}
+        requestedProject={project}
+        navigateProject={navigateProject}
       />
       <Outlet />
     </>
@@ -413,7 +425,6 @@ function NotFoundPage() {
 }
 
 const rootRoute = createRootRoute({ component: RootLayout, notFoundComponent: NotFoundPage });
-const landingRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", component: LandingPage });
 const setupRoute = createRoute({ getParentRoute: () => rootRoute, path: "/setup", component: SetupPage });
 const loginRoute = createRoute({ getParentRoute: () => rootRoute, path: "/login", component: LoginPanel });
 const githubCallbackRoute = createRoute({
@@ -431,21 +442,22 @@ const authenticatedRoute = createRoute({
   id: "authenticated",
   component: AuthenticatedLayout,
 });
-const canvasRoute = createRoute({ getParentRoute: () => authenticatedRoute, path: "/canvas" });
+const homeRoute = createRoute({ getParentRoute: () => authenticatedRoute, path: "/" });
+const canvasRoute = createRoute({ getParentRoute: () => authenticatedRoute, path: "/canvas", validateSearch: projectSearch });
 const platformRoute = createRoute({
   getParentRoute: () => authenticatedRoute,
   path: "/platform/$tab",
+  validateSearch: projectSearch,
   beforeLoad: ({ params }) => {
     if (!platformTabs.has(params.tab)) throw redirect({ to: "/canvas" });
   },
 });
 const routeTree = rootRoute.addChildren([
-  landingRoute,
   setupRoute,
   loginRoute,
   githubCallbackRoute,
   githubInstalledRoute,
-  authenticatedRoute.addChildren([canvasRoute, platformRoute]),
+  authenticatedRoute.addChildren([homeRoute, canvasRoute, platformRoute]),
 ]);
 const router = createRouter({ routeTree, defaultPreload: "intent" });
 

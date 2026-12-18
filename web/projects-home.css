@@ -1,0 +1,46 @@
+.projects-home { min-height:100vh; color:var(--kp-fg); background:var(--kp-base); }
+.projects-shell { width:min(1136px, 100% - 64px); margin-inline:auto; }
+.projects-header { border-bottom:1px solid var(--kp-line); }
+.projects-header-inner,.projects-nav { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+.projects-header-inner { min-height:58px; }
+.projects-nav a,.projects-nav button { color:var(--kp-secondary); font-size:13px; padding:8px 10px; text-decoration:none; border-radius:6px; }
+.projects-nav a:hover,.projects-nav button:hover { color:var(--kp-fg); background:var(--kp-panel); }
+.projects-main { padding-block:48px 72px; }
+.projects-intro h1 { margin:6px 0 10px; font-size:clamp(28px, 4vw, 36px); font-weight:720; letter-spacing:-.04em; }
+.projects-intro > p:last-child,.projects-empty p,.projects-dialog p { color:var(--kp-secondary); line-height:1.65; font-size:14px; margin:0; }
+.projects-tools { display:flex; justify-content:space-between; gap:12px; margin-block:30px 16px; }
+.projects-search { display:block; position:relative; flex:1; }
+.projects-search input { padding-inline-start:39px; height:40px; }
+.projects-search svg,.project-card-icon svg { width:17px; height:17px; stroke:currentColor; stroke-width:1.5; fill:none; stroke-linecap:round; }
+.projects-search svg { color:var(--kp-muted); position:absolute; inset:11px auto auto 12px; pointer-events:none; }
+.projects-add { min-height:40px; font-size:13px; margin-inline-start:auto; white-space:nowrap; }
+.projects-add span { margin-inline-end:3px; font-size:15px; }
+.projects-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; list-style:none; padding:0; margin:0; }
+.project-card { display:grid; align-items:center; grid-template-columns:36px minmax(0,1fr) auto; gap:12px; min-height:112px; padding:18px; border-radius:9px; border:1px solid var(--kp-line); background:var(--kp-panel); color:inherit; text-decoration:none; }
+.project-card:hover { border-color:var(--kp-secondary); background:var(--kp-raised); }
+.projects-home a:focus-visible { outline:2px solid var(--kp-info); outline-offset:3px; }
+.project-card-icon { border:1px solid var(--kp-line); border-radius:7px; display:grid; place-items:center; width:36px; height:36px; color:var(--kp-secondary); }
+.project-card strong { min-width:0; overflow-wrap:anywhere; font-size:15px; font-weight:670; }
+.project-card-arrow,.project-card-meta { color:var(--kp-secondary); font-size:13px; }
+.project-card-meta { grid-column:1/-1; font-size:12px; }
+.project-card-meta span { margin-inline:5px; }
+.projects-empty { margin:0; border:1px dashed var(--kp-line); border-radius:9px; color:var(--kp-secondary); text-align:center; padding:48px 20px; font-size:14px; }
+.projects-empty h2 { color:var(--kp-fg); font-size:17px; margin:0 0 8px; }
+.projects-empty button { margin-top:14px; }
+.projects-notice { display:flex; justify-content:space-between; align-items:center; gap:10px; margin:0 0 20px; padding:10px 14px; color:var(--kp-info); font-size:13px; background:var(--kp-panel); border:1px solid var(--kp-line); border-radius:8px; overflow-wrap:anywhere; }
+.projects-dialog { width:min(460px,100% - 32px); max-height:calc(100% - 32px); padding:24px; background:var(--kp-panel); color:var(--kp-fg); border:1px solid var(--kp-line); border-radius:10px; }
+.projects-dialog::backdrop { background:rgba(0,0,0,.66); }
+.projects-dialog h2 { margin:0 0 6px; font-size:21px; }
+.projects-dialog form { display:grid; gap:12px; margin-top:18px; }
+.projects-dialog-actions { display:flex; gap:8px; justify-content:flex-end; }
+.projects-dialog p[role="alert"] { color:var(--kp-bad); }
+.projects-dialog button:disabled { opacity:.55; cursor:wait; }
+.projects-sr { position:absolute; clip-path:inset(50%); overflow:hidden; white-space:nowrap; width:1px; height:1px; }
+@media (max-width:850px) { .projects-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media (max-width:550px) {
+  .projects-shell { width:calc(100% - 32px); }
+  .projects-main { padding-block:32px 48px; }
+  .projects-grid { grid-template-columns:1fr; }
+  .projects-tools { gap:8px; margin-top:22px; }
+  .projects-nav { gap:0; }
+}

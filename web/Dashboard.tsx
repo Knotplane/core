@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Link } from "@tanstack/react-router";
 import { api } from "./api";
 import { Account } from "./Account";
 import { ActivityPanel, ActivityReopenButton, useActivityOpen, useAlertCenter } from "./Activity";
@@ -23,6 +24,8 @@ export type DashboardProps = {
   afterSetup: { adminDomain?: string } | null;
   platformTab: string | null;
   navigatePlatform: (tab: string | null) => void;
+  requestedProject?: string;
+  navigateProject: (id: string) => void;
   children?: ReactNode;
 };
 type ModalName =
@@ -530,9 +533,9 @@ function BindingForm({
   );
 }
 
-export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform, children }: DashboardProps) {
+export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform, requestedProject, navigateProject, children }: DashboardProps) {
   const [data, setData] = useState<DashboardRecord>({});
-  const [projectId, setProjectId] = useState<string | null>(null);
+  const [loadedState, setLoadedState] = useState(false);
   const [environmentId, setEnvironmentId] = useState<string | null>(null);
   const [selected, setSelected] = useState<DashboardRecord | null>(null);
   const [editingService, setEditingService] = useState<DashboardRecord | undefined>();
@@ -578,6 +581,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
       const next = record(await api("/state"));
       if (coordinator.canCommit(token)) {
         setData(next);
+        setLoadedState(true);
         setSyncError("");
       }
     } catch (error) {
@@ -604,7 +608,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
   }, [notice]);
 
   const projects = list<DashboardRecord>(data.projects);
-  const project = find(projects, projectId) ?? projects[0] ?? null;
+  const project = requestedProject ? find(projects, requestedProject) : projects[0] ?? null;
   const environments = useMemo(
     () =>
       list<DashboardRecord>(data.environments).filter(
@@ -640,9 +644,6 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
     syncError,
     onSelect: selectItem,
   });
-  useEffect(() => {
-    if (project?.id !== projectId) setProjectId(project?.id ? text(project.id) : null);
-  }, [project?.id, projectId]);
   useEffect(() => {
     if (environment?.id !== environmentId) setEnvironmentId(environment?.id ? text(environment.id) : null);
   }, [environment?.id, environmentId]);
@@ -681,6 +682,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
     setModal("service");
   };
   useEffect(() => {
+    if (requestedProject && !project) return;
     const keydown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -704,7 +706,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
     };
     document.addEventListener("keydown", keydown);
     return () => document.removeEventListener("keydown", keydown);
-  }, [activity, closeModal, connectFrom, create, modal, toast]);
+  }, [activity, closeModal, connectFrom, create, modal, project, requestedProject, toast]);
   const choose = (id: string | null) => {
     const item = [...services, ...resources].find((candidate) => candidate.id === id) ?? null;
     if (connectFrom && item && item.id !== connectFrom.id) {
@@ -732,13 +734,30 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
       return next;
     });
 
+  if (requestedProject && !project) {
+    return (
+      <main className="projects-shell projects-main">
+        <div className="projects-empty">
+          {!loadedState && !syncError ? <p role="status">プロジェクトを読み込み中…</p> : (
+            <>
+              <h1>{!loadedState ? "プロジェクトを読み込めませんでした" : "プロジェクトを開けません"}</h1>
+              <p>{!loadedState ? "接続を確認して、もう一度試してください。" : "存在しないか、アクセスできないプロジェクトです。"}</p>
+              {!loadedState ? <button className="button" type="button" onClick={() => void refresh()}>再試行</button> : null}
+            </>
+          )}
+          <p><Link to="/">プロジェクト一覧へ戻る</Link></p>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <section id="dashboard-view" className={`dashboard${activity.notice ? " has-notice" : ""}`}>
       {activity.banner}
       <aside className="app-rail" aria-label="Knotplane navigation">
-        <a className="rail-brand" href="/" aria-label="Knotplane home">
+        <Link className="rail-brand" to="/" aria-label="Knotplane home">
           <Brand />
-        </a>
+        </Link>
         <div className="rail-actions">
           <button
             type="button"
@@ -798,15 +817,15 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
       <main className="workspace">
         <header className="workspace-head">
           <div className="workspace-identity">
-            <a className="rail-brand" href="/" aria-label="Knotplane home">
+            <Link className="rail-brand" to="/" aria-label="Knotplane home">
               <Brand />
-            </a>
+            </Link>
             <div className="project-picker">
               <select
                 aria-label="プロジェクト"
                 value={project?.id ? text(project.id) : ""}
                 onChange={(event) => {
-                  setProjectId(event.target.value);
+                  navigateProject(event.target.value);
                   setEnvironmentId(null);
                 }}
                 disabled={!projects.length}
@@ -1175,7 +1194,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
                 );
                 closeModal();
                 await refresh();
-                setProjectId(text(created.id));
+                navigateProject(text(created.id));
                 setEnvironmentId(null);
                 toast("プロジェクトを作成しました");
               }}
