@@ -37,7 +37,10 @@ body:has(#setup-view, #login-view) {
 body:has(#setup-view, #login-view) .topbar {
   background: var(--auth-panel);
   border-color: var(--auth-line);
+  box-sizing: border-box;
   color: var(--auth-text);
+  display: flex;
+  height: 56px;
 }
 
 body:has(#setup-view, #login-view) .topbar .brand {
@@ -139,7 +142,7 @@ body:has(#setup-view, #login-view) .topbar .brand {
 }
 
 #setup-view .auth-card .button.primary,
-#login-view .auth-card .button.primary {
+#login-view #login-form .button.primary {
   background: var(--auth-action);
   border: 1px solid var(--auth-action);
   color: var(--auth-action-text);
@@ -148,13 +151,13 @@ body:has(#setup-view, #login-view) .topbar .brand {
 }
 
 #setup-view .auth-card .button.primary:hover,
-#login-view .auth-card .button.primary:hover {
+#login-view #login-form .button.primary:hover {
   background: var(--auth-action-hover);
   border-color: var(--auth-action-hover);
 }
 
 #setup-view .auth-card output,
-#login-view .auth-card output {
+#login-view #login-form output {
   color: var(--auth-error);
   font-size: 13px;
   line-height: 1.45;
@@ -235,4 +238,20 @@ body:has(#setup-view, #login-view) .topbar .brand {
     border-radius: 10px;
     padding: 20px;
   }
+}
+
+#login-view #login-form .passkey-login-button {
+  background: var(--auth-action);
+  border-color: var(--auth-action);
+  color: var(--auth-action-text);
+}
+
+#login-view #login-form .passkey-login-button:hover {
+  background: var(--auth-action-hover);
+  border-color: var(--auth-action-hover);
+}
+
+#login-view #login-form .passkey-separator,
+#login-view #login-form .passkey-help {
+  color: var(--auth-secondary);
 }

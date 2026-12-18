@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { api, ApiError } from "./api";
+import { PasskeyPanel } from "./Account";
 import "./projects-home.css";
 
 type Project = { id: string; name: string };
@@ -15,10 +16,14 @@ export function ProjectsHome({
   onLogout,
   afterSetup,
   clearAfterSetup,
+  passkeysAvailable,
+  refreshSession,
 }: {
   onLogout: () => Promise<void>;
   afterSetup: { adminDomain?: string } | null;
   clearAfterSetup: () => void;
+  passkeysAvailable: boolean;
+  refreshSession: () => Promise<void>;
 }) {
   const navigate = useNavigate();
   const [data, setData] = useState<ProjectsState | null>(null);
@@ -28,6 +33,7 @@ export function ProjectsHome({
   const [saving, setSaving] = useState(false);
   const [createError, setCreateError] = useState("");
   const [logoutError, setLogoutError] = useState(false);
+  const [passkeysOpen, setPasskeysOpen] = useState(false);
   const submitInFlight = useRef(false);
   const dialog = useRef<HTMLDialogElement>(null);
 
@@ -67,6 +73,11 @@ export function ProjectsHome({
           </Link>
           <nav className="projects-nav" aria-label="Control">
             <Link to="/platform/$tab" params={{ tab: "overview" }}>運用</Link>
+            {allowCreate && passkeysAvailable ? (
+              <button type="button" id="passkey-open" className="quiet" aria-expanded={passkeysOpen} onClick={() => setPasskeysOpen(!passkeysOpen)}>
+                パスキー
+              </button>
+            ) : null}
             <button type="button" className="quiet" onClick={() => {
               setLogoutError(false);
               void onLogout().catch(() => setLogoutError(true));
@@ -74,6 +85,9 @@ export function ProjectsHome({
           </nav>
         </div>
       </header>
+      {allowCreate && passkeysAvailable && passkeysOpen ? (
+        <PasskeyPanel onClose={() => setPasskeysOpen(false)} onRefresh={() => void refreshSession()} />
+      ) : null}
       <main className="projects-shell projects-main">
         {logoutError ? <p role="alert" className="projects-notice">ログアウトできませんでした。もう一度試してください。</p> : null}
         {afterSetup ? (

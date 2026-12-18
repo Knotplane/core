@@ -167,7 +167,7 @@ try {
   assert.equal(await page.locator('[name="token"]').count(), 0, "a password error must not reveal a token input");
   await page.locator('[name="password"]').fill("a safely long local password");
   await page.locator("#setup-form button").click();
-  await page.waitForURL(`${origin}/canvas`);
+  await page.waitForURL(`${origin}/`);
   const reused = await page.evaluate(async (oneTimeToken) => {
     const response = await fetch("/api/v1/setup", {
       method: "POST",
@@ -202,7 +202,7 @@ try {
   await domainPage.locator("#setup-form button").click();
   await page.waitForTimeout(50);
   assert.deepEqual(receivedSetup, { token: fixtureToken, password: "a safely long local password", adminDomain: "control.example.test" });
-  await domainPage.waitForURL(`${origin}/canvas`);
+  await domainPage.waitForURL(`${origin}/`);
   await domainPage.getByText("証明書の発行状況を確認してください。").waitFor({ state: "visible" });
   await noHorizontalOverflow(domainPage);
   await domainContext.close();

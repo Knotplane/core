@@ -189,7 +189,7 @@ function SetupPage() {
 
   if (session.initialized) {
     clearLinkedSetupToken();
-    return <Navigate to={session.authenticated ? "/canvas" : "/login"} replace />;
+    return <Navigate to={session.authenticated ? "/" : "/login"} replace />;
   }
 
   return (
@@ -319,7 +319,7 @@ function SetupPage() {
                 ) : null}
               </>
             )}
-            <button className="button primary" disabled={busy}>
+            <button className="button primary" type="submit" disabled={busy}>
               {busy ? "設定中…" : setupWithPasskey ? recoveryKey ? "パスキーを登録" : "パスキーで設定" : "管理者アカウントを作成"}
             </button>
             {passkeyAvailable ? (
@@ -346,7 +346,7 @@ function LoginPanel() {
   const [busy, setBusy] = useState(false);
 
   if (!session.initialized) return <Navigate to="/setup" replace />;
-  if (session.authenticated) return <Navigate to="/canvas" replace />;
+  if (session.authenticated) return <Navigate to="/" replace />;
 
   return (
     <>
@@ -457,7 +457,7 @@ function AuthenticatedLayout() {
 
   if (!session.initialized) return <Navigate to="/setup" replace />;
   if (!session.authenticated) return <Navigate to="/login" replace />;
-  if (homeMatch) return <ProjectsHome onLogout={logout} afterSetup={afterSetup} clearAfterSetup={clearAfterSetup} />;
+  if (homeMatch) return <ProjectsHome onLogout={logout} afterSetup={afterSetup} clearAfterSetup={clearAfterSetup} passkeysAvailable={session.passkeysAvailable} refreshSession={refresh} />;
 
   return (
     <>

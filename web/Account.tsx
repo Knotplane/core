@@ -1377,6 +1377,19 @@ function ManifestForm({
   );
 }
 
+export function PasskeyPanel({ onClose, onRefresh }: { onClose: () => void; onRefresh: () => void }) {
+  return createPortal(
+    <aside id="passkey-panel" className="passkey-panel" aria-label="パスキーの管理">
+      <header>
+        <h2>パスキー</h2>
+        <button type="button" className="quiet" aria-label="パスキー管理を閉じる" onClick={onClose}>×</button>
+      </header>
+      <PasskeySettings onRefresh={onRefresh} />
+    </aside>,
+    document.body,
+  );
+}
+
 export function Account(props: AccountProps) {
   const [screen, setScreen] = useState<"passkeys" | "github" | null>(null);
   const [onboardingShown, setOnboardingShown] = useState(false);
@@ -1408,24 +1421,9 @@ export function Account(props: AccountProps) {
           パスキー
         </button>
       </div>
-      {screen === "passkeys" &&
-        createPortal(
-          <aside id="passkey-panel" className="passkey-panel" aria-label="パスキーの管理">
-            <header>
-              <h2>パスキー</h2>
-              <button
-                type="button"
-                className="quiet"
-                aria-label="パスキー管理を閉じる"
-                onClick={() => setScreen(null)}
-              >
-                ×
-              </button>
-            </header>
-            <PasskeySettings onRefresh={props.onRefresh} />
-          </aside>,
-          document.body,
-        )}
+      {screen === "passkeys" && (
+        <PasskeyPanel onClose={() => setScreen(null)} onRefresh={props.onRefresh} />
+      )}
       {screen === "github" && (
         <GitHubDialog
           props={props}

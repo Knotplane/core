@@ -68,3 +68,8 @@ jobs:
             ./node_modules/.bin/playwright-core install --with-deps chromium
           fi
           node test/e2e/setup-link.mjs
+          KNOTPLANE_E2E_SETUP_PASSKEY=1 node test/e2e/setup-passkey.mjs
+          KNOTPLANE_PASSKEY_E2E_HELPER_DIR="$KNOTPLANE_E2E_HELPER_DIR" \
+            KNOTPLANE_PASSKEY_E2E_EXECUTABLE="${KNOTPLANE_E2E_CHROMIUM_EXECUTABLE:-}" \
+            KNOTPLANE_E2E_PASSKEY=1 node test/e2e/passkey.mjs
+          node test/e2e/projects-home.mjs

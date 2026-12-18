@@ -135,7 +135,7 @@ try {
   const setup = page.waitForResponse((response) => response.url() === `${origin}/api/v1/setup/passkey/verify`);
   await submit.click();
   assert.equal((await setup).status(), 201);
-  await page.waitForURL((url) => url.pathname === "/canvas" || url.pathname === "/");
+  await page.waitForURL((url) => url.pathname === "/");
   const { credentials } = await cdp.send("WebAuthn.getCredentials", { authenticatorId });
   assert.equal(credentials.length, 1);
   assert.equal(credentials[0].isResidentCredential, true);
@@ -145,7 +145,7 @@ try {
   await page.evaluate(() => fetch("/api/v1/logout", { method: "POST" }));
   await page.goto(`${origin}/login`);
   await page.getByTestId("passkey-login").click();
-  await page.waitForURL((url) => url.pathname === "/canvas" || url.pathname === "/");
+  await page.waitForURL((url) => url.pathname === "/");
 
   const recovery = await context.newPage();
   await recovery.goto(`${origin}/login`);
@@ -153,7 +153,7 @@ try {
   await recovery.goto(`${origin}/login`);
   await recovery.getByLabel("パスワードまたは復旧キー").fill(recoveryKey);
   await recovery.locator("#login-form").getByRole("button", { name: "パスワードでログイン", exact: true }).click();
-  await recovery.waitForURL((url) => url.pathname === "/canvas" || url.pathname === "/");
+  await recovery.waitForURL((url) => url.pathname === "/");
   await context.close();
   process.stdout.write("setup passkey browser test passed\n");
 } finally {
