@@ -5,6 +5,8 @@ import {
   expirePasskeyChallengeCookie,
   expireSessionCookie,
   hashPassword,
+  setupPasskeyCookie,
+  expireSetupPasskeyCookie,
   parseCookies,
   passkeyChallengeCookie,
   sessionCookie,
@@ -360,6 +362,7 @@ export function createApp(dependencies: AppDependencies): Hono {
       authenticated: store.validSession(sessionId(context.req.raw)),
       passkeysAvailable: Boolean(passkeys && (!adminBootstrap.enabled || requestOrigin(context.req.raw) === passkeys.config.origin)),
       ...(adminBootstrap.enabled ? { adminDomainEnabled: true } : {}),
+      ...(!store.initialized() && passkeys ? { passkeySetupOrigin: passkeys.config.origin } : {}),
     }));
   app.post("/api/v1/setup", async (context) => {
     if (!sameOrigin(context.req.raw, passkeys, store, adminBootstrap)) {
@@ -397,6 +400,59 @@ export function createApp(dependencies: AppDependencies): Hono {
       sessionCookie(session, secureCookie(context.req.raw, passkeys, store, adminBootstrap)),
     );
     return context.json({ initialized: true }, 201);
+  });
+  app.post("/api/v1/setup/passkey/options", async (context) => {
+    const request = context.req.raw;
+    if (!passkeys || !samePasskeyOrigin(request, passkeys)) return error("Cross-origin request rejected", 403);
+    if (store.initialized()) return error("Knotplane is already initialized", 409);
+    if (limited(request)) return error("Too many setup attempts", 429);
+    const body = await passkeyJsonBody(request);
+    if (!body) return error("A valid JSON request body is required", 400);
+    const token = store.setupToken();
+    if (!token || body.token !== token) return error("Invalid setup token", 401);
+    const ceremony = await passkeys.setupRegistrationOptions(token);
+    // An overlapping password setup can finish while options are generated.
+    if (store.initialized() || store.setupToken() !== token) return error("Knotplane is already initialized", 409);
+    context.header("cache-control", "no-store");
+    context.header("set-cookie", setupPasskeyCookie(ceremony.challengeId, ceremony.browserToken, secureCookie(request, passkeys)));
+    return context.json({ publicKey: ceremony.options });
+  });
+  app.post("/api/v1/setup/passkey/verify", async (context) => {
+    const request = context.req.raw;
+    if (!passkeys || !samePasskeyOrigin(request, passkeys)) return error("Cross-origin request rejected", 403);
+    if (store.initialized()) return error("Knotplane is already initialized", 409);
+    if (limited(request)) return error("Too many setup attempts", 429);
+    const body = await passkeyJsonBody(request);
+    if (!body || !body.response) return error("A valid passkey response is required", 400);
+    const token = store.setupToken();
+    if (!token || body.token !== token) return error("Invalid setup token", 401);
+    if (typeof body.recoveryKey !== "string" || !/^kp-recovery-[A-Za-z0-9_-]{32}$/.test(body.recoveryKey)) {
+      return error("A valid recovery key is required", 400);
+    }
+    // Do not move the Control to another origin while registering the owner's
+    // first credential. Use password setup to choose a different origin first.
+    if (body.adminDomain) return error("Use password setup to configure an admin domain", 400);
+    const secure = secureCookie(request, passkeys);
+    let credential: Awaited<ReturnType<PasskeyManager["verifySetupRegistration"]>>;
+    try {
+      credential = await passkeys.verifySetupRegistration(token, parseCookies(context.req.header("cookie")).kp_setup_passkey, body.response);
+    } catch {
+      context.header("set-cookie", expireSetupPasskeyCookie(secure));
+      return context.json({ error: "Passkey registration failed" }, 400);
+    }
+    const passwordHash = await hashPassword(body.recoveryKey);
+    if (store.initialized() || store.setupToken() !== token) return error("Knotplane is already initialized", 409);
+    try {
+      adminBootstrap.publish(undefined);
+      const ownerId = store.completeSetup(passwordHash, undefined, credential);
+      const session = store.createSession(ownerId, sessionTtlMs);
+      context.header("cache-control", "no-store");
+      context.header("set-cookie", sessionCookie(session, secure));
+      context.header("set-cookie", expireSetupPasskeyCookie(secure), { append: true });
+      return context.json({ initialized: true }, 201);
+    } catch {
+      return error("Passkey setup could not be completed", 503);
+    }
   });
   app.post("/api/v1/login", async (context) => {
     if (!sameOrigin(context.req.raw, passkeys)) {
@@ -594,6 +650,7 @@ export function createApp(dependencies: AppDependencies): Hono {
       agentOnline: await agent.healthy(),
       localHttpsPort: Number.parseInt(process.env.KNOTPLANE_HTTPS_PORT ?? "8443", 10),
       sitesUrl: process.env.KNOTPLANE_SITES_URL ?? "http://sites.localhost:4311",
+      projectCreationAllowed: principal.owner,
       projects: principal.owner
         ? state.projects
         : state.projects.filter((project) => visibleProjects.has(project.id)),

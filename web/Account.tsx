@@ -54,7 +54,7 @@ const validManifestAction = (value: unknown) => {
     return null;
   }
 };
-const supported = () =>
+export const passkeysSupported = () =>
   Boolean(window.PublicKeyCredential && navigator.credentials && window.isSecureContext);
 const b64 = (value: ArrayBuffer | Uint8Array) => {
   const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : value;
@@ -128,6 +128,23 @@ function credentialJson(credential: Credential) {
 const cancelled = (error: unknown) =>
   error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "AbortError");
 
+export async function createPasskey(options: unknown): Promise<unknown> {
+  try {
+    const credential = await navigator.credentials.create({
+      publicKey: credentialOptions(options, "create") as PublicKeyCredentialCreationOptions,
+    });
+    if (!credential) throw new Error("パスキーの登録が完了しませんでした。");
+    return credentialJson(credential);
+  } catch (error) {
+    if (cancelled(error)) throw new Error("パスキーの登録を取り消しました。もう一度試すか、パスワードに切り替えてください。");
+    throw error;
+  }
+}
+
+export function newRecoveryKey(): string {
+  return `kp-recovery-${b64(crypto.getRandomValues(new Uint8Array(24)))}`;
+}
+
 function Modal({
   title,
   children,
@@ -185,9 +202,9 @@ export function PasskeyLogin({ onSuccess }: { onSuccess: () => void }) {
   const [status, setStatus] = useState<Message>(null);
   const [busy, setBusy] = useState(false);
   const login = async () => {
-    if (!supported()) {
+    if (!passkeysSupported()) {
       setStatus({
-        text: "このブラウザではパスキーを利用できません。パスワードでログインしてください。",
+        text: "このブラウザではパスキーを利用できません。パスワードまたは復旧キーでログインしてください。",
         error: true,
       });
       return;
@@ -221,7 +238,7 @@ export function PasskeyLogin({ onSuccess }: { onSuccess: () => void }) {
         type="button"
         className="passkey-primary passkey-login-button"
         data-testid="passkey-login"
-        disabled={busy || !supported()}
+        disabled={busy || !passkeysSupported()}
         onClick={() => void login()}
       >
         <span className="passkey-key-icon" aria-hidden="true">
@@ -230,7 +247,7 @@ export function PasskeyLogin({ onSuccess }: { onSuccess: () => void }) {
         <span>この端末のパスキーでログイン</span>
       </button>
       <div className="passkey-separator">
-        <span>またはパスワード</span>
+        <span>またはパスワード・復旧キー</span>
       </div>
       <output
         aria-live="polite"
@@ -276,7 +293,7 @@ function PasskeySettings({ onRefresh }: { onRefresh: () => void }) {
         className="passkey-primary"
         type="button"
         data-testid="passkey-register"
-        disabled={!supported()}
+        disabled={!passkeysSupported()}
         onClick={() => setModal("register")}
       >
         パスキーを追加
@@ -398,7 +415,7 @@ function PasskeyForm({
           )}
         </>
         <label>
-          現在のパスワード
+          パスワードまたは復旧キー
           <input name="password" type="password" autoComplete="current-password" required />
         </label>
         <button
@@ -1360,6 +1377,19 @@ function ManifestForm({
   );
 }
 
+export function PasskeyPanel({ onClose, onRefresh }: { onClose: () => void; onRefresh: () => void }) {
+  return createPortal(
+    <aside id="passkey-panel" className="passkey-panel" aria-label="パスキーの管理">
+      <header>
+        <h2>パスキー</h2>
+        <button type="button" className="quiet" aria-label="パスキー管理を閉じる" onClick={onClose}>×</button>
+      </header>
+      <PasskeySettings onRefresh={onRefresh} />
+    </aside>,
+    document.body,
+  );
+}
+
 export function Account(props: AccountProps) {
   const [screen, setScreen] = useState<"passkeys" | "github" | null>(null);
   const [onboardingShown, setOnboardingShown] = useState(false);
@@ -1391,24 +1421,9 @@ export function Account(props: AccountProps) {
           パスキー
         </button>
       </div>
-      {screen === "passkeys" &&
-        createPortal(
-          <aside id="passkey-panel" className="passkey-panel" aria-label="パスキーの管理">
-            <header>
-              <h2>パスキー</h2>
-              <button
-                type="button"
-                className="quiet"
-                aria-label="パスキー管理を閉じる"
-                onClick={() => setScreen(null)}
-              >
-                ×
-              </button>
-            </header>
-            <PasskeySettings onRefresh={props.onRefresh} />
-          </aside>,
-          document.body,
-        )}
+      {screen === "passkeys" && (
+        <PasskeyPanel onClose={() => setScreen(null)} onRefresh={props.onRefresh} />
+      )}
       {screen === "github" && (
         <GitHubDialog
           props={props}

@@ -5,6 +5,7 @@
  * test never registers an App or talks to a real repository.
  */
 import assert from "node:assert/strict";
+import { createProjectFromHome, submitPasswordSetup } from "./project-home-flow.mjs";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -184,23 +185,11 @@ async function main() {
     });
     await page.route("https://github.com/**", (route) => route.abort());
     await page.goto(origin, { waitUntil: "networkidle" });
-    await page.locator("#setup-form").waitFor({ state: "visible", timeout: 15_000 });
-    await page.locator('#setup-form [name="token"]').fill(token);
-    await page.locator('#setup-form [name="password"]').fill(password);
-    await page.locator("#setup-form button").click();
-    await page.locator("#dashboard-view").waitFor({ state: "visible", timeout: 15_000 });
-    const later = page.locator('[data-testid="github-app-later"]');
+    await submitPasswordSetup(page, token, password);
+    const projectId = await createProjectFromHome(page, "Import E2E");
+    const later = page.getByTestId("github-app-later");
     await later.waitFor({ state: "visible", timeout: 10_000 });
     await later.click();
-    const project = await page.evaluate(async () =>
-      (
-        await fetch("/api/v1/projects", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ name: "Import E2E" }),
-        })
-      ).json(),
-    );
     const environment = await page.evaluate(
       async (projectId) =>
         (
@@ -210,7 +199,7 @@ async function main() {
             body: JSON.stringify({ projectId, name: "development" }),
           })
         ).json(),
-      project.id,
+      projectId,
     );
     await page.reload({ waitUntil: "networkidle" });
     await page.locator("#dashboard-view").waitFor({ state: "visible", timeout: 15_000 });

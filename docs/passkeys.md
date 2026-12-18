@@ -2,9 +2,33 @@
 
 Knotplane keeps password setup/login/logout as a recovery path and adds owner-only
 WebAuthn passkeys. Registration and removal require the current owner session,
-same-origin browser request, and password confirmation. Authentication is
+same-origin browser request, and password or recovery-key confirmation. Authentication is
 discoverable: the browser selects a resident credential without an account-name
 field.
+
+## First owner setup
+
+Open the installer's setup link in a passkey-capable browser on the configured
+WebAuthn origin. Choose **パスキーで設定** (Set up with a passkey), save the
+generated recovery key in a password manager or other secure location, and
+confirm that you saved it before creating the passkey. Knotplane finishes setup
+only after the credential passes verification. The setup token is required for
+both steps; the passkey challenge is single-use and bound to the setup token and
+the browser. The first credential and its owner are created together.
+
+The recovery key is a reusable, high-entropy alternative to your passkey. Enter
+it in the **パスワードまたは復旧キー** (Password or recovery key) field to sign
+in if you lose access to the passkey, and use it to confirm adding a replacement
+passkey. Knotplane stores a salted hash of the key, not the key itself, and does
+not show it again after setup. Keep it secret and separate from the device you
+might lose. Registering a second passkey on another device adds a separate way
+to sign in.
+
+Password setup still works in browsers without passkey support and when opening
+the console on an origin other than the configured WebAuthn origin. If you're
+changing the console to a custom domain during setup, use password setup first,
+then use the new HTTPS origin and its matching RP configuration to register a
+passkey. A credential created on localhost does not carry over to another RP ID.
 
 ## Configure the relying party
 

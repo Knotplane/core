@@ -70,3 +70,12 @@ export function passkeyChallengeCookie(
 export function expirePasskeyChallengeCookie(secure = false): string {
   return `kp_passkey_challenge=; Path=/api/v1/passkeys/authentication; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`;
 }
+
+/** Bootstrap ceremonies must not overwrite sign-in challenges. */
+export function setupPasskeyCookie(challengeId: string, browserToken: string, secure: boolean): string {
+  return `kp_setup_passkey=${challengeId}.${browserToken}; Path=/api/v1/setup/passkey; HttpOnly; SameSite=Strict; Max-Age=300${secure ? "; Secure" : ""}`;
+}
+
+export function expireSetupPasskeyCookie(secure: boolean): string {
+  return `kp_setup_passkey=; Path=/api/v1/setup/passkey; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`;
+}

@@ -10,6 +10,7 @@
  *   node test/e2e/console-journey.mjs
  */
 import assert from "node:assert/strict";
+import { createProjectFromHome, submitPasswordSetup } from "./project-home-flow.mjs";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -84,25 +85,13 @@ async function submitModal(page, { title, fill, submit }) {
 }
 
 async function runJourney(page, token, password) {
-  await visible(page, "#setup-form", "initial setup form");
-  await page.locator('#setup-form [name="token"]').fill(token);
-  await page.locator('#setup-form [name="password"]').fill(password);
-  await page.locator("#setup-form button").click();
-  await visible(page, "#dashboard-view", "dashboard after setup");
+  await submitPasswordSetup(page, token, password);
+  await createProjectFromHome(page, "Journey E2E");
 
   const later = page.getByTestId("github-app-later");
   await later.waitFor({ state: "visible", timeout: 10_000 });
   await later.click();
   await later.waitFor({ state: "hidden", timeout: 10_000 });
-
-  // The empty canvas opens project creation first.
-  await page.locator("#new-service-button").click();
-  await submitModal(page, {
-    title: "プロジェクトを作成",
-    fill: (modal) => modal.locator('input[name="name"]').fill("Journey E2E"),
-    submit: (modal) => modal.getByRole("button", { name: "プロジェクトを作成" }).click(),
-  });
-  await page.getByRole("button", { name: "＋ 作成" }).first().waitFor({ state: "visible", timeout: 10_000 });
 
   // A project without environments opens the environment form.
   await page.locator("#new-service-button").click();

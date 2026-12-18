@@ -6,6 +6,7 @@
  * store and browser data are removed in finally.
  */
 import assert from "node:assert/strict";
+import { createProjectFromHome, submitPasswordSetup } from "./project-home-flow.mjs";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -73,13 +74,6 @@ function stop(child) {
     });
     child.kill("SIGTERM");
   });
-}
-
-async function submitSetup(page, token, password) {
-  await page.locator("#setup-form").waitFor({ state: "visible", timeout: 15_000 });
-  await page.locator('#setup-form [name="token"]').fill(token);
-  await page.locator('#setup-form [name="password"]').fill(password);
-  await page.locator("#setup-form button").click();
 }
 
 async function verifyCallbackApi(page) {
@@ -170,7 +164,7 @@ async function verifyCallbackRoute(page, origin) {
   await page.getByTestId("github-app-callback-return").click();
   await waitForCanvas(page, origin, "incomplete callback Canvas return");
   await page.locator("#dashboard-view").waitFor({ state: "visible", timeout: 10_000 });
-  await page.goto(origin, { waitUntil: "networkidle" });
+  await page.goto(origin + "/canvas", { waitUntil: "networkidle" });
 }
 
 async function closeGitHubDialog(page) {
@@ -262,7 +256,8 @@ async function verifyCallbackFailureLifecycle(page, origin, password) {
   assert.equal(attempts.length, 3, "cancelling while signed out must discard callback credentials");
   await page.locator("#login-password").fill(password);
   await page.getByRole("button", { name: "パスワードでログイン" }).click();
-  await page.locator("#dashboard-view").waitFor({ state: "visible", timeout: 10_000 });
+  await page.waitForURL(origin + "/");
+  await page.getByRole("heading", { name: "プロジェクト", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
 
   succeed = true;
   await page.goto(`${origin}/github-app/callback?state=reauth-state&code=reauth-code`, { waitUntil: "networkidle" });
@@ -409,7 +404,7 @@ async function firstRunGitHubChoice(
   assert.ok(manifest.default_permissions?.metadata);
 
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.goto(origin, { waitUntil: "networkidle" });
+  await page.goto(origin + "/canvas", { waitUntil: "networkidle" });
   await openOnboarding(page);
   await page.locator("#github-app-dialog .github-app-close").click();
   await page.locator(".github-app-backdrop").waitFor({ state: "hidden", timeout: 10_000 });
@@ -484,7 +479,8 @@ try {
     }
   });
   await page.goto(origin, { waitUntil: "networkidle" });
-  await submitSetup(page, token, password);
+  await submitPasswordSetup(page, token, password);
+  await createProjectFromHome(page, "GitHub App E2E");
   const outputDirectory = process.env.KNOTPLANE_GITHUB_APP_E2E_OUTPUT || resolve(directory, "screenshots");
   await firstRunGitHubChoice(
     page,

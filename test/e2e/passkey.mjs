@@ -72,15 +72,11 @@ async function runUiFlow(page, token, password) {
   };
 
   await visible("#setup-form");
+  await page.getByRole("button", { name: "代わりにパスワードで設定" }).click();
   await page.locator('#setup-form [name="token"]').fill(token);
   await page.locator('#setup-form [name="password"]').fill(password);
-  await page.locator("#setup-form button").click();
-  await visible("#dashboard-view");
-  // The first-run GitHub App connection is optional. Keep this existing
-  // passkey flow independent of that onboarding choice.
-  const skipGithub = page.getByTestId("github-app-later");
-  await skipGithub.waitFor({ state: "visible", timeout: 10_000 });
-  await skipGithub.click();
+  await page.locator('#setup-form button[type="submit"]').click();
+  await visible(".projects-home");
 
   await page.locator("#passkey-open").click();
   await visible("#passkey-panel");
@@ -92,10 +88,10 @@ async function runUiFlow(page, token, password) {
   await dialogClosed();
   await visible('[data-testid="passkey-revoke"]');
 
-  await page.locator("#logout-button").click();
+  await page.getByRole("button", { name: "ログアウト" }).click();
   await visible("#login-view");
   await page.getByTestId("passkey-login").click();
-  await visible("#dashboard-view");
+  await visible(".projects-home");
   await page.locator("#passkey-open").click();
   await visible('[data-testid="passkey-revoke"]');
 
@@ -106,7 +102,7 @@ async function runUiFlow(page, token, password) {
   await dialogClosed();
   await page.locator('[data-testid="passkey-revoke"]').waitFor({ state: "detached", timeout: 15_000 });
 
-  await page.locator("#logout-button").click();
+  await page.getByRole("button", { name: "ログアウト" }).click();
   await visible("#login-view");
   await page.getByTestId("passkey-login").click();
   await page.getByTestId("passkey-login-status").waitFor({ state: "visible", timeout: 15_000 });
@@ -114,7 +110,7 @@ async function runUiFlow(page, token, password) {
 
   await page.locator("#login-password").fill(password);
   await page.locator("#login-form button.button.primary").click();
-  await visible("#dashboard-view");
+  await visible(".projects-home");
   const passwordExposed = await page.locator("body").innerText().then((text) => text.includes(password));
   assert.equal(passwordExposed, false, "The page must not display the test password");
 }

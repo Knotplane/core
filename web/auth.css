@@ -1,22 +1,70 @@
 /* Keep the account journey visually separate from the dense operations canvas. */
+body:has(#setup-view, #login-view) {
+  --auth-bg: #fafafa;
+  --auth-panel: #fff;
+  --auth-text: #171717;
+  --auth-secondary: #525252;
+  --auth-line: #dedede;
+  --auth-input-border: #a3a3a3;
+  --auth-accent: #2563eb;
+  --auth-error: #b91c1c;
+  --auth-action: #171717;
+  --auth-action-text: #fff;
+  --auth-action-hover: #383838;
+  --auth-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
+  background: var(--auth-bg);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  body:has(#setup-view, #login-view) {
+    --auth-bg: #101010;
+    --auth-panel: #191919;
+    --auth-text: #fafafa;
+    --auth-secondary: #adadad;
+    --auth-line: #343434;
+    --auth-input-border: #727272;
+    --auth-accent: #93c5fd;
+    --auth-error: #ffb0b3;
+    --auth-action: #fafafa;
+    --auth-action-text: #171717;
+    --auth-action-hover: #dedede;
+    --auth-shadow: none;
+    color-scheme: dark;
+  }
+}
+
+body:has(#setup-view, #login-view) .topbar {
+  background: var(--auth-panel);
+  border-color: var(--auth-line);
+  box-sizing: border-box;
+  color: var(--auth-text);
+  display: flex;
+  height: 56px;
+}
+
+body:has(#setup-view, #login-view) .topbar .brand {
+  color: var(--auth-text);
+}
+
 #setup-view.auth-view,
 #login-view.auth-view {
   align-content: center;
   box-sizing: border-box;
-  color: var(--kp-fg, #f3f4f6);
+  color: var(--auth-text);
   display: grid;
   grid-auto-rows: min-content;
-  justify-items: start;
+  justify-items: center;
   margin: 0 auto;
   max-width: 516px;
-  min-height: 100dvh;
+  min-height: calc(100dvh - 56px);
   padding: clamp(32px, 7vh, 88px) clamp(20px, 5vw, 48px);
   width: 100%;
 }
 
 #setup-view .kicker,
 #login-view .kicker {
-  color: var(--kp-muted, #8d929e);
+  color: var(--auth-secondary);
   font-size: 10px;
   letter-spacing: 0.13em;
   margin: 0 0 12px;
@@ -24,32 +72,33 @@
 
 #setup-view h1,
 #login-view h1 {
-  color: var(--kp-fg, #f3f4f6);
-  font-size: clamp(30px, 5vw, 48px);
+  color: var(--auth-text);
+  font-size: clamp(26px, 5vw, 34px);
   font-weight: 680;
-  letter-spacing: -0.055em;
+  letter-spacing: -0.025em;
   line-height: 1.06;
   margin: 0;
-  max-width: 15ch;
+  text-align: center;
 }
 
 #setup-view > p:not(.kicker),
 #login-view > p:not(.kicker) {
-  color: var(--kp-secondary, #a1a5ae);
+  color: var(--auth-secondary);
   font-size: 13px;
   line-height: 1.65;
-  margin: 14px 0 28px;
+  margin: 12px 0 24px;
+  text-align: center;
   max-width: 440px;
 }
 
 #setup-view .auth-card,
 #login-view .auth-card {
-  background: var(--kp-panel, #141518);
-  border: 1px solid var(--kp-line, #2c2e34);
+  background: var(--auth-panel);
+  border: 1px solid var(--auth-line);
   border-radius: 12px;
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.32);
+  box-shadow: var(--auth-shadow);
   box-sizing: border-box;
-  color: var(--kp-fg, #f3f4f6);
+  color: var(--auth-text);
   gap: 14px;
   margin: 0;
   max-width: 420px;
@@ -59,7 +108,7 @@
 
 #setup-view .auth-card h2,
 #login-view .auth-card h2 {
-  color: var(--kp-fg, #f3f4f6);
+  color: var(--auth-text);
   font-size: 16px;
   letter-spacing: -0.02em;
   margin: 0 0 2px;
@@ -67,69 +116,69 @@
 
 #setup-view .auth-card label,
 #login-view .auth-card label {
-  color: var(--kp-secondary, #a1a5ae);
+  color: var(--auth-secondary);
   display: grid;
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 650;
   gap: 7px;
 }
 
 #setup-view .auth-card input,
 #login-view .auth-card input {
-  background: var(--kp-base, #0d0e11);
-  border: 1px solid var(--kp-line, #2c2e34);
+  background: var(--auth-panel);
+  border: 1px solid var(--auth-input-border);
   border-radius: 7px;
   box-sizing: border-box;
-  color: var(--kp-fg, #f3f4f6);
+  color: var(--auth-text);
   min-height: 42px;
   padding: 9px 11px;
 }
 
 #setup-view .auth-card input:focus,
 #login-view .auth-card input:focus {
-  border-color: var(--kp-info, #83b4fa);
+  border-color: var(--auth-accent);
   box-shadow: 0 0 0 3px rgba(131, 180, 250, 0.14);
   outline: 0;
 }
 
 #setup-view .auth-card .button.primary,
-#login-view .auth-card .button.primary {
-  background: #f3f4f6;
-  border: 1px solid #f3f4f6;
-  color: #151619;
+#login-view #login-form .button.primary {
+  background: var(--auth-action);
+  border: 1px solid var(--auth-action);
+  color: var(--auth-action-text);
   font-size: 12px;
   min-height: 42px;
 }
 
 #setup-view .auth-card .button.primary:hover,
-#login-view .auth-card .button.primary:hover {
-  background: #fff;
-  border-color: #fff;
+#login-view #login-form .button.primary:hover {
+  background: var(--auth-action-hover);
+  border-color: var(--auth-action-hover);
 }
 
 #setup-view .auth-card output,
-#login-view .auth-card output {
-  color: #ffb0b3;
-  font-size: 11px;
+#login-view #login-form output {
+  color: var(--auth-error);
+  font-size: 13px;
   line-height: 1.45;
   min-height: 17px;
 }
 
 #setup-view .setup-link-token-help {
-  color: var(--kp-secondary, #a1a5ae);
-  font-size: 11px;
+  color: var(--auth-secondary);
+  font-size: 13px;
   line-height: 1.5;
-  margin: -6px 0 0;
+  margin: 0;
 }
 
 #setup-view .optional-field {
-  color: var(--kp-muted, #8d929e);
+  color: var(--auth-secondary);
   font-size: 10px;
   font-weight: 600;
 }
 
 #setup-view .auth-card small {
-  color: var(--kp-muted, #8d929e);
+  color: var(--auth-secondary);
   font-size: 10px;
   font-weight: 500;
   line-height: 1.45;
@@ -169,7 +218,7 @@
 #login-view .auth-card input:focus-visible,
 #setup-view .auth-card .button:focus-visible,
 #login-view .auth-card .button:focus-visible {
-  outline: 2px solid var(--kp-info, #83b4fa);
+  outline: 2px solid var(--auth-accent);
   outline-offset: 2px;
 }
 
@@ -181,7 +230,7 @@
 
   #setup-view h1,
   #login-view h1 {
-    font-size: clamp(28px, 9vw, 34px);
+    font-size: clamp(23px, 7vw, 30px);
   }
 
   #setup-view .auth-card,
@@ -189,4 +238,20 @@
     border-radius: 10px;
     padding: 20px;
   }
+}
+
+#login-view #login-form .passkey-login-button {
+  background: var(--auth-action);
+  border-color: var(--auth-action);
+  color: var(--auth-action-text);
+}
+
+#login-view #login-form .passkey-login-button:hover {
+  background: var(--auth-action-hover);
+  border-color: var(--auth-action-hover);
+}
+
+#login-view #login-form .passkey-separator,
+#login-view #login-form .passkey-help {
+  color: var(--auth-secondary);
 }

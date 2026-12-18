@@ -1,0 +1,52 @@
+#setup-view .setup-passkey-fields {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+#setup-view .setup-passkey-fields p,
+#setup-view .setup-copy-status {
+  color: var(--kp-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 0;
+}
+
+#setup-view .setup-copy-status:empty {
+  display: none;
+}
+
+#setup-view .setup-recovery-key {
+  align-items: center;
+  background: var(--kp-base);
+  border: 1px solid var(--kp-line);
+  border-radius: 8px;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 8px;
+}
+
+#setup-view .setup-recovery-key code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+#setup-view .auth-card .setup-recovery-confirm {
+  align-items: center;
+  display: flex;
+  font-size: 13px;
+}
+
+#setup-view .auth-card .setup-recovery-confirm input {
+  accent-color: var(--kp-accent);
+  min-height: auto;
+  padding: 0;
+  width: auto;
+}
+
+#setup-view .setup-mode-toggle {
+  min-height: 42px;
+  width: 100%;
+}
