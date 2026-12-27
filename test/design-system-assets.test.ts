@@ -16,7 +16,8 @@ test("the operations UI has one documented dark token contract", () => {
     "--kp-line", "--kp-control-border", "--kp-control-border-hover", "--kp-info", "--kp-good", "--kp-bad", "--kp-warning",
   ]) assert.match(styles, new RegExp(`${token}:`));
   assert.match(styles, /button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible/);
-  assert.match(contract, /currently supports the dark theme only/i);
+  assert.match(contract, /operations console currently supports the dark theme only/i);
+  assert.match(contract, /setup and\s+sign-in journey follows the operating system light or dark preference/i);
   assert.match(contract, /3:1/);
   assert.match(contract, /KNOTPLANE_E2E=1/);
 });

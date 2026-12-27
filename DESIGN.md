@@ -20,9 +20,11 @@ surfaces at the matching foreground role. Do not introduce a raw palette value
 for shared UI. Brand artwork and a one-off visualisation are the only usual
 exceptions.
 
-The product currently supports the dark theme only. A later theme must override
-the same `--kp-*` roles in one selector. It must not add a second set of
-component colours or modify individual component rules.
+The operations console currently supports the dark theme only. The setup and
+sign-in journey follows the operating system light or dark preference by
+overriding the same `--kp-*` roles in one scoped selector. A future console
+theme must follow that pattern and must not add a second set of component
+colours or modify individual component rules.
 
 Dialog backdrops use `--kp-backdrop` and dialog elevation uses
 `--kp-dialog-shadow`. The shared dialog primitive and the account and GitHub

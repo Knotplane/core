@@ -1,4 +1,66 @@
 /* Keep the account journey visually separate from the dense operations canvas. */
+body:has(#setup-view, #login-view) {
+  --kp-base: #fafafa;
+  --kp-canvas: #fafafa;
+  --kp-panel: #fff;
+  --kp-raised: #f3f3f3;
+  --kp-control: #fff;
+  --kp-control-hover: #fff;
+  --kp-control-border: #a3a3a3;
+  --kp-control-border-hover: #2563eb;
+  --kp-line: #dedede;
+  --kp-border-hover: #a3a3a3;
+  --kp-fg: #171717;
+  --kp-secondary: #525252;
+  --kp-muted: #525252;
+  --kp-info: #2563eb;
+  --kp-info-soft: rgba(37, 99, 235, 0.14);
+  --kp-bad-text: #b91c1c;
+  --kp-action-fg: #383838;
+  --kp-backdrop: rgba(5, 6, 8, 0.5);
+  --kp-dialog-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
+  background: var(--kp-base);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  body:has(#setup-view, #login-view) {
+    --kp-base: #101010;
+    --kp-canvas: #101010;
+    --kp-panel: #191919;
+    --kp-raised: #242424;
+    --kp-control: #191919;
+    --kp-control-hover: #242424;
+    --kp-control-border: #727272;
+    --kp-control-border-hover: #93c5fd;
+    --kp-line: #343434;
+    --kp-border-hover: #727272;
+    --kp-fg: #fafafa;
+    --kp-secondary: #adadad;
+    --kp-muted: #adadad;
+    --kp-info: #93c5fd;
+    --kp-info-soft: rgba(147, 197, 253, 0.18);
+    --kp-bad-text: #ffb0b3;
+    --kp-action-fg: #dedede;
+    --kp-backdrop: rgba(0, 0, 0, 0.68);
+    --kp-dialog-shadow: none;
+    color-scheme: dark;
+  }
+}
+
+body:has(#setup-view, #login-view) .topbar {
+  background: var(--kp-panel);
+  border-color: var(--kp-line);
+  box-sizing: border-box;
+  color: var(--kp-fg);
+  display: flex;
+  height: 56px;
+}
+
+body:has(#setup-view, #login-view) .topbar .brand {
+  color: var(--kp-fg);
+}
+
 #setup-view.auth-view,
 #login-view.auth-view {
   align-content: center;
@@ -6,10 +68,10 @@
   color: var(--kp-fg);
   display: grid;
   grid-auto-rows: min-content;
-  justify-items: start;
+  justify-items: center;
   margin: 0 auto;
   max-width: 516px;
-  min-height: 100dvh;
+  min-height: calc(100dvh - 56px);
   padding: clamp(32px, 7vh, 88px) clamp(20px, 5vw, 48px);
   width: 100%;
 }
@@ -25,12 +87,12 @@
 #setup-view h1,
 #login-view h1 {
   color: var(--kp-fg);
-  font-size: clamp(30px, 5vw, 48px);
+  font-size: clamp(26px, 5vw, 34px);
   font-weight: 680;
-  letter-spacing: -0.055em;
+  letter-spacing: -0.025em;
   line-height: 1.06;
   margin: 0;
-  max-width: 15ch;
+  text-align: center;
 }
 
 #setup-view > p:not(.kicker),
@@ -38,8 +100,9 @@
   color: var(--kp-secondary);
   font-size: 13px;
   line-height: 1.65;
-  margin: 14px 0 28px;
+  margin: 12px 0 24px;
   max-width: 440px;
+  text-align: center;
 }
 
 #setup-view .auth-card,
@@ -47,10 +110,10 @@
   background: var(--kp-panel);
   border: 1px solid var(--kp-line);
   border-radius: 12px;
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.32);
+  box-shadow: var(--kp-dialog-shadow);
   box-sizing: border-box;
   color: var(--kp-fg);
-  gap: var(--kp-space-3);
+  gap: 14px;
   margin: 0;
   max-width: 420px;
   padding: 24px;
@@ -60,7 +123,7 @@
 #setup-view .auth-card h2,
 #login-view .auth-card h2 {
   color: var(--kp-fg);
-  font-size: var(--kp-text-title);
+  font-size: 16px;
   letter-spacing: -0.02em;
   margin: 0 0 2px;
 }
@@ -82,13 +145,13 @@
   box-sizing: border-box;
   color: var(--kp-fg);
   min-height: 42px;
-  padding: var(--kp-space-2) 11px;
+  padding: 9px 11px;
 }
 
 #setup-view .auth-card input:focus,
 #login-view .auth-card input:focus {
   border-color: var(--kp-control-border-hover);
-  box-shadow: 0 0 0 3px rgba(131, 180, 250, 0.14);
+  box-shadow: 0 0 0 3px var(--kp-info-soft);
   outline: 0;
 }
 
@@ -103,8 +166,8 @@
 
 #setup-view .auth-card .button.primary:hover,
 #login-view .auth-card .button.primary:hover {
-  background: #fff;
-  border-color: #fff;
+  background: var(--kp-action-fg);
+  border-color: var(--kp-action-fg);
 }
 
 #setup-view .auth-card output,
@@ -119,7 +182,7 @@
   color: var(--kp-secondary);
   font-size: 11px;
   line-height: 1.5;
-  margin: -6px 0 0;
+  margin: 0;
 }
 
 #setup-view .optional-field {
