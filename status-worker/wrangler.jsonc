@@ -1,0 +1,12 @@
+{
+  "name": "knotplane-status-mirror",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-17",
+  "triggers": { "crons": ["* * * * *"] },
+  "vars": {
+    "STATUS_SNAPSHOT_URL": "https://status.example.com/status/0123456789abcdef0123456789abcdef/snapshot.json"
+  },
+  "r2_buckets": [
+    { "binding": "STATUS_SNAPSHOTS", "bucket_name": "knotplane-status-snapshots" }
+  ]
+}
