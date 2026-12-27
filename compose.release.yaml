@@ -134,7 +134,6 @@ services:
       - knotplane-routes:/etc/traefik/dynamic:ro
       - knotplane-tunnel-origin:/etc/traefik/tunnel-origin:ro
       - knotplane-certificates:/certificates
-      - knotplane-tunnel-origin:/etc/traefik/tunnel-origin:ro
     logging:
       driver: json-file
       options:

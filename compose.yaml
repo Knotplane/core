@@ -122,7 +122,6 @@ services:
       - knotplane-routes:/etc/traefik/dynamic:ro
       - knotplane-tunnel-origin:/etc/traefik/tunnel-origin:ro
       - knotplane-certificates:/certificates
-      - knotplane-tunnel-origin:/etc/traefik/tunnel-origin:ro
     networks:
       - management
     ports:
