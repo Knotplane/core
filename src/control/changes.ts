@@ -93,6 +93,7 @@ function githubRepository(url: string): string | null {
 export class Changes {
   private readonly store: Store;
   private serviceCreationHook: ((changeId: string, serviceId: string) => void) | null = null;
+  private resourceCreationHook: ((changeId: string, environmentId: string, name: string, resourceId: string) => void) | null = null;
   private changeTerminalHook: ((changeId: string) => void) | null = null;
 
   constructor(store: Store) {
@@ -124,6 +125,15 @@ export class Changes {
    */
   setServiceCreationHook(hook: ((changeId: string, serviceId: string) => void) | null): void {
     this.serviceCreationHook = hook;
+  }
+
+  /**
+   * Lets durable preview setup mark a freshly-created resource unavailable
+   * before its dependent service can be queued. This deliberately receives
+   * only identifiers already created by the change engine.
+   */
+  setResourceCreationHook(hook: ((changeId: string, environmentId: string, name: string, resourceId: string) => void) | null): void {
+    this.resourceCreationHook = hook;
   }
 
   /** Removes privileged side-effect declarations when an approved Change will
@@ -294,6 +304,10 @@ export class Changes {
           : this.resourceOperation(item.operationId);
         if (!operation) continue;
         if (operation.state === "succeeded") {
+          // A preview database can finish its container reconcile while its
+          // sanitized template is still being restored. Keep dependent
+          // services pending until the resource exposes a usable state.
+          if (item.kind === "resource" && this.environment(change.environmentId).preview && !this.resourceReady(change.environmentId, item.name)) continue;
           item.status = "applied";
           delete item.error;
           dirty = true;
@@ -442,7 +456,9 @@ export class Changes {
         const resource = payload.resources.find((entry) => entry.name === item.name)!;
         const existing = this.resources(environmentId).find((entry) => entry.name === resource.name);
         if (existing) return this.store.resources.retryResource(existing.id);
-        return this.store.resources.createResource(environmentId, resource.name, resource.type, resource.pool ? { pool: resource.pool } : {}).operationId;
+        const created = this.store.resources.createResource(environmentId, resource.name, resource.type, resource.pool ? { pool: resource.pool } : {});
+        this.resourceCreationHook?.(changeId, environmentId, resource.name, created.resourceId);
+        return created.operationId;
       }
       if (item.action === "retain" || item.action === "noop") return "";
       throw new Error(`Resource ${item.action} is not supported`);
@@ -834,6 +850,9 @@ export class Changes {
       return (graph.get(current) ?? []).some(visit);
     };
     return visit(provider);
+  }
+  private resourceReady(environmentId: string, name: string): boolean {
+    return this.resources(environmentId).find((resource) => resource.name === name)?.state === "running";
   }
   private services(environmentId: string): Array<ReturnType<Store["state"]>["services"][number] & { spec: ServiceSpec }> { return this.store.state().services.filter((item) => item.environmentId === environmentId) as Array<ReturnType<Store["state"]>["services"][number] & { spec: ServiceSpec }>; }
   /** Carries the private-App source constraint into environment syncs and

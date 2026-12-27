@@ -126,6 +126,40 @@ export class Backups {
     return this.get(id)!;
   }
 
+  /**
+   * Restores a completed PostgreSQL archive into a resource that was created
+   * for an isolated preview. The target remains restore-pending until the
+   * Agent has verified the archive, so callers never receive an empty branch.
+   */
+  restoreInto(backupId: string, targetResourceId: string, requestKey?: string): BackupJob {
+    const existing = this.byRequestKey(requestKey, { kind: "restore", backupId, targetResourceId });
+    if (existing) return existing;
+    const backup = this.get(backupId);
+    if (!backup || backup.kind !== "backup" || backup.status !== "succeeded" || !backup.checksum || backup.retentionDeletingAt !== null)
+      throw new Error("Backup is unavailable for restore");
+    const target = this.resources.resourceInstance(targetResourceId);
+    const targetEnvironment = target ? this.store.environment(target.environmentId) : null;
+    if (!target || target.type !== "postgresql" || !targetEnvironment || !targetEnvironment.preview || targetEnvironment.closedAt)
+      throw new Error("Preview restore target is unavailable");
+    if (target.projectId !== backup.projectId) throw new Error("Backup is unavailable for restore");
+    const id = randomUUID();
+    const now = Date.now();
+    this.store.db.exec("SAVEPOINT knotplane_backup_restore_into");
+    try {
+      this.resources.setRestorePending(target.id, true);
+      this.store.db.prepare(`INSERT INTO backups(id,kind,status,project_id,environment_id,resource_id,resource_name,source_protected,backup_id,target_environment_id,target_resource_id,target_environment_name,bytes,checksum,error,request_key,created_at,completed_at)
+        VALUES (?, 'restore', 'queued', ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, NULL)`)
+        .run(id, backup.projectId, backup.environmentId, backup.resourceId, backup.resourceName, backup.id,
+          targetEnvironment.id, target.id, targetEnvironment.name, backup.checksum, requestKey ?? null, now);
+      this.store.db.exec("RELEASE SAVEPOINT knotplane_backup_restore_into");
+    } catch (error) {
+      this.store.db.exec("ROLLBACK TO SAVEPOINT knotplane_backup_restore_into; RELEASE SAVEPOINT knotplane_backup_restore_into");
+      throw error;
+    }
+    this.audit("backup.preview_restore_queued", id, target.id);
+    return this.get(id)!;
+  }
+
   get(id: string): BackupJob | null {
     const row = this.store.db.prepare("SELECT * FROM backups WHERE id = ?").get(id) as Record<string, unknown> | undefined;
     return row ? this.map(row) : null;
@@ -304,13 +338,13 @@ export class Backups {
       : Number(row.source_protected) === 1;
     return saved === true || currentProtection === true || (saved === null && currentProtection === undefined);
   }
-  private byRequestKey(key: string | undefined, intent: { kind: BackupKind; resourceId?: string; backupId?: string; environmentName?: string }): BackupJob | null {
+  private byRequestKey(key: string | undefined, intent: { kind: BackupKind; resourceId?: string; backupId?: string; environmentName?: string; targetResourceId?: string }): BackupJob | null {
     if (!key) return null;
     if (!/^[A-Za-z0-9._:-]{1,160}$/.test(key)) throw new Error("Idempotency key is invalid");
     const row = this.store.db.prepare("SELECT * FROM backups WHERE request_key = ?").get(key) as Record<string, unknown> | undefined;
     if (!row) return null;
     const job = this.map(row);
-    if (job.kind !== intent.kind || (intent.resourceId && job.resourceId !== intent.resourceId) || (intent.backupId && job.backupId !== intent.backupId) || (intent.environmentName && job.targetEnvironmentName !== intent.environmentName))
+    if (job.kind !== intent.kind || (intent.resourceId && job.resourceId !== intent.resourceId) || (intent.backupId && job.backupId !== intent.backupId) || (intent.environmentName && job.targetEnvironmentName !== intent.environmentName) || (intent.targetResourceId && job.targetResourceId !== intent.targetResourceId))
       throw new Error("Idempotency key conflicts with a different backup request");
     return job;
   }

@@ -81,7 +81,11 @@ export function Changes({
           kind: text(service.kind),
           ...(service.git ? { git: service.git } : { image: service.image }),
           ...(service.kind === "web" && service.port
-            ? { port: service.port, domains: Array.isArray(service.domains) ? service.domains : [], ...(service.exposure && typeof service.exposure === "object" ? { exposure: service.exposure } : {}) }
+            ? {
+                port: service.port,
+                domains: Array.isArray(service.domains) ? service.domains : [],
+                ...(service.exposure && typeof service.exposure === "object" ? { exposure: service.exposure } : {}),
+              }
             : {}),
           bindings: logicalBindings(draft.bindings, resources),
           links: draft.links,

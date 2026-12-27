@@ -17,6 +17,7 @@ type Item = {
   type?: string;
   state?: string;
   domains?: string[];
+  exposure?: { kind?: string; hostPort?: number; bindAddress?: string };
   git?: unknown;
   volumeName?: string;
   bindings?: Record<string, string>;
@@ -59,6 +60,12 @@ const status = (value?: string) =>
   "Ready";
 const serviceStatus = (item: Item) =>
   item.kind === "job" && item.state === "stopped" ? "Completed" : status(item.state);
+const serviceExposureLabel = (item: Item) => {
+  if (item.exposure?.kind === "direct" && item.exposure.hostPort)
+    return `${item.exposure.bindAddress ?? "127.0.0.1"}:${item.exposure.hostPort}`;
+  if (item.exposure?.kind === "cloudflare") return item.domains?.[0] ?? "Cloudflare Tunnel";
+  return item.domains?.[0] || serviceLabel(item);
+};
 const resourceLabel = (value: Item) =>
   value.type === "postgresql"
     ? "PostgreSQL"
@@ -105,7 +112,7 @@ function ItemIcon({ item, resource }: { item: Item; resource: boolean }) {
         <path d="M12 3.5V7M8.5 12h.01M15.5 12h.01M9 15h6" />
       </svg>
     );
-  if (item.domains?.length)
+  if (item.domains?.length || item.exposure?.kind === "direct")
     return (
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <circle cx="12" cy="12" r="7.5" />
@@ -194,8 +201,8 @@ function groupBounds(items: Item[], positions: Map<string, Point>, mode: "deskto
 
 function legacyMobileLayout(services: Item[], resources: Item[]) {
   const next = new Map<string, Point>();
-  const publicServices = services.filter((service) => service.domains?.length);
-  const privateServices = services.filter((service) => !service.domains?.length);
+  const publicServices = services.filter((service) => service.domains?.length || service.exposure?.kind === "direct");
+  const privateServices = services.filter((service) => !service.domains?.length && service.exposure?.kind !== "direct");
   const place = (items: Item[], y: number) =>
     items.forEach((item, index) =>
       next.set(item.id, { x: 24 + (index % 2) * 190, y: y + Math.floor(index / 2) * 126 }),
@@ -352,8 +359,8 @@ export function Canvas(props: CanvasProps) {
     const width = root.current?.clientWidth ?? 900;
     const mobile = width <= 680;
     const next = new Map<string, Point>();
-    const publicServices = props.services.filter((service) => service.domains?.length);
-    const privateServices = props.services.filter((service) => !service.domains?.length);
+    const publicServices = props.services.filter((service) => service.domains?.length || service.exposure?.kind === "direct");
+    const privateServices = props.services.filter((service) => !service.domains?.length && service.exposure?.kind !== "direct");
     const rowGap = mobile ? 116 : 126;
     const groupStep = mobile ? 116 : 130;
     const top = mobile ? 80 : 72;
@@ -704,7 +711,7 @@ export function Canvas(props: CanvasProps) {
     const size = dimensions(mode);
     return { x: point.x, y: point.y, width: size.width, height: size.height };
   };
-  const publicServices = props.services.filter((service) => service.domains?.length);
+  const publicServices = props.services.filter((service) => service.domains?.length || service.exposure?.kind === "direct");
   const publicGroup = publicServices.length > 1 ? groupBounds(publicServices, positions, mode) : null;
   const dataGroup = groupBounds(props.resources, positions, mode);
 
@@ -977,7 +984,7 @@ export function Canvas(props: CanvasProps) {
                   </span>
                   <span className="kp-node-copy">
                     <strong>{item.name}</strong>
-                    <small title={resource ? resourceLabel(item) : item.domains?.[0] || serviceLabel(item)}>
+                    <small title={resource ? resourceLabel(item) : serviceExposureLabel(item)}>
                       {mode === "mobile"
                         ? resource
                           ? item.type === "postgresql"
@@ -988,7 +995,7 @@ export function Canvas(props: CanvasProps) {
                           : serviceLabel(item)
                         : resource
                           ? resourceLabel(item)
-                          : item.domains?.[0] || serviceLabel(item)}
+                          : serviceExposureLabel(item)}
                     </small>
                   </span>
                   {!resource && Boolean(item.git) && (
@@ -1043,7 +1050,7 @@ export function Canvas(props: CanvasProps) {
             <small id="mobile-node-summary-meta">
               {mobileFocusedResource
                 ? [resourceLabel(mobileFocusedItem), mobileFocusedItem.volumeName].filter(Boolean).join(" · ")
-                : mobileFocusedItem.domains?.[0] || serviceLabel(mobileFocusedItem)}
+                : serviceExposureLabel(mobileFocusedItem)}
             </small>
           </span>
           <button

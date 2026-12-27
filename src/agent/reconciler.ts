@@ -63,6 +63,7 @@ export type ReconcileRequest = {
   port?: number;
   domains?: string[];
   exposure?: ServiceExposure;
+  /** Control supplies this only over the local agent socket. */
   cloudflareTunnel?: { tunnelId: string; token: string };
   env?: Record<string, string>;
   limits?: ServiceLimits;
@@ -601,7 +602,7 @@ export class Reconciler {
   private readonly preDeployTimeoutMs: number;
   private readonly secretPolicy = secretPolicyFromEnvironment();
   private readonly tunnelOriginTls: TunnelOriginTls;
-  private readonly cloudflareConnectorPending = new Map<string, Promise<void>>();
+  private connectorPending: Promise<void> | null = null;
 
   constructor(
     docker: DockerTransport,
@@ -623,23 +624,13 @@ export class Reconciler {
       privateGitMirrorOptionsFromEnvironment(),
     );
     this.routes = new TraefikRoutePublisher(routeDirectory);
+    this.tunnelOriginTls = new TunnelOriginTls({ routeDirectory });
     this.stateDirectory = stateDirectory;
     this.githubArchiveDirectory = githubArchiveDirectory;
     this.preDeployTimeoutMs =
       Number.isSafeInteger(preDeployTimeoutMs) && preDeployTimeoutMs >= 0
         ? preDeployTimeoutMs
         : 60_000;
-    this.tunnelOriginTls = new TunnelOriginTls({ routeDirectory });
-  }
-
-  async ensureCloudflareConnector(tunnel: { tunnelId: string; token: string }): Promise<void> {
-    const pending = this.cloudflareConnectorPending.get(tunnel.tunnelId);
-    if (pending) return pending;
-    const work = this.ensureCloudflared(tunnel).finally(() => {
-      if (this.cloudflareConnectorPending.get(tunnel.tunnelId) === work) this.cloudflareConnectorPending.delete(tunnel.tunnelId);
-    });
-    this.cloudflareConnectorPending.set(tunnel.tunnelId, work);
-    return work;
   }
 
   reconcile(request: ReconcileRequest): Promise<ReconcileResult> {
@@ -662,6 +653,13 @@ export class Reconciler {
       () => this.pending.delete(requestKey),
     );
     return work;
+  }
+
+  async ensureCloudflareConnector(tunnel: { tunnelId: string; token: string }): Promise<void> {
+    if (this.connectorPending) return this.connectorPending;
+    const work = this.ensureCloudflared(tunnel);
+    this.connectorPending = work;
+    try { await work; } finally { if (this.connectorPending === work) this.connectorPending = null; }
   }
 
   restart(request: RestartRequest): Promise<ReconcileResult> {
@@ -780,8 +778,12 @@ export class Reconciler {
   ): Promise<ReconcileResult> {
     const containers = await this.findServiceContainers(request);
 
+    if (request.desired === "running" && request.cloudflareTunnel) {
+      await this.ensureCloudflareConnector(request.cloudflareTunnel);
+    }
+
     if (request.desired === "stopped") {
-      if (request.kind === "web") {
+      if (request.kind === "web" && request.exposure?.kind !== "direct") {
         await this.routes.unpublish(request.serviceId);
       }
       let stoppedId: string | null = null;
@@ -801,7 +803,6 @@ export class Reconciler {
     if (request.kind === "web" && request.exposure?.kind !== "direct") {
       await this.ensureIngressEnvironmentNetwork(request);
     }
-    if (request.cloudflareTunnel) await this.ensureCloudflareConnector(request.cloudflareTunnel);
     const image = await this.materializeImage(request, container);
     await this.ensureVolumes(request);
     if (request.kind === "job") {
@@ -817,20 +818,13 @@ export class Reconciler {
       await this.runPreDeploy(request, image.imageId);
     }
     let stoppedBotContainers: string[] = [];
-    let stoppedVolumeContainers: string[] = [];
     let stoppedDirectContainers: string[] = [];
+    let stoppedVolumeContainers: string[] = [];
     let startedCandidate = false;
     let checkingStartup = false;
     try {
       if (request.kind === "bot") {
         await this.routes.unpublish(request.serviceId);
-      }
-      if (request.kind === "web" && request.exposure?.kind === "direct") {
-        stoppedDirectContainers = await this.stopOtherRunningContainers(
-          containers,
-          request,
-          request.revisionId,
-        );
       }
       // A named volume is persistent across revisions.  Docker would permit
       // two revisions to mount it read-write, so fence every prior revision
@@ -845,6 +839,17 @@ export class Reconciler {
       }
       if (request.kind === "bot") {
         stoppedBotContainers = await this.stopOtherRunningContainers(
+          containers,
+          request,
+          request.revisionId,
+        );
+      }
+      // Docker cannot hand a host port from one revision to another. Direct
+      // services therefore trade a brief cutover gap for retaining their
+      // selected address and port across revisions. The catch path restores
+      // the prior revision if the new one cannot become ready.
+      if (request.kind === "web" && request.exposure?.kind === "direct") {
+        stoppedDirectContainers = await this.stopOtherRunningContainers(
           containers,
           request,
           request.revisionId,
@@ -872,9 +877,9 @@ export class Reconciler {
       await this.waitForReadiness(inspection.Id, request);
       checkingStartup = false;
       if (request.kind === "web" && request.exposure?.kind === "direct") {
-        await this.routes.unpublish(request.serviceId);
-        await this.stopOtherRunningContainers(containers, request, request.revisionId);
-      } else if (request.kind === "web" && (request.domains?.length ?? 0) > 0) {
+        await this.routes.unpublish(request.serviceId, false);
+      }
+      if (request.kind === "web" && request.exposure?.kind !== "direct" && (request.domains?.length ?? 0) > 0) {
         await this.routes.publish({
           serviceId: request.serviceId,
           hostnames: request.domains ?? [],
@@ -893,7 +898,7 @@ export class Reconciler {
           request,
           request.revisionId,
         );
-      } else if (request.kind === "web") {
+      } else if (request.kind === "web" && request.exposure?.kind !== "direct") {
         await this.routes.unpublish(request.serviceId);
         await this.stopOtherRunningContainers(
           containers,
@@ -917,11 +922,11 @@ export class Reconciler {
       if (request.kind === "bot") {
         await this.restartContainers(stoppedBotContainers);
       }
+      if (request.kind === "web" && request.exposure?.kind === "direct") {
+        await this.restartContainers(stoppedDirectContainers);
+      }
       if (stoppedVolumeContainers.length > 0) {
         await this.restartContainers(stoppedVolumeContainers);
-      }
-      if (stoppedDirectContainers.length > 0) {
-        await this.restartContainers(stoppedDirectContainers);
       }
       if (
         request.kind === "web" && !hadCurrentRevision && !startedCandidate &&
@@ -1204,7 +1209,7 @@ export class Reconciler {
             ? { dns01PreviewSuffix: process.env.KNOTPLANE_DNS01_PREVIEW_SUFFIX }
             : {}),
         });
-      } else if (request.kind === "web") {
+      } else if (request.kind === "web" && request.exposure?.kind !== "direct") {
         await this.routes.unpublish(request.serviceId);
       }
       return {
@@ -1447,7 +1452,13 @@ export class Reconciler {
           endpoints,
           mounts: this.mounts(request),
           limits: request.limits,
-          ...(request.exposure?.kind === "direct" ? { publishedPort: { containerPort: request.port as number, hostPort: request.exposure.hostPort, bindAddress: request.exposure.bindAddress } } : {}),
+          ...(request.exposure?.kind === "direct" ? {
+            publishedPort: {
+              containerPort: request.port as number,
+              hostPort: request.exposure.hostPort,
+              bindAddress: request.exposure.bindAddress,
+            },
+          } : {}),
         }));
       return {
         Id: containerId,
@@ -1478,24 +1489,50 @@ export class Reconciler {
     const filters = { label: [`${labelPrefix}cloudflared=true`] };
     const listed = await dockerRequest(this.docker, "GET", `/containers/json?all=true&filters=${jsonQuery(filters)}`) as DockerContainer[];
     const current = listed.find((item) => item.Labels?.[`${labelPrefix}cloudflared`] === "true");
-    if (current?.Labels?.[`${labelPrefix}cloudflared-token`] === tokenFingerprint && current.Labels?.[`${labelPrefix}cloudflared-origin-tls`] === "v1" && current.Labels?.[`${labelPrefix}cloudflared-origin-ca-version`] === tls.connectorVersion && current.State === "running") {
+    if (
+      current?.Labels?.[`${labelPrefix}cloudflared-token`] === tokenFingerprint &&
+      current.Labels?.[`${labelPrefix}cloudflared-origin-tls`] === "v1" &&
+      current.Labels?.[`${labelPrefix}cloudflared-origin-ca-version`] === tls.connectorVersion &&
+      current.State === "running"
+    ) {
       await this.tunnelOriginTls.cleanup();
       return;
     }
     if (current) await dockerRequest(this.docker, "DELETE", `/containers/${dockerPathSegment(current.Id)}?force=true`);
     const network = process.env.KNOTPLANE_MANAGEMENT_NETWORK ?? `${process.env.KNOTPLANE_COMPOSE_PROJECT ?? "knotplane"}_management`;
     const image = process.env.KNOTPLANE_CLOUDFLARED_IMAGE;
-    if (!image || !/^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/i.test(image)) throw new Error("KNOTPLANE_CLOUDFLARED_IMAGE must be an immutable image digest");
+    if (!image || !/^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/i.test(image)) {
+      throw new Error("KNOTPLANE_CLOUDFLARED_IMAGE must be an immutable image digest");
+    }
     const created = await dockerRequest(this.docker, "POST", "/containers/create?name=knotplane-cloudflared", {
       Image: image,
       Cmd: ["tunnel", "--no-autoupdate", "run", "--token", tunnel.token],
-      Labels: { [`${labelPrefix}managed`]: "true", [`${labelPrefix}cloudflared`]: "true", [`${labelPrefix}cloudflared-tunnel-id`]: tunnel.tunnelId, [`${labelPrefix}cloudflared-token`]: tokenFingerprint, [`${labelPrefix}cloudflared-origin-tls`]: "v1", [`${labelPrefix}cloudflared-origin-ca-version`]: tls.connectorVersion },
-      HostConfig: { NetworkMode: network, RestartPolicy: { Name: "unless-stopped" }, Mounts: [{ Type: "volume", Source: process.env.KNOTPLANE_TUNNEL_CA_VOLUME ?? `${process.env.KNOTPLANE_COMPOSE_PROJECT ?? "knotplane"}_tunnel-ca`, Target: "/etc/cloudflared/tunnel-ca", ReadOnly: true }] },
+      Labels: {
+        [`${labelPrefix}managed`]: "true",
+        [`${labelPrefix}cloudflared`]: "true",
+        [`${labelPrefix}cloudflared-tunnel-id`]: tunnel.tunnelId,
+        [`${labelPrefix}cloudflared-token`]: tokenFingerprint,
+        [`${labelPrefix}cloudflared-origin-tls`]: "v1",
+        [`${labelPrefix}cloudflared-origin-ca-version`]: tls.connectorVersion,
+      },
+      HostConfig: {
+        NetworkMode: network,
+        RestartPolicy: { Name: "unless-stopped" },
+        Mounts: [{
+          Type: "volume",
+          Source: process.env.KNOTPLANE_TUNNEL_CA_VOLUME ?? `${process.env.KNOTPLANE_COMPOSE_PROJECT ?? "knotplane"}_tunnel-ca`,
+          Target: "/etc/cloudflared/tunnel-ca",
+          ReadOnly: true,
+        }],
+      },
       NetworkingConfig: { EndpointsConfig: { [network]: {} } },
     }) as { Id?: unknown };
     if (typeof created.Id !== "string" || !created.Id) throw new Error("Docker did not create the Cloudflare connector");
     await dockerRequest(this.docker, "POST", `/containers/${dockerPathSegment(created.Id)}/start`);
-    if (tls.activationRequired && await this.tunnelOriginTls.activate()) return this.ensureCloudflared(tunnel);
+    if (tls.activationRequired && await this.tunnelOriginTls.activate()) {
+      await this.ensureCloudflared(tunnel);
+      return;
+    }
     await this.tunnelOriginTls.cleanup();
   }
 

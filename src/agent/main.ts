@@ -12,6 +12,7 @@ import { execute as routePoliciesExecute } from "./route-policies.ts";
 import { ServiceConsole, consoleTunnelPort } from "./console.ts";
 import { executeMedia } from "./media.ts";
 import { execute as serviceVolumeBackupsExecute } from "./service-volume-backups.ts";
+import { PreviewResourceCleanup } from "./preview-resource-cleanup.ts";
 
 const maximumBodyBytes = 64 * 1024;
 const maximumPlatformBodyBytes = 2 * 1024 * 1024;
@@ -52,7 +53,7 @@ export function platformExecutor(docker: UnixDockerTransport, options: { dataDir
   };
 }
 
-export function createAgentServer(reconciler: Reconciler, resources?: ResourceReconciler, platform?: PlatformExecute, console?: ServiceConsole): http.Server {
+export function createAgentServer(reconciler: Reconciler, resources?: ResourceReconciler, platform?: PlatformExecute, console?: ServiceConsole, previewCleanup?: PreviewResourceCleanup): http.Server {
   return http.createServer(async (request, response) => {
     try {
       const method = request.method ?? "";
@@ -83,6 +84,13 @@ export function createAgentServer(reconciler: Reconciler, resources?: ResourceRe
         respond(response, 200, await resources.reconcile(input));
         return;
       }
+      if (method === "POST" && pathname === "/resources/delete") {
+        if (!previewCleanup) throw new Error("Preview resource cleanup is unavailable");
+        const input = validateResourceReconcileRequest(await readJson(request));
+        await previewCleanup.destroyResource(input);
+        respond(response, 200, { deleted: true });
+        return;
+      }
       if (method === "POST" && pathname === "/postgres/backup") {
         if (!resources) throw new Error("Resource reconciler is unavailable");
         const input = validatePostgresBackupRequest(await readJson(request), "backup");
@@ -93,6 +101,14 @@ export function createAgentServer(reconciler: Reconciler, resources?: ResourceRe
         if (!resources) throw new Error("Resource reconciler is unavailable");
         const input = validatePostgresBackupRequest(await readJson(request), "restore");
         respond(response, 200, await resources.restorePostgres(input));
+        return;
+      }
+      if (method === "POST" && pathname === "/postgres/backup/delete") {
+        if (!previewCleanup) throw new Error("Preview resource cleanup is unavailable");
+        const value = await readJson(request);
+        if (!value || typeof value !== "object" || Array.isArray(value) || typeof (value as { backupId?: unknown }).backupId !== "string") throw new Error("PostgreSQL backup ID is required");
+        await previewCleanup.deletePostgresBackup((value as { backupId: string }).backupId);
+        respond(response, 200, { deleted: true });
         return;
       }
       if (method === "POST" && pathname === "/console") {
@@ -174,10 +190,11 @@ async function main(): Promise<void> {
     backupDirectory: process.env.KNOTPLANE_BACKUP_DIRECTORY ?? "/backups",
   });
   const console = new ServiceConsole(docker);
+  const backupDirectory = process.env.KNOTPLANE_BACKUP_DIRECTORY ?? "/backups";
   const server = createAgentServer(reconciler, new ResourceReconciler(docker, {
     dataDirectory,
-    backupDirectory: process.env.KNOTPLANE_BACKUP_DIRECTORY ?? "/backups",
-  }), platform, console);
+    backupDirectory,
+  }), platform, console, new PreviewResourceCleanup(docker, backupDirectory));
   const wakePort = Number.parseInt(process.env.KNOTPLANE_WAKE_PORT ?? "4321", 10);
   if (!Number.isInteger(wakePort) || wakePort < 1 || wakePort > 65_535)
     throw new Error("KNOTPLANE_WAKE_PORT is invalid");

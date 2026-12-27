@@ -39,7 +39,7 @@ class Client implements GitHubCheckRunClient {
   }
 }
 
-function fixture() {
+function fixture(domains: string[] = []) {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-github-checks-"));
   const store = new Store(directory);
   const github = new GitHub(store, { plan() { throw new Error("unused"); }, act() { throw new Error("unused"); }, gitPreview() { throw new Error("unused"); }, close() {} });
@@ -49,7 +49,7 @@ function fixture() {
   const environment = store.createEnvironment(project.id, "preview", { sourceEnvironmentId: source.id });
   const service = store.createService(environment.id, "web", {
     source: { kind: "git", url: "https://github.com/Knotplane/core.git", ref: sha }, kind: "web", port: 3000,
-    domains: [], variables: {}, bindings: {}, limits: {},
+    domains, variables: {}, bindings: {}, limits: {},
   }, null);
   const connection = github.connectApp({ serviceId: service.serviceId, repositoryId: 5, repository: "Knotplane/core", installationId: 12, branch: "main", autoDeploy: false, previews: true });
   const client = new Client();
@@ -77,6 +77,22 @@ test("a preview stays in progress until its exact applied revision is running", 
     await value.checks.tick();
     assert.deepEqual(value.client.updated.map((entry) => [entry.id, entry.input.status, entry.input.conclusion, entry.input.sha]), [[99, "completed", "success", sha]]);
   } finally { value.dispose(); }
+});
+
+test("a GitHub Check links a configured preview domain but never a localhost-only URL", async () => {
+  const publicPreview = fixture(["pr-7.preview.example.test"]);
+  try {
+    publicPreview.insert(); publicPreview.queue();
+    await publicPreview.checks.tick();
+    assert.equal(publicPreview.client.created[0]?.detailsUrl, "https://pr-7.preview.example.test");
+  } finally { publicPreview.dispose(); }
+
+  const localPreview = fixture(["pr-7-web.localhost"]);
+  try {
+    localPreview.insert(); localPreview.queue();
+    await localPreview.checks.tick();
+    assert.equal(localPreview.client.created[0]?.detailsUrl, undefined);
+  } finally { localPreview.dispose(); }
 });
 
 test("newer and closed previews cancel old runs and cannot report old success", async () => {

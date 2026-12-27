@@ -10,6 +10,7 @@ test("implements the Canvas operations panel as a React component", () => {
   const panelSources = [
     "Platform.tsx",
     "PlatformAutomation.tsx",
+    "PlatformAppAuth.tsx",
     "PlatformExtensions.tsx",
     "PlatformObservability.tsx",
     "PlatformRuntime.tsx",
@@ -51,6 +52,11 @@ test("implements the Canvas operations panel as a React component", () => {
   assert.match(panelSources, /recentRuns/, "recent runtime outcomes are rendered without source or output values");
   assert.match(panelSources, /platform-metering-note/, "unavailable meters are disclosed instead of being estimated");
   assert.match(panelSources, /platform-metering-values/, "available runtime meter values are shown distinctly from unavailable values");
+  assert.match(panelSources, /observability\/projects/, "Observability projects can be managed from the monitoring panel");
+  assert.match(panelSources, /github-candidates/, "Issue details load only verified GitHub pull request candidates");
+  assert.match(panelSources, /allowedOrigins/, "browser ingest requires an explicit Origin allowlist");
+  assert.match(panelSources, /queueFull/, "ingestion loss reasons are rendered separately from accepted events");
+  assert.match(panelSources, /アプリ利用者の認証/, "application authentication is reachable from the operations panel");
   assert.match(panelSources, /invitation-token/, "team invitation tokens are only surfaced in the one-time modal");
   assert.match(panelSources, /scopeText/, "team roles disclose their Project or Environment scope");
   assert.match(

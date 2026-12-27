@@ -12,6 +12,7 @@ import { GitHubApp } from "./github-app.ts";
 import { GitHubChecks } from "./github-checks.ts";
 import { GitHubSource } from "./github-source.ts";
 import { Backups } from "./backups.ts";
+import { PreviewDatabases } from "./preview-databases.ts";
 import { ServiceVolumeBackups } from "./service-volume-backups.ts";
 import { Platform } from "./platform.ts";
 import { createSitesServer } from "./sites-server.ts";
@@ -19,6 +20,8 @@ import { renderDynamicSite } from "./runtime.ts";
 import { PasskeyManager, passkeyConfigFromEnvironment } from "./passkeys.ts";
 import { adminBootstrapFromEnvironment, resolvePasskeyAdminDomain } from "./admin-bootstrap.ts";
 import { TrafficCollector } from "./traffic.ts";
+import { Observability } from "./observability-projects.ts";
+import { ObservabilityAlerts } from "./observability-alerts.ts";
 import { HostUpdateControl } from "./host-update.ts";
 
 const dataDir = resolve(process.env.DATA_DIR ?? ".data");
@@ -44,8 +47,13 @@ const changes = new Changes(store);
 const githubChecks = new GitHubChecks(store, githubChecksEnabled ? githubApp : null);
 const github = new GitHub(store, changes, githubChecks);
 const backups = new Backups(store, resources, agent);
+const previewDatabases = new PreviewDatabases(store, resources, backups, agent);
+changes.setResourceCreationHook((changeId, environmentId, name, resourceId) =>
+  previewDatabases.prepareResource(changeId, environmentId, name, resourceId));
 const serviceVolumeBackups = new ServiceVolumeBackups(store, agent);
 const traffic = new TrafficCollector(store, agent);
+const observability = new Observability(store);
+const observabilityAlerts = new ObservabilityAlerts(store);
 const hostUpdate = HostUpdateControl.fromEnvironment();
 const platform = new Platform({ store, agent, backups, changes });
 backups.recover();
@@ -63,12 +71,15 @@ const app = createApp({
   github,
   githubApp,
   backups,
+  previewDatabases,
   serviceVolumeBackups,
   platform,
   passkeys,
   adminBootstrap,
   passkeyAdminDomain,
   traffic,
+  observability,
+  observabilityAlerts,
   hostUpdate,
   publicDir: resolve("dist/web"),
   sessionTtlMs: 12 * 60 * 60 * 1_000,
@@ -87,12 +98,18 @@ const backupTick = setInterval(() => {
   void backups.tick();
 }, 750);
 backupTick.unref();
+const previewDatabaseTick = setInterval(() => {
+  void previewDatabases.tick();
+}, 750);
+previewDatabaseTick.unref();
 const serviceVolumeBackupTick = setInterval(() => {
   void serviceVolumeBackups.tick();
 }, 5_000);
 serviceVolumeBackupTick.unref();
 const platformTick = setInterval(() => { void platform.tick(); }, 1_000);
 platformTick.unref();
+const observabilityAlertTick = setInterval(() => { void observabilityAlerts.tick(); }, 1_000);
+observabilityAlertTick.unref();
 const port = Number.parseInt(process.env.PORT ?? "4310", 10);
 const host = process.env.HOST ?? "127.0.0.1";
 const sitesPort = Number.parseInt(process.env.KNOTPLANE_SITES_PORT ?? "4311", 10);
@@ -111,10 +128,13 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     clearInterval(changeTick);
     clearInterval(githubChecksTick);
     clearInterval(backupTick);
+    clearInterval(previewDatabaseTick);
     clearInterval(serviceVolumeBackupTick);
     clearInterval(platformTick);
+    clearInterval(observabilityAlertTick);
     stopTraffic();
     sitesServer.close(() => server.close(() => {
+      observability.close();
       store.close();
       process.exit(0);
     }));

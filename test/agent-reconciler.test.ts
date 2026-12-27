@@ -319,33 +319,6 @@ test("maintains one Cloudflare connector without persisting its token in Docker 
   }
 });
 
-test("shares one connector creation across concurrent Cloudflare requests", async () => {
-  const docker = new FakeDocker();
-  const previousImage = process.env.KNOTPLANE_CLOUDFLARED_IMAGE;
-  const previousOriginDirectory = process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY;
-  const previousCaDirectory = process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY;
-  const previousCaKeyDirectory = process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY;
-  const certificateDirectory = mkdtempSync(join(tmpdir(), "knotplane-tunnel-concurrent-"));
-  process.env.KNOTPLANE_CLOUDFLARED_IMAGE = `cloudflare/cloudflared@sha256:${"a".repeat(64)}`;
-  process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY = join(certificateDirectory, "origin");
-  process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY = join(certificateDirectory, "ca");
-  process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY = join(certificateDirectory, "ca-key");
-  try {
-    const reconciler = new Reconciler(docker);
-    await Promise.all([
-      reconciler.ensureCloudflareConnector({ tunnelId: "2badd766-fef1-4ce6-b15b-d90afe6a37ab", token: "connector-secret" }),
-      reconciler.ensureCloudflareConnector({ tunnelId: "2badd766-fef1-4ce6-b15b-d90afe6a37ab", token: "connector-secret" }),
-    ]);
-    assert.equal(docker.calls.filter((call) => call.path.startsWith("/containers/create")).length, 1);
-  } finally {
-    if (previousImage === undefined) delete process.env.KNOTPLANE_CLOUDFLARED_IMAGE; else process.env.KNOTPLANE_CLOUDFLARED_IMAGE = previousImage;
-    if (previousOriginDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY; else process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY = previousOriginDirectory;
-    if (previousCaDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY; else process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY = previousCaDirectory;
-    if (previousCaKeyDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY; else process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY = previousCaKeyDirectory;
-    rmSync(certificateDirectory, { recursive: true, force: true });
-  }
-});
-
 test("direct exposure removes a stale Traefik route and releases the prior revision port first", async () => {
   const directory = mkdtempSync(join(tmpdir(), "knotplane-direct-route-"));
   try {

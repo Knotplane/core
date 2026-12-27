@@ -85,6 +85,17 @@ export function install(store: Store): void {
       last_error TEXT, created_at INTEGER NOT NULL, UNIQUE(queue_id, dedupe_key)
     );
     CREATE INDEX IF NOT EXISTS automation_messages_ready ON automation_messages(queue_id, state, available_at);
+    CREATE TABLE IF NOT EXISTS automation_queue_consumer_policies (
+      queue_id TEXT PRIMARY KEY REFERENCES automation_queues(id) ON DELETE CASCADE,
+      min_concurrency INTEGER NOT NULL CHECK(min_concurrency BETWEEN 1 AND 100),
+      max_concurrency INTEGER NOT NULL CHECK(max_concurrency BETWEEN 1 AND 100),
+      target_backlog_per_consumer INTEGER NOT NULL CHECK(target_backlog_per_consumer BETWEEN 1 AND 10000),
+      max_oldest_age_seconds INTEGER NOT NULL CHECK(max_oldest_age_seconds BETWEEN 1 AND 86400),
+      cooldown_seconds INTEGER NOT NULL CHECK(cooldown_seconds BETWEEN 5 AND 3600),
+      current_concurrency INTEGER NOT NULL CHECK(current_concurrency BETWEEN 1 AND 100),
+      last_adjusted_at INTEGER NOT NULL,
+      CHECK(min_concurrency <= max_concurrency)
+    );
     CREATE TABLE IF NOT EXISTS automation_crons (
       id TEXT PRIMARY KEY, environment_id TEXT NOT NULL REFERENCES environments(id), group_id TEXT NOT NULL,
       name TEXT NOT NULL, queue_id TEXT REFERENCES automation_queues(id), expression TEXT NOT NULL,
@@ -300,13 +311,68 @@ function scoped(
   if (!row) throw new Error("Automation resource was not found");
   return row;
 }
-function publicQueue(row: Row): RecordValue {
-  return {
+function publicQueue(row: Row, store?: Store): RecordValue {
+  const result: RecordValue = {
     id: String(row.id),
     name: String(row.name),
     paused: Number(row.paused) === 1,
     createdAt: Number(row.created_at),
   };
+  if (store) {
+    const evaluated = adjustConsumerPolicy(store, String(row.id));
+    if (evaluated) {
+      result.status = `待機 ${evaluated.metrics.ready}件 · 配信枠 ${evaluated.policy.currentConcurrency}`;
+      result.ready = evaluated.metrics.ready;
+      result.leased = evaluated.metrics.leased;
+      result.currentConcurrency = evaluated.policy.currentConcurrency;
+    }
+  }
+  return result;
+}
+
+type QueueMetrics = { ready: number; leased: number; oldestAgeMs: number | null };
+type QueueConsumerPolicy = {
+  minConcurrency: number; maxConcurrency: number; targetBacklogPerConsumer: number;
+  maxOldestAgeSeconds: number; cooldownSeconds: number; currentConcurrency: number; lastAdjustedAt: number;
+};
+
+function queueMetrics(store: Store, queueId: string, stamp = now()): QueueMetrics {
+  const row = store.db.prepare(`SELECT
+    sum(CASE WHEN state = 'ready' AND available_at <= ? THEN 1 WHEN state = 'leased' AND lease_until <= ? THEN 1 ELSE 0 END) AS ready,
+    sum(CASE WHEN state = 'leased' AND lease_until > ? THEN 1 ELSE 0 END) AS leased,
+    min(CASE WHEN (state = 'ready' AND available_at <= ?) OR (state = 'leased' AND lease_until <= ?) THEN created_at END) AS oldest_at
+    FROM automation_messages WHERE queue_id = ?`).get(stamp, stamp, stamp, stamp, stamp, queueId) as { ready: number | null; leased: number | null; oldest_at: number | null };
+  return { ready: Number(row.ready ?? 0), leased: Number(row.leased ?? 0), oldestAgeMs: row.oldest_at === null ? null : Math.max(0, stamp - Number(row.oldest_at)) };
+}
+
+function policyFromRow(row: Row): QueueConsumerPolicy {
+  return {
+    minConcurrency: Number(row.min_concurrency), maxConcurrency: Number(row.max_concurrency), targetBacklogPerConsumer: Number(row.target_backlog_per_consumer),
+    maxOldestAgeSeconds: Number(row.max_oldest_age_seconds), cooldownSeconds: Number(row.cooldown_seconds),
+    currentConcurrency: Number(row.current_concurrency), lastAdjustedAt: Number(row.last_adjusted_at),
+  };
+}
+
+function consumerPolicy(store: Store, queueId: string): QueueConsumerPolicy | null {
+  const row = store.db.prepare("SELECT * FROM automation_queue_consumer_policies WHERE queue_id = ?").get(queueId) as Row | undefined;
+  return row ? policyFromRow(row) : null;
+}
+
+function adjustConsumerPolicy(store: Store, queueId: string, stamp = now()): { policy: QueueConsumerPolicy; metrics: QueueMetrics } | null {
+  const policy = consumerPolicy(store, queueId);
+  if (!policy) return null;
+  const metrics = queueMetrics(store, queueId, stamp);
+  if (stamp - policy.lastAdjustedAt < policy.cooldownSeconds * 1000) return { policy, metrics };
+  const backlogTarget = metrics.ready === 0 ? policy.minConcurrency : Math.ceil(metrics.ready / policy.targetBacklogPerConsumer);
+  const aged = metrics.oldestAgeMs !== null && metrics.oldestAgeMs >= policy.maxOldestAgeSeconds * 1000;
+  const target = Math.max(policy.minConcurrency, Math.min(policy.maxConcurrency, aged ? Math.max(backlogTarget, policy.maxConcurrency) : backlogTarget));
+  const currentConcurrency = target > policy.currentConcurrency ? Math.min(target, policy.currentConcurrency + 1) : target < policy.currentConcurrency ? Math.max(target, policy.currentConcurrency - 1) : policy.currentConcurrency;
+  if (currentConcurrency !== policy.currentConcurrency) {
+    store.db.prepare("UPDATE automation_queue_consumer_policies SET current_concurrency = ?, last_adjusted_at = ? WHERE queue_id = ?").run(currentConcurrency, stamp, queueId);
+    policy.currentConcurrency = currentConcurrency;
+    policy.lastAdjustedAt = stamp;
+  }
+  return { policy, metrics };
 }
 function publicWorkflow(row: Row): RecordValue {
   return {
@@ -386,11 +452,47 @@ function send(context: PlatformContext, input: RecordValue): RecordValue {
     .run(message.id, queue.id, body, key, message.createdAt, message.createdAt);
   return message;
 }
+
+function configureConsumer(context: PlatformContext, input: RecordValue): RecordValue {
+  if (!context.owner) throw new Error("Queue consumer policies require an owner session");
+  const store = automationStore(context);
+  const queue = queueRow(context, input);
+  const minConcurrency = integer(input.minConcurrency, "minConcurrency", 1, 100);
+  const maxConcurrency = integer(input.maxConcurrency, "maxConcurrency", 1, 100);
+  if (minConcurrency > maxConcurrency) throw new Error("minConcurrency must not exceed maxConcurrency");
+  const targetBacklogPerConsumer = integer(input.targetBacklogPerConsumer, "targetBacklogPerConsumer", 1, 10_000);
+  const maxOldestAgeSeconds = integer(input.maxOldestAgeSeconds, "maxOldestAgeSeconds", 1, 86_400);
+  const cooldownSeconds = integer(input.cooldownSeconds ?? 30, "cooldownSeconds", 5, 3_600);
+  const stamp = now();
+  store.db.prepare(`INSERT INTO automation_queue_consumer_policies(queue_id,min_concurrency,max_concurrency,target_backlog_per_consumer,max_oldest_age_seconds,cooldown_seconds,current_concurrency,last_adjusted_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(queue_id) DO UPDATE SET min_concurrency=excluded.min_concurrency,max_concurrency=excluded.max_concurrency,target_backlog_per_consumer=excluded.target_backlog_per_consumer,max_oldest_age_seconds=excluded.max_oldest_age_seconds,cooldown_seconds=excluded.cooldown_seconds,current_concurrency=MIN(MAX(automation_queue_consumer_policies.current_concurrency,excluded.min_concurrency),excluded.max_concurrency),last_adjusted_at=excluded.last_adjusted_at`)
+    .run(queue.id, minConcurrency, maxConcurrency, targetBacklogPerConsumer, maxOldestAgeSeconds, cooldownSeconds, minConcurrency, stamp);
+  return queueConsumerStatus(context, { queueId: String(queue.id) });
+}
+
+function queueConsumerStatus(context: PlatformContext, input: RecordValue): RecordValue {
+  const store = automationStore(context);
+  const queue = queueRow(context, input);
+  const evaluated = adjustConsumerPolicy(store, String(queue.id));
+  if (!evaluated) return { queueId: String(queue.id), enabled: false, ...queueMetrics(store, String(queue.id)) };
+  const { policy, metrics } = evaluated;
+  return { queueId: String(queue.id), enabled: true, ...metrics, ...policy, availableDeliverySlots: Math.max(0, policy.currentConcurrency - metrics.leased) };
+}
+
+function removeConsumer(context: PlatformContext, input: RecordValue): RecordValue {
+  if (!context.owner) throw new Error("Queue consumer policies require an owner session");
+  const store = automationStore(context);
+  const queue = queueRow(context, input);
+  store.db.prepare("DELETE FROM automation_queue_consumer_policies WHERE queue_id = ?").run(queue.id);
+  return { queueId: String(queue.id), removed: true };
+}
+
 function receive(context: PlatformContext, input: RecordValue): RecordValue[] {
   const store = automationStore(context);
   const queue = queueRow(context, input);
   if (Number(queue.paused)) return [];
-  const limit = integer(input.limit ?? 1, "limit", 1, 100);
+  const requestedLimit = integer(input.limit ?? 1, "limit", 1, 100);
   const visibility = integer(
     input.visibilitySeconds ?? 30,
     "visibilitySeconds",
@@ -398,6 +500,14 @@ function receive(context: PlatformContext, input: RecordValue): RecordValue[] {
     3600,
   );
   const stamp = now();
+  const evaluated = adjustConsumerPolicy(store, String(queue.id), stamp);
+  // A configured consumer policy is an explicit, queue-wide lease ceiling.
+  // It prevents a fast polling consumer from taking more work than the
+  // adaptive delivery budget while allowing independent consumers to share it.
+  const limit = evaluated
+    ? Math.min(requestedLimit, Math.max(0, evaluated.policy.currentConcurrency - evaluated.metrics.leased))
+    : requestedLimit;
+  if (limit === 0) return [];
   const rows = store.db
     .prepare(
       "SELECT id, body_json, attempts FROM automation_messages WHERE queue_id = ? AND ((state = 'ready' AND available_at <= ?) OR (state = 'leased' AND lease_until <= ?)) ORDER BY created_at LIMIT ?",
@@ -1380,10 +1490,13 @@ export async function execute(
             "SELECT * FROM automation_queues WHERE environment_id = ? AND group_id = ? ORDER BY name",
           )
           .all(context.environmentId, context.groupId) as Row[]
-      ).map(publicQueue);
+      ).map((row) => publicQueue(row, store));
     }
     if (action === "send") return send(context, input);
     if (action === "receive") return receive(context, input);
+    if (action === "configureConsumer") return configureConsumer(context, input);
+    if (action === "consumerStatus") return queueConsumerStatus(context, input);
+    if (action === "removeConsumer") return removeConsumer(context, input);
     if (action === "ack" || action === "nack")
       return messageAct(context, input, action);
     if (action === "replay") {

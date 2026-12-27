@@ -30,6 +30,7 @@ import {
   validateRpcEnvironment,
 } from "./rpc-contract.ts";
 import { rpcEnvironment, rpcSecrets } from "./rpc-runtime.ts";
+import { installStatusIncidents } from "./status-incidents.ts";
 
 const deployDiagnosticTtlMs = 7 * 24 * 60 * 60_000;
 const deployDiagnosticRowLimit = 256;
@@ -160,6 +161,16 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS operation_dependencies_target ON operation_dependencies(depends_on_operation_id);
       CREATE TABLE IF NOT EXISTS audit_events (id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT, detail TEXT, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS status_pages (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        environment_id TEXT,
+        service_ids_json TEXT NOT NULL,
+        display_names_json TEXT NOT NULL DEFAULT '{}',
+        published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)),
+        public_id TEXT UNIQUE,
+        updated_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS github_app_sources (
         service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
         repository TEXT NOT NULL
@@ -178,6 +189,7 @@ export class Store {
     this.ensureColumn("users", "email", "TEXT");
     this.ensureColumn("users", "display_name", "TEXT");
     this.ensureColumn("sessions", "revoked_at", "INTEGER");
+    this.ensureColumn("status_pages", "display_names_json", "TEXT NOT NULL DEFAULT '{}'");
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users(email) WHERE email IS NOT NULL;",
     );
@@ -212,6 +224,7 @@ export class Store {
     this.ensureColumn("environments", "source_environment_id", "TEXT");
     this.ensureColumn("environments", "expires_at", "INTEGER");
     this.ensureColumn("environments", "closed_at", "INTEGER");
+    installStatusIncidents(this.db);
     this.db.prepare(
       "UPDATE environments SET protected = 1 WHERE lower(name) IN ('production', 'prod')",
     ).run();
@@ -1141,6 +1154,34 @@ export class Store {
       throw error;
     }
     return { serviceId, operationId };
+  }
+  /** Explicitly applies the public application-auth configuration to a service.
+   * The value is an identifier only. Credentials and end-user sessions are never
+   * added to the service environment. */
+  applyAppAuthBinding(
+    serviceId: string,
+    appId: string,
+    apiOrigin: string,
+  ): { serviceId: string; operationId: string } {
+    if (!/^[0-9a-f-]{36}$/i.test(appId)) throw new Error("Application authentication ID is invalid");
+    let publicOrigin: string;
+    try {
+      const parsed = new URL(apiOrigin);
+      if (parsed.origin !== apiOrigin || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) throw new Error();
+      publicOrigin = parsed.origin;
+    } catch { throw new Error("Application authentication API origin is invalid"); }
+    const current = this.serviceWithSpec(serviceId);
+    if (!current) throw new Error("Service not found");
+    const declared = this.resources.revisionVariables(current.revisionId);
+    const configured = declared.KNOTPLANE_APP_AUTH_ID;
+    if (configured && configured !== appId) {
+      throw new Error("Service is already linked to another application authentication configuration");
+    }
+    return this.deploy(
+      serviceId,
+      { ...current.spec, variables: { ...declared, KNOTPLANE_APP_AUTH_ID: appId, KNOTPLANE_APP_AUTH_API_ORIGIN: publicOrigin } },
+      `app-auth-binding:${appId}:${current.revisionId}`,
+    );
   }
   rollback(
     serviceId: string,

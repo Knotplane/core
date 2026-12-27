@@ -2,13 +2,13 @@ import { DeployFailure } from "../shared/deploy-diagnostics.ts";
 import type { AgentClient } from "./agent-client.ts";
 import type { Store } from "./store.ts";
 import { collectRpcUsage } from "./rpc-runtime.ts";
-import { CloudflareReconciler } from "./cloudflare.ts";
 import type { GitHubSource, PreparedGitHubSource } from "./github-source.ts";
 import {
   hasRoutePolicies,
   publicRouteTarget,
   synchronizeService,
 } from "./route-policies.ts";
+import { CloudflareReconciler } from "./cloudflare.ts";
 
 export class Reconciler {
   private active = false;
@@ -68,19 +68,19 @@ export class Reconciler {
           return;
         }
       }
+      let cloudflareTunnel: { tunnelId: string; tunnelToken: string } | null = null;
+      if (service.desired === "running" && service.spec.exposure?.kind === "cloudflare") {
+        try {
+          cloudflareTunnel = await this.cloudflare.prepareService(service.spec.domains);
+          await this.agent.ensureCloudflareConnector({ tunnelId: cloudflareTunnel.tunnelId, token: cloudflareTunnel.tunnelToken });
+        } catch (error) {
+          this.store.deferOperation(operation, error instanceof Error ? error.message : "Cloudflare Tunnel is unavailable", 30_000);
+          return;
+        }
+      }
       if (!this.store.startOperation(operation.id)) return;
       let githubSource: PreparedGitHubSource | null = null;
       try {
-        let cloudflareTunnel: { tunnelId: string; tunnelToken: string } | null = null;
-        if (service.desired === "running" && service.spec.exposure?.kind === "cloudflare") {
-          try {
-            cloudflareTunnel = await this.cloudflare.prepareService(service.spec.domains);
-            await this.agent.ensureCloudflareConnector({ tunnelId: cloudflareTunnel.tunnelId, token: cloudflareTunnel.tunnelToken });
-          } catch (error) {
-            this.store.deferOperation(operation, error instanceof Error ? error.message : "Cloudflare Tunnel is unavailable", 30_000);
-            return;
-          }
-        }
         let policyEnabled = hasRoutePolicies(this.store, service.id);
         let policyTarget = policyEnabled
           ? publicRouteTarget(this.store, service.id)
@@ -155,6 +155,8 @@ export class Reconciler {
           await synchronizeService(this.store, this.agent, service);
         }
         this.store.completeOperation(operation, result);
+        // Public Cloudflare state is driven only by an applied revision. A
+        // failed candidate therefore cannot displace the prior public route.
         if (service.spec.exposure?.kind === "cloudflare" || this.store.cloudflareDnsRecords().some((record) => record.serviceId === service.id)) {
           await this.cloudflare.reconcileRoutes().catch(() => undefined);
         }

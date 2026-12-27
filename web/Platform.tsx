@@ -11,6 +11,7 @@ import {
 import { ObservabilityPanel } from "./PlatformObservability";
 import { PlatformAutomation } from "./PlatformAutomation";
 import { PlatformTeam } from "./PlatformTeam";
+import { PlatformAppAuth } from "./PlatformAppAuth";
 import { PlatformRuntime } from "./PlatformRuntime";
 import {
   TrafficAnalytics,
@@ -46,6 +47,7 @@ type Props = {
   onTab: (tab: string | null) => void;
   onRefresh: () => void;
   toast: (message: string, error?: boolean) => void;
+  onOpenNativeService?: (serviceId: string, environmentId: string) => void;
 };
 type Group = {
   id: string;
@@ -81,6 +83,7 @@ const tabs = [
   ["overview", "運用"],
   ["observability", "監視"],
   ["team", "チーム"],
+  ["app-auth", "アプリ認証"],
   ["routes", "Route"],
   ["config", "Config"],
   ["media", "Media"],
@@ -434,7 +437,7 @@ function Modal(
 }
 
 export function Platform(
-  { projectId, environmentId, tab, onTab, onRefresh, toast }: Props,
+  { projectId, environmentId, tab, onTab, onRefresh, toast, onOpenNativeService }: Props,
 ) {
   const [state, setState] = useState<PlatformState | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
@@ -1055,6 +1058,9 @@ export function Platform(
         <ObservabilityPanel
           data={observability}
           error={observabilityError}
+          projectId={projectId}
+          environmentId={environmentId}
+          onOpenNativeService={onOpenNativeService}
           exportMetrics={async () => {
             const result = await api<PlatformItem>(
               "/observability/metrics/export",
@@ -1077,6 +1083,15 @@ export function Platform(
           retry={() => setReloadGeneration((generation) => generation + 1)}
         />
       </div>
+    );
+  } else if (activeTab === "app-auth") {
+    content = (
+      <PlatformAppAuth
+        projectId={projectId}
+        environmentId={environmentId}
+        services={array<PlatformItem>(state?.services).filter((service) => service.environmentId === environmentId)}
+        done={done}
+      />
     );
   } else if (activeTab === "automation") {
     content = (

@@ -592,10 +592,10 @@ export class TraefikRoutePublisher {
     await this.waitForPropagation();
   }
 
-  async unpublish(serviceId: string): Promise<void> {
+  async unpublish(serviceId: string, waitForPropagation = true): Promise<void> {
     if (!isUuid(serviceId)) throw new Error("Service ID must be a UUID");
     await rm(this.routePath(serviceId), { force: true });
-    await this.waitForPropagation();
+    if (waitForPropagation) await this.waitForPropagation();
   }
 
   private routePath(serviceId: string): string {

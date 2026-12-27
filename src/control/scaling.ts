@@ -15,6 +15,11 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const maximumReplicas = 16;
 
 type Row = Record<string, unknown>;
+export type AutoscalePolicy = {
+  targetCpuPercent?: number;
+  targetConcurrency?: number;
+  cooldownMs: number;
+};
 type ScalePolicy = {
   serviceId: string;
   replicas: number;
@@ -23,6 +28,7 @@ type ScalePolicy = {
   idleMs: number | null;
   wakeTimeoutMs: number;
   wakeConcurrency: number;
+  autoscale: AutoscalePolicy | null;
   updatedAt: number;
 };
 
@@ -62,6 +68,10 @@ function integer(value: unknown, name: string, minimum: number, maximum: number)
 }
 
 function policy(row: Row): ScalePolicy {
+  let autoscale: AutoscalePolicy | null = null;
+  if (typeof row.autoscale_json === "string" && row.autoscale_json) {
+    try { autoscale = JSON.parse(row.autoscale_json) as AutoscalePolicy; } catch { autoscale = null; }
+  }
   return {
     serviceId: String(row.service_id),
     replicas: Number(row.replicas),
@@ -70,6 +80,7 @@ function policy(row: Row): ScalePolicy {
     idleMs: row.idle_ms === null ? null : Number(row.idle_ms),
     wakeTimeoutMs: Number(row.wake_timeout_ms ?? 30_000),
     wakeConcurrency: Number(row.wake_concurrency ?? 16),
+    autoscale,
     updatedAt: Number(row.updated_at),
   };
 }
@@ -92,6 +103,7 @@ export function install(store: PlatformDeps["store"]): void {
       max_replicas INTEGER NOT NULL DEFAULT 16 CHECK(max_replicas BETWEEN 0 AND 16),
       wake_timeout_ms INTEGER NOT NULL DEFAULT 30000 CHECK(wake_timeout_ms BETWEEN 1000 AND 120000),
       wake_concurrency INTEGER NOT NULL DEFAULT 16 CHECK(wake_concurrency BETWEEN 1 AND 64),
+      autoscale_json TEXT,
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS scale_policies_scope ON scale_policies(environment_id, group_id);
@@ -107,6 +119,8 @@ export function install(store: PlatformDeps["store"]): void {
     store.db.exec("ALTER TABLE scale_policies ADD COLUMN wake_timeout_ms INTEGER NOT NULL DEFAULT 30000");
   if (!columns.some((column) => column.name === "wake_concurrency"))
     store.db.exec("ALTER TABLE scale_policies ADD COLUMN wake_concurrency INTEGER NOT NULL DEFAULT 16");
+  if (!columns.some((column) => column.name === "autoscale_json"))
+    store.db.exec("ALTER TABLE scale_policies ADD COLUMN autoscale_json TEXT");
   // An earlier idle policy stopped all replicas. Preserve that scale-to-zero
   // behavior while non-idle policies keep their fixed active target.
   store.db.exec("UPDATE scale_policies SET min_replicas = CASE WHEN idle_ms IS NULL THEN replicas ELSE 0 END, max_replicas = replicas WHERE min_replicas = 0 AND max_replicas = 16");
@@ -130,6 +144,7 @@ function service(context: PlatformContext, serviceId: string): ServiceRow {
   // reachable. A wake proxy is public-only and cannot safely stand in for
   // RPC's authenticated private transport.
   if (spec.rpc) throw new Error("An RPC provider cannot use the scale policy");
+  if (spec.volumes?.length) throw new Error("A service with volumes cannot use the scale policy");
   return { ...publicService, projectId: context.projectId, spec } as ServiceRow;
 }
 
@@ -181,7 +196,18 @@ async function removeAgentScale(
     throw new Error("GitHub App scale removal did not restore its primary revision");
 }
 
-function validatePolicy(input: Row): { replicas: number; minReplicas: number; maxReplicas: number; idleMs: number | null; wakeTimeoutMs: number; wakeConcurrency: number } {
+function validateAutoscale(value: unknown, current: ServiceRow): AutoscalePolicy | null {
+  if (value === undefined || value === null) return null;
+  const input = record(value);
+  if (Object.keys(input).some((key) => key !== "targetCpuPercent" && key !== "targetConcurrency" && key !== "cooldownMs")) throw new Error("autoscale is invalid");
+  const targetCpuPercent = input.targetCpuPercent === undefined ? undefined : integer(input.targetCpuPercent, "targetCpuPercent", 10, 95);
+  const targetConcurrency = input.targetConcurrency === undefined ? undefined : integer(input.targetConcurrency, "targetConcurrency", 1, 10_000);
+  if (targetCpuPercent === undefined && targetConcurrency === undefined) throw new Error("autoscale requires a CPU or concurrency target");
+  if (!current.spec.limits.cpu || !current.spec.limits.memoryMB) throw new Error("Autoscaling requires CPU and memory limits");
+  return { ...(targetCpuPercent === undefined ? {} : { targetCpuPercent }), ...(targetConcurrency === undefined ? {} : { targetConcurrency }), cooldownMs: input.cooldownMs === undefined ? 60_000 : integer(input.cooldownMs, "cooldownMs", 10_000, 3_600_000) };
+}
+
+function validatePolicy(input: Row, current: ServiceRow): { replicas: number; minReplicas: number; maxReplicas: number; idleMs: number | null; wakeTimeoutMs: number; wakeConcurrency: number; autoscale: AutoscalePolicy | null } {
   const replicas = integer(input.replicas, "replicas", 0, maximumReplicas);
   const idleRequested = input.idleMs !== undefined && input.idleMs !== null;
   const minReplicas = input.minReplicas === undefined ? (idleRequested ? 0 : replicas) : integer(input.minReplicas, "minReplicas", 0, maximumReplicas);
@@ -197,6 +223,7 @@ function validatePolicy(input: Row): { replicas: number; minReplicas: number; ma
     replicas, minReplicas, maxReplicas, idleMs,
     wakeTimeoutMs: input.wakeTimeoutMs === undefined ? 30_000 : integer(input.wakeTimeoutMs, "wakeTimeoutMs", 1_000, 120_000),
     wakeConcurrency: input.wakeConcurrency === undefined ? 16 : integer(input.wakeConcurrency, "wakeConcurrency", 1, 64),
+    autoscale: validateAutoscale(input.autoscale, current),
   };
 }
 
@@ -206,10 +233,10 @@ function persistPolicy(
   next: ReturnType<typeof validatePolicy>,
   now: number,
 ): void {
-  context.store.db.prepare(`INSERT INTO scale_policies(service_id,project_id,environment_id,group_id,revision_id,replicas,idle_ms,min_replicas,max_replicas,wake_timeout_ms,wake_concurrency,updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(service_id) DO UPDATE SET group_id = excluded.group_id, revision_id = excluded.revision_id, replicas = excluded.replicas, idle_ms = excluded.idle_ms, min_replicas = excluded.min_replicas, max_replicas = excluded.max_replicas, wake_timeout_ms = excluded.wake_timeout_ms, wake_concurrency = excluded.wake_concurrency, updated_at = excluded.updated_at`)
-    .run(current.id, context.projectId, context.environmentId, context.groupId, current.revisionId, next.replicas, next.idleMs, next.minReplicas, next.maxReplicas, next.wakeTimeoutMs, next.wakeConcurrency, now);
+  context.store.db.prepare(`INSERT INTO scale_policies(service_id,project_id,environment_id,group_id,revision_id,replicas,idle_ms,min_replicas,max_replicas,wake_timeout_ms,wake_concurrency,autoscale_json,updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(service_id) DO UPDATE SET group_id = excluded.group_id, revision_id = excluded.revision_id, replicas = excluded.replicas, idle_ms = excluded.idle_ms, min_replicas = excluded.min_replicas, max_replicas = excluded.max_replicas, wake_timeout_ms = excluded.wake_timeout_ms, wake_concurrency = excluded.wake_concurrency, autoscale_json = excluded.autoscale_json, updated_at = excluded.updated_at`)
+    .run(current.id, context.projectId, context.environmentId, context.groupId, current.revisionId, next.replicas, next.idleMs, next.minReplicas, next.maxReplicas, next.wakeTimeoutMs, next.wakeConcurrency, next.autoscale === null ? null : JSON.stringify(next.autoscale), now);
 }
 
 function ingressOwner(store: PlatformDeps["store"], serviceId: string): "route" | "scale" | null {
@@ -259,7 +286,7 @@ function explicitGroupIsActive(context: PlatformContext): boolean {
 }
 
 function policyStillMatches(store: PlatformDeps["store"], snapshot: Row): boolean {
-  const current = store.db.prepare("SELECT group_id, revision_id, replicas, idle_ms, min_replicas, max_replicas, wake_timeout_ms, wake_concurrency FROM scale_policies WHERE service_id = ?").get(String(snapshot.service_id)) as Row | undefined;
+  const current = store.db.prepare("SELECT group_id, revision_id, replicas, idle_ms, min_replicas, max_replicas, wake_timeout_ms, wake_concurrency, autoscale_json FROM scale_policies WHERE service_id = ?").get(String(snapshot.service_id)) as Row | undefined;
   return Boolean(current &&
     String(current.group_id) === String(snapshot.group_id) &&
     String(current.revision_id) === String(snapshot.revision_id) &&
@@ -268,7 +295,8 @@ function policyStillMatches(store: PlatformDeps["store"], snapshot: Row): boolea
     Number(current.min_replicas) === Number(snapshot.min_replicas) &&
     Number(current.max_replicas) === Number(snapshot.max_replicas) &&
     Number(current.wake_timeout_ms) === Number(snapshot.wake_timeout_ms) &&
-    Number(current.wake_concurrency) === Number(snapshot.wake_concurrency));
+    Number(current.wake_concurrency) === Number(snapshot.wake_concurrency) &&
+    String(current.autoscale_json ?? "") === String(snapshot.autoscale_json ?? ""));
 }
 
 function scopedService(deps: PlatformDeps, row: Row): { context: PlatformContext; service: ServiceRow } | null {
@@ -294,12 +322,12 @@ function scopedService(deps: PlatformDeps, row: Row): { context: PlatformContext
  */
 export async function cleanupGroup(deps: PlatformDeps, groupId: string): Promise<void> {
   install(deps.store);
-  const policies = deps.store.db.prepare("SELECT service_id, project_id, environment_id, group_id, revision_id, replicas, idle_ms, min_replicas, max_replicas, wake_timeout_ms, wake_concurrency FROM scale_policies WHERE group_id = ? ORDER BY service_id").all(groupId) as Row[];
+  const policies = deps.store.db.prepare("SELECT * FROM scale_policies WHERE group_id = ? ORDER BY service_id").all(groupId) as Row[];
   for (const snapshot of policies) {
     await serializeService(deps.store, String(snapshot.service_id), async () => {
       // Re-read after acquiring the service writer. A different active Group
       // may have configured this service while this cleanup was waiting.
-      const current = deps.store.db.prepare("SELECT service_id, project_id, environment_id, group_id, revision_id, replicas, idle_ms, min_replicas, max_replicas, wake_timeout_ms, wake_concurrency FROM scale_policies WHERE service_id = ? AND group_id = ?").get(String(snapshot.service_id), groupId) as Row | undefined;
+      const current = deps.store.db.prepare("SELECT * FROM scale_policies WHERE service_id = ? AND group_id = ?").get(String(snapshot.service_id), groupId) as Row | undefined;
       if (!current) return;
       const scoped = scopedService(deps, current);
       if (!scoped) {
@@ -330,7 +358,7 @@ export async function execute(context: PlatformContext, domain: string, action: 
   install(context.store);
   const input = record(raw);
   if (action === "list") {
-    return (context.store.db.prepare("SELECT service_id, replicas, idle_ms, min_replicas, max_replicas, wake_timeout_ms, wake_concurrency, updated_at FROM scale_policies WHERE environment_id = ? AND group_id = ? ORDER BY updated_at DESC").all(context.environmentId, context.groupId) as Row[]).map(policy);
+    return (context.store.db.prepare("SELECT * FROM scale_policies WHERE environment_id = ? AND group_id = ? ORDER BY updated_at DESC").all(context.environmentId, context.groupId) as Row[]).map(policy);
   }
   const serviceId = typeof input.serviceId === "string" ? input.serviceId : "";
   const current = service(context, serviceId);
@@ -345,7 +373,7 @@ export async function execute(context: PlatformContext, domain: string, action: 
     }
     if (hasInboundPrivateLink(context, current))
       throw new Error("A service with private links cannot use the scale policy");
-    const next = validatePolicy(input);
+    const next = validatePolicy(input, current);
     const now = Date.now();
     const previous = context.store.db.prepare(
       "SELECT * FROM scale_policies WHERE service_id=?",
@@ -390,6 +418,7 @@ export async function execute(context: PlatformContext, domain: string, action: 
           maxReplicas: Number(previous.max_replicas),
           wakeTimeoutMs: Number(previous.wake_timeout_ms),
           wakeConcurrency: Number(previous.wake_concurrency),
+          ...(previous.autoscale_json ? { autoscale: JSON.parse(String(previous.autoscale_json)) } : {}),
         }).catch(() => undefined);
       } else await removeAgentScale(context, current).catch(() => undefined);
       atomicScaleWrite(context.store, () => {
@@ -420,7 +449,7 @@ export async function execute(context: PlatformContext, domain: string, action: 
     return { ...next, serviceId: current.id, updatedAt: now, status: result };
   }
   if (action === "status") {
-    const currentPolicy = context.store.db.prepare("SELECT service_id, replicas, idle_ms, min_replicas, max_replicas, wake_timeout_ms, wake_concurrency, updated_at FROM scale_policies WHERE service_id = ? AND environment_id = ? AND group_id = ?").get(current.id, context.environmentId, context.groupId) as Row | undefined;
+    const currentPolicy = context.store.db.prepare("SELECT * FROM scale_policies WHERE service_id = ? AND environment_id = ? AND group_id = ?").get(current.id, context.environmentId, context.groupId) as Row | undefined;
     if (!currentPolicy) return null;
     return context.agent.platform("scaling", "status", { serviceId: current.id });
   }
@@ -453,7 +482,7 @@ export async function execute(context: PlatformContext, domain: string, action: 
 
 export async function tick(deps: PlatformDeps): Promise<void> {
   install(deps.store);
-  const rows = deps.store.db.prepare("SELECT service_id, project_id, environment_id, group_id, revision_id, replicas, idle_ms, min_replicas, max_replicas, wake_timeout_ms, wake_concurrency FROM scale_policies ORDER BY updated_at").all() as Row[];
+  const rows = deps.store.db.prepare("SELECT * FROM scale_policies ORDER BY updated_at").all() as Row[];
   for (const row of rows) {
     await serializeService(deps.store, String(row.service_id), async () => {
     // The row snapshot can outlive an owner removal or a reconfiguration by a
@@ -511,6 +540,7 @@ export async function tick(deps: PlatformDeps): Promise<void> {
         replicas: Number(row.replicas), idleMs: row.idle_ms === null ? null : Number(row.idle_ms),
         minReplicas: Number(row.min_replicas), maxReplicas: Number(row.max_replicas),
         wakeTimeoutMs: Number(row.wake_timeout_ms), wakeConcurrency: Number(row.wake_concurrency),
+        ...(row.autoscale_json ? { autoscale: JSON.parse(String(row.autoscale_json)) } : {}),
       }).then(() => true, () => false);
       if (synced)
         deps.store.db.prepare("UPDATE scale_policies SET revision_id = ?, updated_at = ? WHERE service_id = ?").run(full.revisionId, Date.now(), full.id);
