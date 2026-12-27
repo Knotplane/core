@@ -51,6 +51,34 @@ printf '%s' "$KNOTPLANE_PASSWORD" | npm run knotplane -- login --url http://127.
 npm run knotplane -- state --url http://127.0.0.1:4310/api/v1
 ```
 
+## アプリ利用者の認証
+
+管理画面の「アプリ認証」では、ProjectとEnvironmentに属するサービスへ利用者用の認証を追加できます。Knotplaneのownerやチームメンバーとは別のユーザーテーブルとセッションを使うため、アプリ利用者がControl Planeを操作する権限は持ちません。
+
+設定時にアプリの正確なOriginを登録します。公開APIはそのOriginからのブラウザリクエストだけを受け付けます。アプリは次のJSON APIを使います。返された `token` はアプリ側で利用者のセッションとして保護して保持し、確認とログアウトでは `Authorization: Bearer <token>` を送ります。
+
+```text
+POST /api/v1/app-auth/public/apps/<app-id>/sign-up
+POST /api/v1/app-auth/public/apps/<app-id>/login
+POST /api/v1/app-auth/public/apps/<app-id>/session
+POST /api/v1/app-auth/public/apps/<app-id>/logout
+POST /api/v1/app-auth/public/apps/<app-id>/password-reset/complete
+```
+
+利用者の `password-reset/request` は常に同じ受理結果を返します。登録済みメールアドレスだけが管理画面の保留一覧に入り、管理者はそこから1時間で失効し一度しか使えないパスワード再設定URLを発行できます。URLのトークンはfragmentに含めるため、アプリのサーバーやRefererには送られません。アプリの再設定画面でfragmentを読み取り、`password-reset/complete` へTLSで送信してください。
+
+登録、ログイン、再設定、OAuthはアプリ全体・接続元socket・利用者候補の各単位で短時間の受信枠を持ちます。Control Planeは未構成の転送ヘッダーを接続元として信頼しません。
+
+対象サービスを選んだ後に「対象サービスへ適用」を実行すると、そのサービスは新revisionとして再デプロイされ、`KNOTPLANE_APP_AUTH_ID` にアプリ認証IDが渡ります。アプリはこの値を使って公開認証APIのパスを構成できます。OAuth Secret、利用者のパスワード、セッションはサービス環境変数に渡しません。
+
+GitHub OAuthを有効にする場合は、GitHub OAuth Appに表示されるCallback URLとして次を登録します。
+
+```text
+https://<control-domain>/api/v1/app-auth/apps/<app-id>/oauth/github/callback
+```
+
+アプリから `oauth/github/start` を呼び、利用者をGitHubへ遷移させます。Callback後にアプリURLへ戻る `kp_app_auth_code` は一度だけ交換できます。Client SecretはControlの暗号化Vaultに保存され、画面や一覧APIには返しません。
+
 Web サービスでは `port`、`domains`、環境変数、resource binding、CPU/メモリ/PID
 上限を指定できます。binding は同一 environment の PostgreSQL/Valkey
 にだけ接続でき、接続情報はサービス実行時に注入されます。画面/API の state
@@ -156,9 +184,132 @@ App importの永続マーカーがあるサービスは、Appの切断後にア�
 GitHub Appを使わない既存の手動Git接続でprivate sourceをビルドする場合だけ、従来の
 operator管理アーカイブミラーが必要です。
 
+既存のDocker Compose構成は、Canvasの「作成」から **Docker Compose** を選び、
+`compose.yaml` を貼り付けて取り込みます。Knotplaneはこの入力を解析するだけで、
+`docker compose`、`command`、`entrypoint`、ホストパスを実行しません。対応するimage、
+port宣言、環境変数、Compose内の依存関係、名前付きVolume、PostgreSQL/MySQL/MariaDB/
+Valkeyは取り込み計画に表示されます。ホストpath、privileged、build、secrets、configs、
+deploy、restart、working_dir、user、read_only、cap_drop、ulimitsとそのネストした値は
+計画で一件ずつ明示され、確認後に手動設定します。Composeのportはそのまま公開されません。
+取り込み確認でサービスごとに、内部ネットワークだけ、Traefikのドメイン、Cloudflare Tunnel、
+または`127.0.0.1`にbindするhost TCP portを明示的に選べます。既定は内部ネットワークだけです。
+適用は計画のfingerprintを確認した明示操作でのみ行われ、新規ProjectとEnvironmentを作成します。
+既存のComposeを停止・変更しないため、初回取り込みの停止時間はありません。切替時の停止時間や
+データ移行は、生成されたKnotplaneサービスを確認してから運用者が計画します。
+
 デモサービスは `knotplane-demo:local`、port `3000`、`/health` で動作します。Web
 として `port: 3000` を指定し、`demo.localhost` のような `.localhost` domain
 を割り当てた場合は `https://demo.localhost:8443/health` で確認できます。
+
+## 公開方式と Cloudflare Tunnel
+
+Web service は用途に合わせて次の公開方式を選べます。既存serviceで `exposure`
+を指定していない場合は、従来どおり `domains` があればTraefik経由で公開し、host
+portは作りません。
+
+```json
+{
+  "kind": "web",
+  "image": "example:latest",
+  "port": 3000,
+  "domains": ["api.example.com"],
+  "exposure": { "kind": "traefik" }
+}
+```
+
+`traefik` はKnotplane ingressの80/443でdomainを振り分けます。既存のACME運用や
+直接のreverse proxyを継続する場合に使います。
+
+```json
+{
+  "kind": "web",
+  "image": "example:latest",
+  "port": 3000,
+  "domains": [],
+  "exposure": { "kind": "direct", "hostPort": 4300, "bindAddress": "192.168.1.20" }
+}
+```
+
+`direct` はserviceのcontainer portを指定したhost IPv4とportへ割り当てます。
+`bindAddress` を省略すると `127.0.0.1` になり、`0.0.0.0` またはLANのIPv4も
+指定できます。direct serviceにdomainは設定できません。同じhost addressとportは
+Dockerが排他するため、衝突したdeployは失敗します。revision切替では同じportを
+引き継ぐため、旧revisionを停止してから新revisionを起動します。
+
+```json
+{
+  "kind": "web",
+  "image": "example:latest",
+  "port": 3000,
+  "domains": [],
+  "exposure": { "kind": "cloudflare" }
+}
+```
+
+`cloudflare` は `cloudflared → Knotplane Traefik → service` で公開します。Tunnelを
+設定済みなら空の `domains` は新規service作成時に
+`<service-name>-<short-id>.<zone-name>` へ自動割当します。複数domainを明示した場合も
+同じserviceへ設定できます。公開portをhostへ開ける必要はありません。
+
+Cloudflare DNSで管理しているzoneを用意し、Knotplane ownerとして管理画面の
+Networkingからaccount ID、zone ID、zone name、tunnel name、API tokenを登録します。
+APIでは `PUT /api/v1/networking/cloudflare` に次を送ります。更新時に`apiToken`を
+省略すると保存済みtokenを保持します。tokenは暗号化してSQLiteとは別のhost keyで保存し、
+read APIやstateには返しません。
+
+```json
+{
+  "accountId": "<Cloudflare account ID>",
+  "zoneId": "<Cloudflare zone ID>",
+  "zoneName": "example.com",
+  "tunnelName": "knotplane-home",
+  "apiToken": "<scoped API token>"
+}
+```
+
+API tokenにはCloudflare accountの **Cloudflare Tunnel Edit** と、対象zoneの
+**DNS Edit** が必要です。hostからCloudflareのoutbound TCP/UDP 7844へ到達できる
+必要があります。Knotplaneは最初のCloudflare serviceを同期する時にhostあたり1本の
+remotely managed tunnelを作成し、connector tokenでmanagement Docker network上の
+`cloudflared` containerを維持します。`KNOTPLANE_CLOUDFLARED_IMAGE` には
+`cloudflare/cloudflared@sha256:<digest>` のような不変digestを指定します。tagだけの
+imageはconnectorを起動しません。token変更時はconnectorを作り直します。
+
+Tunnel connectorからTraefikへの接続もHTTPSで検証します。最初のconnector起動時に
+Knotplane Agentが専用の内部CAと`tunnel-origin.knotplane.internal`用の証明書を作成します。
+CA秘密鍵はAgent専用volume、証明書の秘密鍵はAgentが書き込みTraefikだけが読み込むvolume、
+CA証明書はcloudflaredのread-only volumeに分離されます。cloudflaredはこのCAと固定SNIを使うため、management
+network上の別コンテナはTraefikを偽装できません。利用者による証明書の準備やACMEの設定は
+不要です。Agentは証明書の残り有効期間が30日未満になると新しいleaf証明書を生成し、
+Traefikの動的設定を原子的に差し替えます。CAを更新した場合はconnectorも作り直して、新しい
+CA bundleを確実に読み込みます。CA更新時は旧CAと新CAを同じbundleに残したままconnectorを
+再起動し、その後にTraefikを新しいleafへ切り替えるため、途中でAgentが停止しても前の経路を
+維持した状態から同期を再開できます。切替完了後は現行CAだけを含むbundleでconnectorをもう一度
+起動し、以前のCA、鍵、leaf証明書を回収します。
+
+Cloudflare設定とserviceのdesired stateからTunnel ingress、proxied CNAME、connectorを
+同期します。CNAMEはKnotplaneが作成したrecordだけを記録して削除します。すでに同名の
+DNS recordがある場合は所有権を引き継がず、service operationを失敗させます。Tunnelを
+接続済みのままaccount、zone、zone name、tunnel nameを変えることはできません。古い
+外部resourceを孤立させないため、先に既存Tunnelを切断してください。
+
+`GET /api/v1/networking/cloudflare` は公開設定に加え、Cloudflare Tunnel APIが返す
+接続数を `connection` として返します。`healthy` は1本以上のconnectorが観測できた状態、
+`degraded` はconnector不在、`unknown` はCloudflare APIを確認できない状態です。
+
+Tunnel準備またはconnector作成が失敗するとservice operationは30秒後に保留状態から再試行し、
+Cloudflare APIの一時障害だけでservice operationを最終失敗にしません。失敗前のTraefik routeと
+containerは新revisionへ切り替わりません。Agentが新revisionをreadinessまで完了した後だけ、
+CloudflareのrouteとDNSを更新します。DNS同期の失敗はserviceを公開せず、30秒ごとのdurableな
+再同期で復旧を続けます。Cloudflare DNS recordとTunnel設定は
+独立しているため、外部でrecordを削除すると対象domainはCloudflare側で到達不能になります。
+次の再同期でKnotplane所有recordを再作成して期待構成へ戻します。
+
+Cloudflare integrationを廃止する時は、Cloudflare公開serviceをTraefikまたはdirectへ移行して
+停止を確認した後、Knotplaneを稼働させたまま最後の再同期を完了させます。Knotplaneは記録した
+CNAMEだけを削除します。最後にCloudflare dashboardまたはAPIでTunnelを削除し、
+`KNOTPLANE_CLOUDFLARED_IMAGE` とAPI tokenをhost設定から外します。Knotplaneは他者が作成した
+DNS recordやTunnelを削除しません。
 
 ## HTTPS と ACME
 
@@ -269,6 +420,12 @@ operatorが所有する絶対パスのbind mountを設定した場合だけ有�
 P2のPlatform domainと権限・承認・Capabilityの共通ルールは
 [Platform API](docs/platform.md)です。個別のResourceと運用機能は次の資料を参照してください。
 
+- Knotplane Statusは「運用」→「監視」でオーナーが環境とサービスを選び、プロジェクトごとに1ページを公開できます。
+  初期状態は非公開です。公開すると、タイトル、選択したサービスの公開表示名（空欄なら内部名）、実行状態、生成時刻を誰でも閲覧できます。
+  公開後に `failed` への変化を検知した時刻と、次に `running` に戻った時刻を記録し、未復旧分と復旧済みの直近20件を表示します。
+  サービスを公開対象から外すとその履歴が消えます。公開停止時は全履歴を削除し、再公開時に新しいURLを発行します。
+  HTTPの応答や稼働率は測定しません。Control停止中も案内を継続するには、任意で
+  [Cloudflare Workersのミラー](status-worker/README.md)を別途設置できます。
 - Queue、Cron、Actor、Workflow、メールは[Automation](docs/automation.md)、trusted Worker、
   Session、Sandbox、Dynamic Siteは[Runtime](docs/runtime.md)、PluginとAI変更支援は
   [Extensions](docs/extensions.md)です。

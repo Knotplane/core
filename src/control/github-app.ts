@@ -41,6 +41,23 @@ export interface GitHubAppArchiveRepository {
   repository: string;
 }
 
+/** A repository selected from the App installation. It intentionally carries
+ * both immutable GitHub IDs so a user supplied owner/name can never redirect
+ * an Observability action to another repository. */
+export interface GitHubIssueRepository extends GitHubAppArchiveRepository {}
+
+export interface GitHubCreatedIssue {
+  number: number;
+  url: string;
+}
+
+export interface GitHubPullRequest {
+  number: number;
+  url: string;
+  merged: boolean;
+  mergeCommitSha: string | null;
+}
+
 interface Credentials {
   privateKey: string;
   webhookSecret: string;
@@ -186,7 +203,7 @@ export class GitHubApp implements GitHubCheckRunClient {
       hook_attributes: { url: webhookUrl, active: true },
       redirect_url: callbackUrl, setup_url: installedUrl, setup_on_update: true,
       default_events: ["push", "pull_request"],
-      default_permissions: { contents: "read", pull_requests: "read", metadata: "read", ...(this.checksEnabled ? { checks: "write" } : {}) },
+      default_permissions: { contents: "read", pull_requests: "read", metadata: "read", issues: "write", ...(this.checksEnabled ? { checks: "write" } : {}) },
     };
     const target = organization ? `https://github.com/organizations/${organization}/settings/apps/new` : "https://github.com/settings/apps/new";
     const action = new URL(target); action.searchParams.set("state", state);
@@ -387,6 +404,47 @@ export class GitHubApp implements GitHubCheckRunClient {
     });
   }
 
+  /** Creates an explicitly requested GitHub Issue with a token limited to one
+   * selected repository. Knotplane persists idempotency outside this transport. */
+  async createIssue(repository: GitHubIssueRepository, input: { title: string; body: string; labels?: string[] }): Promise<GitHubCreatedIssue> {
+    const target = this.archiveRepository(repository);
+    if (typeof input.title !== "string" || input.title.trim().length < 1 || input.title.length > 256 ||
+      typeof input.body !== "string" || input.body.length > 60_000 ||
+      (input.labels !== undefined && (!Array.isArray(input.labels) || input.labels.length > 20 || input.labels.some((label) => typeof label !== "string" || label.length < 1 || label.length > 100))))
+      throw new Error("GitHub Issue is invalid");
+    const token = await this.installationToken(target, { issues: "write" });
+    const result = record(await this.api(`/repos/${target.path}/issues`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ title: input.title.trim(), body: input.body, ...(input.labels?.length ? { labels: input.labels } : {}) }),
+    }));
+    const issueNumber = number(result.number, "issueNumber");
+    const url = string(result.html_url, "issueUrl", 2_048);
+    if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+$/.test(url)) throw new Error("GitHub Issue response is invalid");
+    return { number: issueNumber, url };
+  }
+
+  /** Reads GitHub's association for one immutable commit. This is advisory
+   * metadata for a release and never performs a merge or resolution action. */
+  async pullRequestsForCommit(repository: GitHubIssueRepository, sha: string): Promise<GitHubPullRequest[]> {
+    const target = this.archiveRepository(repository);
+    if (typeof sha !== "string" || !/^[0-9a-f]{40,64}$/i.test(sha)) throw new Error("GitHub commit SHA is invalid");
+    const token = await this.installationToken(target, { pull_requests: "read" });
+    const result = await this.api(`/repos/${target.path}/commits/${sha}/pulls`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!Array.isArray(result) || result.length > 100) throw new Error("GitHub pull request response is invalid");
+    return result.map((entry) => {
+      const item = record(entry);
+      const numberValue = number(item.number, "pullNumber");
+      const url = string(item.html_url, "pullUrl", 2_048);
+      if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/.test(url)) throw new Error("GitHub pull request response is invalid");
+      const merge = item.merge_commit_sha === null || item.merge_commit_sha === undefined ? null : string(item.merge_commit_sha, "mergeCommitSha", 64).toLowerCase();
+      if (merge !== null && !/^[0-9a-f]{40,64}$/.test(merge)) throw new Error("GitHub pull request response is invalid");
+      return { number: numberValue, url, merged: item.merged_at !== null && item.merged_at !== undefined, mergeCommitSha: merge };
+    });
+  }
+
   private row(): AppRow | null {
     const row = this.store.db.prepare("SELECT app_id, slug, public_url, install_url, webhook_url, credentials_encrypted FROM github_app_settings WHERE singleton = 1")
       .get() as AppRow | undefined;
@@ -455,7 +513,7 @@ export class GitHubApp implements GitHubCheckRunClient {
     return { installationId: repository.installationId, repositoryId: repository.repositoryId, path: `${encodeURIComponent(match[1])}/${encodeURIComponent(match[2])}` };
   }
 
-  private async installationToken(repository: { installationId: number; repositoryId: number }, permissions: { contents: "read" } | { checks: "write" } = { contents: "read" }): Promise<string> {
+  private async installationToken(repository: { installationId: number; repositoryId: number }, permissions: { contents: "read" } | { checks: "write" } | { issues: "write" } | { pull_requests: "read" } = { contents: "read" }): Promise<string> {
     const row = this.row();
     if (!row) throw new Error("GitHub App is not configured");
     const credentials = this.credentials(row);
@@ -539,8 +597,9 @@ function checkRun(input: GitHubCheckRunInput, includeHead = true): RecordValue {
     typeof input.summary !== "string" || input.summary.length < 1 || input.summary.length > 65_535 ||
     (input.conclusion !== undefined && !["success", "failure", "cancelled"].includes(input.conclusion)) ||
     (input.status === "in_progress" && input.conclusion !== undefined) ||
-    (input.status === "completed" && input.conclusion === undefined))
+    (input.status === "completed" && input.conclusion === undefined) ||
+    (input.detailsUrl !== undefined && (!/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[^\s]*)?$/.test(input.detailsUrl) || /\.localhost(?::|\/|$)/i.test(input.detailsUrl))))
     throw new Error("GitHub check run is invalid");
   return { name: input.name, external_id: input.externalId, ...(includeHead ? { head_sha: input.sha } : {}), status: input.status,
-    ...(input.conclusion ? { conclusion: input.conclusion } : {}), output: { title: input.title, summary: input.summary } };
+    ...(input.conclusion ? { conclusion: input.conclusion } : {}), ...(input.detailsUrl ? { details_url: input.detailsUrl } : {}), output: { title: input.title, summary: input.summary } };
 }

@@ -1,0 +1,57 @@
+# Opt-in overlay for a Pacemaker-managed active/passive Knotplane control stack.
+#
+# Pacemaker must own lifecycle. Do not run this file directly. See ha/README.md.
+# The paths below are mounted from the mounted-and-promoted DRBD filesystem.
+services:
+  control:
+    volumes:
+      - type: bind
+        source: ${KNOTPLANE_HA_DATA_DIR:?set the promoted HA data directory}
+        target: /data
+      - type: bind
+        source: ${KNOTPLANE_HA_AGENT_DIR:?set the promoted HA agent directory}
+        target: /run/knotplane
+      - type: bind
+        source: ${KNOTPLANE_HA_ROUTES_DIR:?set the promoted HA routes directory}
+        target: /routes
+    ports:
+      - "${KNOTPLANE_HA_VIP:?set the control virtual IP}:${KNOTPLANE_ADMIN_PORT:-4310}:4310"
+      - "${KNOTPLANE_HA_VIP:?set the control virtual IP}:${KNOTPLANE_SITES_PORT:-4311}:4311"
+
+  agent:
+    volumes:
+      - type: bind
+        source: ${KNOTPLANE_HA_AGENT_DIR:?set the promoted HA agent directory}
+        target: /run/knotplane
+      - type: bind
+        source: ${KNOTPLANE_HA_ROUTES_DIR:?set the promoted HA routes directory}
+        target: /routes
+      - type: bind
+        source: ${KNOTPLANE_HA_BACKUPS_DIR:?set the promoted HA backups directory}
+        target: /backups
+      - type: bind
+        source: ${KNOTPLANE_HA_TUNNEL_ORIGIN_DIR:?set the promoted HA tunnel origin directory}
+        target: /tunnel-origin
+      - type: bind
+        source: ${KNOTPLANE_HA_TUNNEL_CA_DIR:?set the promoted HA tunnel CA directory}
+        target: /tunnel-ca
+      - type: bind
+        source: ${KNOTPLANE_HA_TUNNEL_CA_KEY_DIR:?set the promoted HA tunnel CA key directory}
+        target: /tunnel-ca-key
+
+  ingress:
+    volumes:
+      - type: bind
+        source: ${KNOTPLANE_HA_ROUTES_DIR:?set the promoted HA routes directory}
+        target: /etc/traefik/dynamic
+        read_only: true
+      - type: bind
+        source: ${KNOTPLANE_HA_CERTIFICATES_DIR:?set the promoted HA certificates directory}
+        target: /certificates
+      - type: bind
+        source: ${KNOTPLANE_HA_TUNNEL_ORIGIN_DIR:?set the promoted HA tunnel origin directory}
+        target: /etc/traefik/tunnel-origin
+        read_only: true
+    ports:
+      - "${KNOTPLANE_HA_VIP:?set the control virtual IP}:${KNOTPLANE_HTTP_PORT:-80}:80"
+      - "${KNOTPLANE_HA_VIP:?set the control virtual IP}:${KNOTPLANE_HTTPS_PORT:-443}:443"

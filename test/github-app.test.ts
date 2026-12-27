@@ -29,7 +29,7 @@ test("manifest setup returns owner-bound GitHub registration details without cre
       name: "Knotplane Control", url: "https://control.example.test", public: false, description: "Knotplane deployments",
       hook_attributes: { url: "https://control.example.test/api/v1/webhooks/github-app", active: true },
       redirect_url: "https://control.example.test/github-app/callback", setup_url: "https://control.example.test/github-app/installed", setup_on_update: true,
-      default_events: ["push", "pull_request"], default_permissions: { contents: "read", pull_requests: "read", metadata: "read" },
+      default_events: ["push", "pull_request"], default_permissions: { contents: "read", pull_requests: "read", metadata: "read", issues: "write" },
     });
     const state = new URL(flow.action).searchParams.get("state")!;
     assert.equal(state.length >= 40, true);
@@ -108,6 +108,30 @@ test("repository discovery uses only app JWTs and ephemeral installation tokens"
     assert.deepEqual(await value.app.repositories(), [{ installationId: 12, repositoryId: 5, repository: "Knotplane/core", defaultBranch: "main", private: true }]);
     assert.match(authorizations[0], /^Bearer ey/);
     assert.equal(authorizations.includes("Bearer installation-token"), true);
+  } finally { value.dispose(); }
+});
+
+test("Observability GitHub calls use the narrowest repository token permissions", async () => {
+  const requests: Array<{ path: string; body: string }> = [];
+  const value = fixture(async (url, init) => {
+    const target = new URL(String(url)); const body = String(init?.body ?? "");
+    requests.push({ path: target.pathname, body });
+    if (target.pathname === "/app") return new Response(JSON.stringify({ id: 77, slug: "knotplane-control" }));
+    if (target.pathname === "/app/installations/12/access_tokens") return new Response(JSON.stringify({ token: "installation-token" }));
+    if (target.pathname === "/repos/Knotplane/core/issues") return new Response(JSON.stringify({ number: 91, html_url: "https://github.com/Knotplane/core/issues/91" }));
+    if (target.pathname === `/repos/Knotplane/core/commits/${"a".repeat(40)}/pulls`) return new Response(JSON.stringify([{ number: 18, html_url: "https://github.com/Knotplane/core/pull/18", merged_at: "2026-01-01T00:00:00Z", merge_commit_sha: "b".repeat(40) }]));
+    return new Response("{}", { status: 404 });
+  });
+  try {
+    await value.app.configure(input());
+    const repository = { installationId: 12, repositoryId: 5, repository: "Knotplane/core" };
+    assert.deepEqual(await value.app.createIssue(repository, { title: "Observed failure", body: "safe body", labels: ["bug"] }), { number: 91, url: "https://github.com/Knotplane/core/issues/91" });
+    assert.deepEqual(await value.app.pullRequestsForCommit(repository, "a".repeat(40)), [{ number: 18, url: "https://github.com/Knotplane/core/pull/18", merged: true, mergeCommitSha: "b".repeat(40) }]);
+    const grants = requests.filter((request) => request.path.endsWith("/access_tokens")).map((request) => JSON.parse(request.body));
+    assert.deepEqual(grants, [
+      { repository_ids: [5], permissions: { issues: "write" } },
+      { repository_ids: [5], permissions: { pull_requests: "read" } },
+    ]);
   } finally { value.dispose(); }
 });
 

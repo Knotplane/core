@@ -18,10 +18,11 @@ import type {
   ServiceSpec,
   ServiceState,
   ServiceSummary,
+  CloudflareNetwork,
 } from "./types.ts";
 import { ResourceStore, type SecretVault } from "./resources.ts";
 import { SharedVariables } from "./shared-variables.ts";
-import { preDeployCommand, serviceVolumes } from "./service-spec.ts";
+import { preDeployCommand, serviceExposure, serviceVolumes } from "./service-spec.ts";
 import {
   rpcBindings,
   rpcContract,
@@ -29,6 +30,7 @@ import {
   validateRpcEnvironment,
 } from "./rpc-contract.ts";
 import { rpcEnvironment, rpcSecrets } from "./rpc-runtime.ts";
+import { installStatusIncidents } from "./status-incidents.ts";
 
 const deployDiagnosticTtlMs = 7 * 24 * 60 * 60_000;
 const deployDiagnosticRowLimit = 256;
@@ -159,15 +161,35 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS operation_dependencies_target ON operation_dependencies(depends_on_operation_id);
       CREATE TABLE IF NOT EXISTS audit_events (id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT, detail TEXT, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS status_pages (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        environment_id TEXT,
+        service_ids_json TEXT NOT NULL,
+        display_names_json TEXT NOT NULL DEFAULT '{}',
+        published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)),
+        public_id TEXT UNIQUE,
+        updated_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS github_app_sources (
         service_id TEXT PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
         repository TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cloudflare_network (
+        id INTEGER PRIMARY KEY CHECK(id = 1), account_id TEXT NOT NULL, zone_id TEXT NOT NULL,
+        zone_name TEXT NOT NULL, tunnel_name TEXT NOT NULL, tunnel_id TEXT,
+        encrypted_api_token TEXT NOT NULL, encrypted_tunnel_token TEXT, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cloudflare_dns_records (
+        hostname TEXT PRIMARY KEY, record_id TEXT NOT NULL, service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+        updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS operations_ready ON operations(state, next_attempt_at);
     `);
     this.ensureColumn("users", "email", "TEXT");
     this.ensureColumn("users", "display_name", "TEXT");
     this.ensureColumn("sessions", "revoked_at", "INTEGER");
+    this.ensureColumn("status_pages", "display_names_json", "TEXT NOT NULL DEFAULT '{}'");
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users(email) WHERE email IS NOT NULL;",
     );
@@ -200,6 +222,7 @@ export class Store {
     this.ensureColumn("environments", "source_environment_id", "TEXT");
     this.ensureColumn("environments", "expires_at", "INTEGER");
     this.ensureColumn("environments", "closed_at", "INTEGER");
+    installStatusIncidents(this.db);
     this.db.prepare(
       "UPDATE environments SET protected = 1 WHERE lower(name) IN ('production', 'prod')",
     ).run();
@@ -209,6 +232,73 @@ export class Store {
 
   get vault(): SecretVault {
     return this.resources.vault;
+  }
+
+  cloudflareNetwork(): CloudflareNetwork | null {
+    const row = this.db.prepare("SELECT account_id, zone_id, zone_name, tunnel_name, tunnel_id, updated_at FROM cloudflare_network WHERE id = 1").get() as Record<string, unknown> | undefined;
+    return row ? {
+      accountId: String(row.account_id), zoneId: String(row.zone_id), zoneName: String(row.zone_name),
+      tunnelName: String(row.tunnel_name), tunnelId: row.tunnel_id === null ? null : String(row.tunnel_id), updatedAt: Number(row.updated_at),
+    } : null;
+  }
+  /** Owner-only caller supplies the API token. It is never returned from Store. */
+  configureCloudflareNetwork(input: { accountId: string; zoneId: string; zoneName: string; tunnelName: string; apiToken?: string }): CloudflareNetwork {
+    if (!/^[a-f0-9]{32}$/i.test(input.accountId) || !/^[a-f0-9]{32}$/i.test(input.zoneId) ||
+      !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(input.zoneName) ||
+      !/^[a-z][a-z0-9-]{0,62}$/i.test(input.tunnelName) ||
+      (input.apiToken !== undefined && (input.apiToken.length < 1 || input.apiToken.length > 4096 || /[\0\r\n]/.test(input.apiToken)))) {
+      throw new Error("Cloudflare network settings are invalid");
+    }
+    const existing = this.cloudflareCredentials();
+    if (!input.apiToken && !existing) throw new Error("A Cloudflare API token is required for the first configuration");
+    const accountId = input.accountId.toLowerCase();
+    const zoneId = input.zoneId.toLowerCase();
+    const zoneName = input.zoneName.toLowerCase();
+    if (existing?.tunnelId && (existing.accountId !== accountId || existing.zoneId !== zoneId || existing.zoneName !== zoneName || existing.tunnelName !== input.tunnelName)) {
+      throw new Error("Disconnect the existing Cloudflare tunnel before changing its account, zone, or name");
+    }
+    const now = Date.now();
+    this.db.prepare(`INSERT INTO cloudflare_network(id, account_id, zone_id, zone_name, tunnel_name, tunnel_id, encrypted_api_token, encrypted_tunnel_token, updated_at)
+      VALUES (1, ?, ?, ?, ?, NULL, ?, NULL, ?)
+      ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id, zone_id=excluded.zone_id, zone_name=excluded.zone_name,
+      tunnel_name=excluded.tunnel_name, tunnel_id=NULL, encrypted_api_token=excluded.encrypted_api_token, encrypted_tunnel_token=NULL, updated_at=excluded.updated_at`)
+      .run(accountId, zoneId, zoneName, input.tunnelName, this.vault.encrypt({ token: input.apiToken ?? existing!.apiToken }), now);
+    if (existing?.tunnelId && existing.tunnelToken) this.saveCloudflareTunnel(existing.tunnelId, existing.tunnelToken);
+    this.audit("owner", "cloudflare.network.configured", null, zoneName);
+    return this.cloudflareNetwork()!;
+  }
+  cloudflareCredentials(): (CloudflareNetwork & { apiToken: string; tunnelToken: string | null }) | null {
+    const row = this.db.prepare("SELECT account_id, zone_id, zone_name, tunnel_name, tunnel_id, encrypted_api_token, encrypted_tunnel_token, updated_at FROM cloudflare_network WHERE id = 1").get() as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const api = this.vault.decrypt<{ token: string }>(String(row.encrypted_api_token));
+    const tunnel = row.encrypted_tunnel_token === null ? null : this.vault.decrypt<{ token: string }>(String(row.encrypted_tunnel_token)).token;
+    if (typeof api.token !== "string" || !api.token) throw new Error("Cloudflare API token is unavailable");
+    return { accountId: String(row.account_id), zoneId: String(row.zone_id), zoneName: String(row.zone_name), tunnelName: String(row.tunnel_name), tunnelId: row.tunnel_id === null ? null : String(row.tunnel_id), updatedAt: Number(row.updated_at), apiToken: api.token, tunnelToken: tunnel };
+  }
+  saveCloudflareTunnel(tunnelId: string, tunnelToken: string): void {
+    if (!/^[a-f0-9-]{36}$/i.test(tunnelId) || !tunnelToken || tunnelToken.length > 4096) throw new Error("Cloudflare tunnel response is invalid");
+    const changed = this.db.prepare("UPDATE cloudflare_network SET tunnel_id=?, encrypted_tunnel_token=?, updated_at=? WHERE id=1").run(tunnelId, this.vault.encrypt({ token: tunnelToken }), Date.now());
+    if (changed.changes !== 1) throw new Error("Cloudflare network is not configured");
+  }
+  saveCloudflareTunnelId(tunnelId: string): void {
+    if (!/^[a-f0-9-]{36}$/i.test(tunnelId)) throw new Error("Cloudflare tunnel response is invalid");
+    const changed = this.db.prepare("UPDATE cloudflare_network SET tunnel_id=?, updated_at=? WHERE id=1").run(tunnelId, Date.now());
+    if (changed.changes !== 1) throw new Error("Cloudflare network is not configured");
+  }
+  cloudflareDnsRecords(): Array<{ hostname: string; recordId: string; serviceId: string }> {
+    return (this.db.prepare("SELECT hostname, record_id, service_id FROM cloudflare_dns_records").all() as Array<Record<string, unknown>>).map((row) => ({ hostname: String(row.hostname), recordId: String(row.record_id), serviceId: String(row.service_id) }));
+  }
+  saveCloudflareDnsRecord(hostname: string, recordId: string, serviceId: string): void {
+    this.db.prepare("INSERT INTO cloudflare_dns_records(hostname, record_id, service_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(hostname) DO UPDATE SET record_id=excluded.record_id, service_id=excluded.service_id, updated_at=excluded.updated_at").run(hostname, recordId, serviceId, Date.now());
+  }
+  removeCloudflareDnsRecord(hostname: string): void { this.db.prepare("DELETE FROM cloudflare_dns_records WHERE hostname=?").run(hostname); }
+  cloudflareRoutes(): Array<{ hostname: string; serviceId: string }> {
+    return (this.db.prepare(`SELECT s.id, r.spec_json FROM services s JOIN revisions r ON r.id=s.revision_id WHERE s.desired='running' AND s.state='running' AND s.applied_revision_id=s.revision_id`).all() as Array<{ id: string; spec_json: string }>)
+      .flatMap((row) => { const spec = parseSpec(row.spec_json); return spec.kind === "web" && spec.exposure?.kind === "cloudflare" ? spec.domains.map((hostname) => ({ hostname, serviceId: row.id })) : []; });
+  }
+  hasCloudflareDesiredService(): boolean {
+    return (this.db.prepare(`SELECT r.spec_json FROM services s JOIN revisions r ON r.id=s.revision_id WHERE s.desired='running'`).all() as Array<{ spec_json: string }>)
+      .some((row) => parseSpec(row.spec_json).exposure?.kind === "cloudflare");
   }
 
   /**
@@ -782,7 +872,14 @@ export class Store {
     initiallyBlocked = false,
     beforeCommit?: (serviceId: string) => void,
   ): { serviceId: string; operationId: string } {
-    const normalizedSpec = normalizePreDeploy(spec);
+    const serviceId = randomUUID();
+    let normalizedSpec = normalizePreDeploy(spec);
+    if (normalizedSpec.kind === "web" && normalizedSpec.exposure?.kind === "cloudflare" && normalizedSpec.domains.length === 0) {
+      const network = this.cloudflareNetwork();
+      if (!network) throw new Error("Cloudflare networking must be configured before automatic domains can be assigned");
+      const label = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "service";
+      normalizedSpec = { ...normalizedSpec, domains: [`${label}-${serviceId.slice(0, 8)}.${network.zoneName}`] };
+    }
     const replay = this.operationForAnyKey(idempotencyKey);
     if (replay) return replay;
     const environment = this.db
@@ -797,7 +894,6 @@ export class Store {
       plannedRpcDeclarations,
     );
     this.ensureDomainsAvailable(normalizedSpec.domains, null);
-    const serviceId = randomUUID();
     const revisionId = randomUUID();
     const operationId = randomUUID();
     const now = Date.now();
@@ -1051,6 +1147,34 @@ export class Store {
       throw error;
     }
     return { serviceId, operationId };
+  }
+  /** Explicitly applies the public application-auth configuration to a service.
+   * The value is an identifier only. Credentials and end-user sessions are never
+   * added to the service environment. */
+  applyAppAuthBinding(
+    serviceId: string,
+    appId: string,
+    apiOrigin: string,
+  ): { serviceId: string; operationId: string } {
+    if (!/^[0-9a-f-]{36}$/i.test(appId)) throw new Error("Application authentication ID is invalid");
+    let publicOrigin: string;
+    try {
+      const parsed = new URL(apiOrigin);
+      if (parsed.origin !== apiOrigin || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) throw new Error();
+      publicOrigin = parsed.origin;
+    } catch { throw new Error("Application authentication API origin is invalid"); }
+    const current = this.serviceWithSpec(serviceId);
+    if (!current) throw new Error("Service not found");
+    const declared = this.resources.revisionVariables(current.revisionId);
+    const configured = declared.KNOTPLANE_APP_AUTH_ID;
+    if (configured && configured !== appId) {
+      throw new Error("Service is already linked to another application authentication configuration");
+    }
+    return this.deploy(
+      serviceId,
+      { ...current.spec, variables: { ...declared, KNOTPLANE_APP_AUTH_ID: appId, KNOTPLANE_APP_AUTH_API_ORIGIN: publicOrigin } },
+      `app-auth-binding:${appId}:${current.revisionId}`,
+    );
   }
   rollback(
     serviceId: string,
@@ -1432,7 +1556,7 @@ export class Store {
     }
     return redacted;
   }
-  deferOperation(operation: OperationRow, message: string): void {
+  deferOperation(operation: OperationRow, message: string, delayMs = 1_000): void {
     const now = Date.now();
     const error = this.redactSecretsForService(
       operation.serviceId,
@@ -1442,7 +1566,7 @@ export class Store {
       .prepare(
         "UPDATE operations SET state = 'queued', error = ?, next_attempt_at = ?, updated_at = ? WHERE id = ? AND state = 'queued'",
       )
-      .run(error, now + 1_000, now, operation.id);
+      .run(error, now + delayMs, now, operation.id);
     this.db
       .prepare(
         "UPDATE services SET state = 'pending', last_error = ?, updated_at = ? WHERE id = ? AND revision_id = ? AND desired = ?",
@@ -1621,6 +1745,7 @@ export class Store {
       kind: spec.kind,
       port: spec.port,
       domains: spec.domains,
+      ...(spec.exposure ? { exposure: spec.exposure } : {}),
       git: spec.source.kind === "git"
         ? {
           url: spec.source.url,
@@ -2060,11 +2185,15 @@ function parseSpec(serialized: string): ServiceSpec {
     throw new Error("Stored RPC service configuration is invalid");
   }
   const normalizedVolumes = volumes ?? [];
+  const domains = value.domains ?? [];
+  const exposure = serviceExposure(value.exposure, kind, domains);
+  if (exposure === null) throw new Error("Stored service exposure is invalid");
   return {
     source: value.source,
     kind,
     ...(port === undefined ? {} : { port }),
-    domains: value.domains ?? [],
+    domains,
+    ...(exposure ? { exposure } : {}),
     variables: value.variables ?? {},
     bindings: value.bindings ?? {},
     links: value.links ?? {},

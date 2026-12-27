@@ -8,6 +8,7 @@ import {
   validatePostgresBackupRequest,
   type ManagedResourceRequest,
 } from "../src/agent/resources.ts";
+import { PreviewResourceCleanup } from "../src/agent/preview-resource-cleanup.ts";
 import { decodeDockerStdoutStream } from "../src/agent/docker.ts";
 import type { DockerResponse, DockerTransport } from "../src/agent/docker.ts";
 
@@ -73,6 +74,12 @@ class FakeDocker implements DockerTransport {
   lastMaximumBytes: number | undefined;
   async request(method: string, requestPath: string, body?: unknown): Promise<DockerResponse> {
     this.calls.push({ method, path: requestPath, body });
+    if (requestPath.startsWith("/containers/json?")) {
+      return { status: 200, body: requestPath.includes(source.resourceId) ? [{ Id: "source", Labels: this.containerLabels.get("source") }] : [] };
+    }
+    if (method === "GET" && requestPath.startsWith("/volumes/knotplane-resource-")) return { status: 200, body: { Labels: this.containerLabels.get("source") } };
+    if ((method === "POST" && requestPath.startsWith("/containers/source/stop")) ||
+      (method === "DELETE" && (requestPath.startsWith("/containers/source?") || requestPath.startsWith("/volumes/knotplane-resource-")))) return { status: 204, body: {} };
     const inspect = requestPath.match(/^\/containers\/([^/]+)\/json$/);
     if (inspect) return { status: 200, body: { Id: inspect[1], Config: { Image: "postgres:16-alpine", Labels: this.containerLabels.get(inspect[1]) }, State: { Running: true, Health: { Status: "healthy" } } } };
     const create = requestPath.match(/^\/containers\/([^/]+)\/exec$/);
@@ -103,6 +110,19 @@ class FakeDocker implements DockerTransport {
     return { status: 200, body: frame(Buffer.alloc(0)) };
   }
 }
+
+test("preview cleanup removes only the exact owned resource containers and named volume", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "knotplane-pg-cleanup-"));
+  const docker = new FakeDocker();
+  try {
+    const cleanup = new PreviewResourceCleanup(docker, path.join(directory, "backups"));
+    await cleanup.destroyResource({ ...source, desired: "stopped" });
+    const deleted = docker.calls.filter((call) => call.method === "DELETE").map((call) => call.path);
+    assert.ok(deleted.some((path) => path.startsWith("/containers/source?")));
+    assert.ok(deleted.includes(`/volumes/knotplane-resource-${source.resourceId}`));
+    assert.equal(deleted.some((path) => path.includes(target.resourceId)), false);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
 
 test("encrypts a PostgreSQL dump outside the source volume with private key material", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "knotplane-pg-backup-"));

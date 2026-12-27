@@ -395,6 +395,29 @@ export class ResourceStore {
     }
   }
 
+  hasInFlightOperation(resourceId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM resource_operations WHERE resource_id = ? AND state IN ('queued','running') LIMIT 1").get(resourceId));
+  }
+
+  /** Removes metadata only after the Agent has removed the exact owned resource. */
+  removeClosedPreviewResource(resourceId: string): void {
+    const resource = this.resourceRuntime(resourceId);
+    const environment = resource ? this.db.prepare("SELECT source_environment_id, closed_at FROM environments WHERE id = ?").get(resource.environmentId) as { source_environment_id: string | null; closed_at: number | null } | undefined : undefined;
+    if (!resource || !environment || !environment.source_environment_id || environment.closed_at === null)
+      throw new Error("Only a closed preview resource can be removed");
+    if (this.hasInFlightOperation(resourceId)) throw new Error("Preview resource cleanup is still in progress");
+    this.db.exec("SAVEPOINT knotplane_preview_resource_remove");
+    try {
+      this.db.prepare("DELETE FROM resource_operations WHERE resource_id = ?").run(resourceId);
+      this.db.prepare("DELETE FROM resource_credentials WHERE resource_id = ?").run(resourceId);
+      this.db.prepare("DELETE FROM resources WHERE id = ?").run(resourceId);
+      this.db.exec("RELEASE SAVEPOINT knotplane_preview_resource_remove");
+    } catch (error) {
+      this.db.exec("ROLLBACK TO SAVEPOINT knotplane_preview_resource_remove; RELEASE SAVEPOINT knotplane_preview_resource_remove");
+      throw error;
+    }
+  }
+
   retryResource(resourceId: string): string {
     const resource = this.resourceRuntime(resourceId);
     if (!resource) throw new Error("Resource not found");

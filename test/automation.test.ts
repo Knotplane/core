@@ -122,6 +122,37 @@ test("queue scopes delivery, leases messages, retries into a DLQ, and replays", 
   }
 });
 
+test("queue consumer policy limits concurrent leases and grows from backlog or oldest age", async () => {
+  const f = fixture();
+  try {
+    const queue = (await run(f.context, "queues", "create", { name: "consumer-jobs" })) as Record<string, unknown>;
+    assert.equal(typeof queue.id, "string");
+    const queueId = queue.id as string;
+    for (let index = 0; index < 5; index += 1) {
+      await run(f.context, "queues", "send", { queueId, body: { index } });
+    }
+    const configured = (await run(f.context, "queues", "configureConsumer", {
+      queueId, minConcurrency: 1, maxConcurrency: 4,
+      targetBacklogPerConsumer: 2, maxOldestAgeSeconds: 60, cooldownSeconds: 5,
+    })) as Record<string, unknown>;
+    assert.equal(configured.enabled, true);
+    f.store.db.prepare("UPDATE automation_queue_consumer_policies SET last_adjusted_at = 0 WHERE queue_id = ?").run(queueId);
+    const backlog = (await run(f.context, "queues", "consumerStatus", { queueId })) as Record<string, unknown>;
+    assert.equal(backlog.ready, 5);
+    assert.equal(backlog.currentConcurrency, 2);
+    const delivered = (await run(f.context, "queues", "receive", { queueId, limit: 10 })) as Array<Record<string, unknown>>;
+    assert.equal(delivered.length, 2);
+    f.store.db.prepare("UPDATE automation_messages SET created_at = ? WHERE queue_id = ? AND state = 'ready'").run(Date.now() - 61_000, queueId);
+    f.store.db.prepare("UPDATE automation_queue_consumer_policies SET last_adjusted_at = 0 WHERE queue_id = ?").run(queueId);
+    const aged = (await run(f.context, "queues", "consumerStatus", { queueId })) as Record<string, unknown>;
+    assert.equal(aged.currentConcurrency, 3);
+    await assert.rejects(
+      () => run({ ...f.context, owner: false }, "queues", "configureConsumer", { queueId, minConcurrency: 1, maxConcurrency: 2, targetBacklogPerConsumer: 1, maxOldestAgeSeconds: 60 }),
+      /owner session/,
+    );
+  } finally { close(f); }
+});
+
 test("explicit Groups count automation ownership atomically against maxResources", async () => {
   const f = fixture();
   try {

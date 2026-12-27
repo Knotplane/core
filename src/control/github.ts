@@ -29,6 +29,12 @@ export interface PreviewCheckScheduler {
   close(connectionId: string, pullNumber: number): void;
 }
 
+/** Receives an already verified GitHub App webhook once per repository event.
+ * Listeners cannot alter deployment dispatch or its response. */
+export interface GitHubAppWebhookListener {
+  receive(input: { event: string; installationId: number; repositoryId: number; repository: string; payload: Record<string, unknown> }): void;
+}
+
 export interface GitConnection {
   id: string;
   serviceId: string;
@@ -87,6 +93,7 @@ export class GitHub {
   private readonly store: Store;
   private readonly changes: ChangeCoordinator;
   private readonly checks: PreviewCheckScheduler | undefined;
+  private readonly appWebhookListeners = new Set<GitHubAppWebhookListener>();
 
   constructor(
     store: Store,
@@ -189,6 +196,11 @@ export class GitHub {
     ).all() as Array<{ service_id: string; repository: string }>;
     for (const connection of existingAppConnections)
       this.store.markGitHubAppSource(connection.service_id, connection.repository);
+  }
+
+  addAppWebhookListener(listener: GitHubAppWebhookListener): () => void {
+    this.appWebhookListeners.add(listener);
+    return () => this.appWebhookListeners.delete(listener);
   }
 
   list(): GitConnection[] {
@@ -301,6 +313,10 @@ export class GitHub {
     const repositoryName = string(repository?.full_name);
     if (installationId === null || repositoryId === null || !repositoryName)
       return json({ accepted: true, status: "ignored" }, 202);
+    for (const listener of this.appWebhookListeners) {
+      try { listener.receive({ event: envelope.event, installationId, repositoryId, repository: repositoryName, payload: envelope.payload }); }
+      catch { /* An integration can never prevent deployments from processing. */ }
+    }
     const rows = this.store.db.prepare(
       "SELECT * FROM github_connections WHERE installation_id = ? AND repository_id = ? AND repository = ? COLLATE NOCASE",
     ).all(installationId, repositoryId, repositoryName) as Record<string, unknown>[];

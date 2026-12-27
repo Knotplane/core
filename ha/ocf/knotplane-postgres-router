@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Pacemaker OCF resource for the HAProxy endpoint that follows Patroni's elected
+# primary. It only runs on the node that owns the PostgreSQL virtual IP.
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+: "${OCF_RESKEY_config:=/etc/knotplane/ha.env}"
+: "${OCF_RESKEY_compose:=/opt/knotplane/current/ha/postgres/compose.patroni.yaml}"
+: "${OCF_RESKEY_project:=knotplane-postgres-ha}"
+
+read_config() {
+  [[ -r $OCF_RESKEY_config && ! -L $OCF_RESKEY_config ]] || return 1
+  local key value
+  while IFS='=' read -r key value || [[ -n ${key:-} ]]; do
+    [[ -z $key || $key == \#* ]] && continue
+    [[ $key == KNOTPLANE_HA_* ]] || continue
+    [[ $key =~ ^[A-Z0-9_]+$ && $value != *$'\n'* && $value != *$'\r'* ]] || return 1
+    export "$key=$value"
+  done < "$OCF_RESKEY_config"
+  [[ ${KNOTPLANE_HA_FENCING_CONFIRMED:-} == 1 && -f ${KNOTPLANE_HA_PG_ROUTER_CONFIG:-} ]]
+}
+compose() { docker compose --project-name "$OCF_RESKEY_project" --env-file "$OCF_RESKEY_config" -f "$OCF_RESKEY_compose" "$@"; }
+ready() { compose ps --services --status running 2>/dev/null | grep -qx postgres-router; }
+case ${1:-monitor} in
+  start) read_config && compose up --detach --no-build postgres-router && ready ;;
+  stop) read_config || exit 0; compose stop --timeout 30 postgres-router || true ;;
+  monitor) read_config && ready ;;
+  validate-all) read_config && [[ -f $OCF_RESKEY_compose ]] ;;
+  meta-data) printf '%s\n' '<?xml version="1.0"?><resource-agent name="knotplane-postgres-router" version="1.0"><version>1.1</version><longdesc lang="en">Fenced Patroni primary router.</longdesc><shortdesc lang="en">Knotplane PostgreSQL router</shortdesc><parameters/><actions><action name="start" timeout="90"/><action name="stop" timeout="90"/><action name="monitor" timeout="30" interval="10"/><action name="validate-all" timeout="30"/><action name="meta-data" timeout="5"/></actions></resource-agent>' ;;
+  *) exit 3 ;;
+esac

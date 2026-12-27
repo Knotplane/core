@@ -1,0 +1,11 @@
+/* Shared dialog behavior. Individual surfaces provide their own dimensions and palette. */
+.dialog-backdrop { align-items:center; background:color-mix(in srgb,var(--kp-base) 76%,transparent); display:flex; inset:0; justify-content:center; padding:var(--kp-space-6); position:fixed; z-index:60; }
+.dialog { background:var(--kp-panel); border:1px solid var(--kp-line); border-radius:calc(var(--kp-radius-surface) + 3px); box-shadow:var(--kp-shadow); color:var(--kp-fg); max-height:calc(100dvh - 48px); max-width:528px; overflow:auto; padding:28px; width:100%; }
+.dialog-header { align-items:flex-start; display:flex; gap:var(--kp-space-3); justify-content:space-between; }
+.dialog-header > h2 { color:var(--kp-fg); font-size:22px; font-weight:650; letter-spacing:-.018em; line-height:1.25; margin:0 0 var(--kp-space-2); }
+.dialog-header > h2 { flex:1 1 auto; min-width:0; }
+.dialog-header > button { flex:0 0 auto; }
+.platform-modal .dialog-header { margin-bottom:10px; }
+.platform-modal .dialog-header > h2 { margin:0; }
+.platform-modal .dialog-header > .quiet { padding:4px 7px; }
+.dialog-close:focus-visible,.dialog-header > button:focus-visible { outline:2px solid var(--kp-info); outline-offset:2px; }

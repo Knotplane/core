@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Pacemaker OCF resource for the singleton Knotplane Control, Agent, and Ingress
+# stack. Promotion of the DRBD filesystem and successful STONITH are mandatory
+# Pacemaker ordering constraints, and are verified again before a start.
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+: "${OCF_RESKEY_config:=/etc/knotplane/ha.env}"
+: "${OCF_RESKEY_compose_base:=/opt/knotplane/current/compose.release.yaml}"
+: "${OCF_RESKEY_compose_ha:=/opt/knotplane/current/ha/compose.control-active-passive.yaml}"
+: "${OCF_RESKEY_project:=knotplane-ha}"
+: "${OCF_RESKEY_mountpoint:=/srv/knotplane-ha}"
+
+ocf_log() { logger -t knotplane-ha -- "$*" 2>/dev/null || true; }
+fail() { ocf_log "$*"; return 1; }
+
+read_config() {
+  [[ -r $OCF_RESKEY_config && ! -L $OCF_RESKEY_config ]] || return 1
+  local key value
+  while IFS='=' read -r key value || [[ -n ${key:-} ]]; do
+    [[ -z $key || $key == \#* ]] && continue
+    case $key in
+      KNOTPLANE_HA_*) ;;
+      *) continue ;;
+    esac
+    [[ $key =~ ^[A-Z0-9_]+$ && $value != *$'\n'* && $value != *$'\r'* ]] || return 1
+    export "$key=$value"
+  done < "$OCF_RESKEY_config"
+  [[ ${KNOTPLANE_HA_FENCING_CONFIRMED:-} == 1 && -n ${KNOTPLANE_HA_VIP:-} ]] || return 1
+}
+
+compose() {
+  docker compose --project-name "$OCF_RESKEY_project" --env-file "$OCF_RESKEY_config" \
+    -f "$OCF_RESKEY_compose_base" -f "$OCF_RESKEY_compose_ha" "$@"
+}
+
+fencing_ready() {
+  command -v pcs >/dev/null || return 1
+  pcs stonith status --full 2>/dev/null | grep -Eq 'Started|running'
+}
+
+mounted() {
+  findmnt --target "$OCF_RESKEY_mountpoint" --noheadings >/dev/null 2>&1
+}
+
+monitor_stack() {
+  mounted && compose ps --services --status running 2>/dev/null | sort | grep -qx 'agent' &&
+    compose ps --services --status running 2>/dev/null | sort | grep -qx 'control' &&
+    compose ps --services --status running 2>/dev/null | sort | grep -qx 'ingress'
+}
+
+case ${1:-monitor} in
+  start)
+    read_config || fail 'invalid HA config or fencing confirmation missing'
+    mounted || fail 'shared control storage is not mounted'
+    fencing_ready || fail 'Pacemaker has no active STONITH resource'
+    compose up --detach --no-build control agent ingress
+    monitor_stack
+    ;;
+  stop)
+    read_config || exit 0
+    compose stop --timeout 45 ingress control agent || true
+    ;;
+  monitor)
+    read_config && monitor_stack
+    ;;
+  validate-all)
+    read_config && [[ -f $OCF_RESKEY_compose_base && -f $OCF_RESKEY_compose_ha ]]
+    ;;
+  meta-data)
+    cat <<'EOF'
+<?xml version="1.0"?>
+<resource-agent name="knotplane-stack" version="1.0"><version>1.1</version><longdesc lang="en">Fenced active/passive Knotplane control stack.</longdesc><shortdesc lang="en">Knotplane HA stack</shortdesc><parameters/><actions><action name="start" timeout="180"/><action name="stop" timeout="180"/><action name="monitor" timeout="30" interval="20"/><action name="validate-all" timeout="30"/><action name="meta-data" timeout="5"/></actions></resource-agent>
+EOF
+    ;;
+  *) exit 3 ;;
+esac

@@ -1,4 +1,4 @@
-import type { ServiceSpec } from "./types.ts";
+import type { ServiceExposure, ServiceSpec } from "./types.ts";
 import { rpcBindings, rpcContract } from "./rpc-contract.ts";
 import {
   validateP0GitRef,
@@ -39,6 +39,8 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   if (!domains || domains.length > 20) return null;
   const validatedDomains = domains.map((domain) => typeof domain === "string" ? domain.toLowerCase() : "");
   if (validatedDomains.some((domain) => !domainPattern.test(domain)) || new Set(validatedDomains).size !== validatedDomains.length) return null;
+  const exposure = serviceExposure(body.exposure, kind, validatedDomains);
+  if (exposure === null) return null;
   const variables = objectOfStrings(body.variables, 100, 8_192);
   const bindings = objectOfStrings(body.bindings, 100, logicalBindings ? 63 : 36);
   const links = body.links === undefined ? undefined : objectOfStrings(body.links, 100, 63);
@@ -68,7 +70,26 @@ export function serviceSpec(body: Record<string, unknown>, logicalBindings = fal
   if (typeof limitsInput.cpu === "number") limits.cpu = limitsInput.cpu;
   if (typeof limitsInput.memoryMB === "number") limits.memoryMB = limitsInput.memoryMB;
   if (typeof limitsInput.pids === "number") limits.pids = limitsInput.pids;
-  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, variables, bindings, ...(links === undefined ? {} : { links }), ...(preDeploy === undefined ? {} : { preDeploy }), ...(command ? { command } : {}), ...(rpc ? { rpc } : {}), ...(configuredRpcBindings ? { rpcBindings: configuredRpcBindings } : {}), ...(normalizedVolumes.length ? { volumes: normalizedVolumes } : {}), limits };
+  return { source, kind, ...(port === undefined ? {} : { port: port as number }), domains: validatedDomains, ...(exposure ? { exposure } : {}), variables, bindings, ...(links === undefined ? {} : { links }), ...(preDeploy === undefined ? {} : { preDeploy }), ...(command ? { command } : {}), ...(rpc ? { rpc } : {}), ...(configuredRpcBindings ? { rpcBindings: configuredRpcBindings } : {}), ...(normalizedVolumes.length ? { volumes: normalizedVolumes } : {}), limits };
+}
+
+export function serviceExposure(value: unknown, kind: ServiceSpec["kind"], domains: string[]): ServiceExposure | undefined | null {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value) || kind !== "web") return null;
+  const input = value as Record<string, unknown>;
+  if (input.kind === "traefik" || input.kind === "cloudflare") {
+    if (Object.keys(input).length !== 1 || (input.kind === "traefik" && domains.length === 0)) return null;
+    return { kind: input.kind };
+  }
+  if (input.kind !== "direct" || domains.length !== 0 || !Number.isInteger(input.hostPort) || (input.hostPort as number) < 1 || (input.hostPort as number) > 65_535) return null;
+  const bindAddress = input.bindAddress === undefined ? "127.0.0.1" : input.bindAddress;
+  if (typeof bindAddress !== "string" || !isIpv4(bindAddress) || Object.keys(input).some((key) => key !== "kind" && key !== "hostPort" && key !== "bindAddress")) return null;
+  return { kind: "direct", hostPort: input.hostPort as number, bindAddress };
+}
+
+function isIpv4(value: string): boolean {
+  const parts = value.split(".");
+  return parts.length === 4 && parts.every((part) => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255);
 }
 
 /** Host paths and anonymous volumes are excluded so the Agent owns lifecycle. */
