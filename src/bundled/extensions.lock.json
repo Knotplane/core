@@ -30,9 +30,9 @@
     },
     "runtime": {
       "repository": "https://github.com/Knotplane/runtime",
-      "commit": "5bf0a0ca290c00275c24cbfc58fccc0617b5e4d4",
+      "commit": "659c6f5d6bf5a9e19313e7aa6e0c2f3f7cf121ab",
       "version": "0.1.0",
-      "sha256": "47d6bc8fd8a7ab63f6ce34ff9faeb9ea4a9f26fbb780f57c37920bfcaeb6db96",
+      "sha256": "72a6397d8ea604998670e63cc2a6f91bdfe748c3789d3b4458b729e600bfab84",
       "files": [
         "manifest.json",
         "src/docker.ts",

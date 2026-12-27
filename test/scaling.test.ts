@@ -39,6 +39,7 @@ class Docker implements DockerTransport {
   next = 1;
   stopGate: { entered: Deferred<void>; release: Deferred<void> } | undefined;
   stopCount = 0;
+  cpuPercent = 0;
   async request(method: string, path: string, body?: unknown): Promise<DockerResponse> {
     this.calls.push({ method, path, body });
     if (path.startsWith("/images/")) return { status: 200, body: { Id: "image-1", RepoDigests: [] } };
@@ -57,6 +58,10 @@ class Docker implements DockerTransport {
       this.containers.set(id, { id, labels: value.Labels, image: value.Image, env: value.Env, running: false, networks: Object.keys(value.NetworkingConfig?.EndpointsConfig ?? {}) });
       return { status: 201, body: { Id: id } };
     }
+    if (path.includes("/stats?stream=false")) return { status: 200, body: {
+      cpu_stats: { cpu_usage: { total_usage: this.cpuPercent }, system_cpu_usage: 100, online_cpus: 1 },
+      precpu_stats: { cpu_usage: { total_usage: 0 }, system_cpu_usage: 0 },
+    } };
     if (path === "/containers/agent/json") return { status: 200, body: { NetworkSettings: { Networks: { "scale-test_management": {} } } } };
     const match = path.match(/^\/containers\/([^/?]+)\/(json|start|stop)/);
     if (match) {
@@ -254,8 +259,11 @@ test("scaling keeps the configured floor when idle and exposes wake limits", asy
     state.policies[request.serviceId]!.lastAccessAt = 0;
     writeFileSync(statePath, JSON.stringify(state), "utf8");
     await agent.execute("tick", {});
-    const status = await agent.execute("status", { serviceId: request.serviceId }) as { runningReplicas: number; minReplicas: number; maxReplicas: number; wakeTimeoutMs: number; wakeConcurrency: number };
+    const status = await agent.execute("status", { serviceId: request.serviceId }) as { runningReplicas: number; desiredReplicas: number; wakeReplicas: number; idle: boolean; minReplicas: number; maxReplicas: number; wakeTimeoutMs: number; wakeConcurrency: number };
     assert.equal(status.runningReplicas, 1);
+    assert.equal(status.desiredReplicas, 1);
+    assert.equal(status.wakeReplicas, 3);
+    assert.equal(status.idle, true);
     assert.equal(status.minReplicas, 1);
     assert.equal(status.maxReplicas, 4);
     assert.equal(status.wakeTimeoutMs, 4_000);
@@ -263,6 +271,68 @@ test("scaling keeps the configured floor when idle and exposes wake limits", asy
   } finally {
     if (priorProject === undefined) delete process.env.KNOTPLANE_COMPOSE_PROJECT;
     else process.env.KNOTPLANE_COMPOSE_PROJECT = priorProject;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("autoscaling uses bounded CPU samples and host reservations before changing replicas", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-autoscale-"));
+  const priorProject = process.env.KNOTPLANE_COMPOSE_PROJECT;
+  const priorCpu = process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET;
+  const priorMemory = process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET;
+  process.env.KNOTPLANE_COMPOSE_PROJECT = "scale-test";
+  process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET = "4";
+  process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET = "4096";
+  try {
+    const docker = new Docker();
+    let clock = 0;
+    const agent = new ScalingAgent(docker, directory, join(directory, "routes"), 0, {
+      now: () => clock,
+      sleep: async () => undefined,
+    });
+    await agent.execute("sync", { request: { ...request, limits: { cpu: 1, memoryMB: 256 } }, replicas: 1, minReplicas: 1, maxReplicas: 3, autoscale: { targetCpuPercent: 60, cooldownMs: 10_000 } });
+    docker.cpuPercent = 90;
+    clock = 10_000;
+    const up = await agent.execute("tick", {}) as { adjusted: Array<{ replicas: number; reason: string }> };
+    assert.deepEqual(up.adjusted, [{ serviceId: request.serviceId, replicas: 2, reason: "cpu" }]);
+    docker.cpuPercent = 10;
+    clock = 21_000;
+    const down = await agent.execute("tick", {}) as { adjusted: Array<{ replicas: number; reason: string }> };
+    assert.deepEqual(down.adjusted, [{ serviceId: request.serviceId, replicas: 1, reason: "low-load" }]);
+  } finally {
+    if (priorProject === undefined) delete process.env.KNOTPLANE_COMPOSE_PROJECT; else process.env.KNOTPLANE_COMPOSE_PROJECT = priorProject;
+    if (priorCpu === undefined) delete process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET; else process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET = priorCpu;
+    if (priorMemory === undefined) delete process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET; else process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET = priorMemory;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("autoscaling receives concurrency from the authenticated public proxy channel", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-autoscale-concurrency-"));
+  const priorProject = process.env.KNOTPLANE_COMPOSE_PROJECT;
+  const priorCpu = process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET;
+  const priorMemory = process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET;
+  process.env.KNOTPLANE_COMPOSE_PROJECT = "scale-test";
+  process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET = "4";
+  process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET = "4096";
+  try {
+    const docker = new Docker();
+    let clock = 0;
+    const agent = new ScalingAgent(docker, directory, join(directory, "routes"), 0, { now: () => clock, sleep: async () => undefined });
+    await agent.execute("sync", { request: { ...request, limits: { cpu: 1, memoryMB: 256 } }, replicas: 1, minReplicas: 1, maxReplicas: 3, autoscale: { targetConcurrency: 1, cooldownMs: 10_000 } });
+    const token = (JSON.parse(readFileSync(join(directory, "scaling", "policies.json"), "utf8")) as { policies: Record<string, { token: string }> }).policies[request.serviceId]?.token;
+    assert.ok(token);
+    await agent.execute("access", { serviceId: request.serviceId, token, delta: 1 });
+    await agent.execute("access", { serviceId: request.serviceId, token, delta: 1 });
+    clock = 10_000;
+    const tick = await agent.execute("tick", {}) as { adjusted: Array<{ reason: string; replicas: number }> };
+    assert.deepEqual(tick.adjusted.map(({ reason, replicas }) => ({ reason, replicas })), [{ reason: "concurrency", replicas: 2 }]);
+    const status = await agent.execute("status", { serviceId: request.serviceId }) as { activeRequests: number };
+    assert.equal(status.activeRequests, 2);
+  } finally {
+    if (priorProject === undefined) delete process.env.KNOTPLANE_COMPOSE_PROJECT; else process.env.KNOTPLANE_COMPOSE_PROJECT = priorProject;
+    if (priorCpu === undefined) delete process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET; else process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET = priorCpu;
+    if (priorMemory === undefined) delete process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET; else process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET = priorMemory;
     rmSync(directory, { recursive: true, force: true });
   }
 });
@@ -312,11 +382,13 @@ test("a shared Agent writer serializes an idle tick with wake, sync, and removal
 
 test("wake proxy wakes once then forwards a real HTTP request without hop-by-hop headers", async () => {
   let wakes = 0;
+  let accesses = 0;
   let received: { body?: string; transferEncoding?: string; connection?: string } = {};
   const agent = http.createServer(async (request, response) => {
-    wakes += 1;
     assert.equal(request.method, "POST");
-    assert.equal(request.url, "/wake");
+    if (request.url === "/wake") wakes += 1;
+    else if (request.url === "/platform/scaling/access") accesses += 1;
+    else assert.fail(`unexpected agent request ${request.url}`);
     response.writeHead(200).end();
   });
   const backend = http.createServer(async (request, response) => {
@@ -344,6 +416,7 @@ test("wake proxy wakes once then forwards a real HTTP request without hop-by-hop
     assert.equal(response.headers.get("x-scale"), "forwarded");
     assert.equal(response.headers.get("x-hop-secret"), null);
     assert.equal(wakes, 1);
+    assert.ok(accesses >= 1);
     assert.equal(received.body, "create-one");
     assert.equal(received.transferEncoding, undefined);
   } finally {
@@ -377,6 +450,10 @@ test("a control tick snapshot cannot re-enable scaling after owner removal", asy
       domains: ["scale-control-race.example.test"], variables: {}, bindings: {}, limits: {},
     }, null);
     const context = { store, agent, backups: {} as never, changes: {} as never, environmentId: environment.id, projectId: project.id, groupId: environment.id, owner: true };
+    await assert.rejects(
+      () => executeScaleControl(context, "scale", "configure", { serviceId: created.serviceId, replicas: 1, autoscale: { targetCpuPercent: 70 } }),
+      /CPU and memory limits/,
+    );
     await executeScaleControl(context, "scale", "configure", { serviceId: created.serviceId, replicas: 1 });
     await assert.rejects(
       () => executeScaleControl({ ...context, groupId: "00000000-0000-4000-8000-000000000000" }, "scale", "configure", { serviceId: created.serviceId, replicas: 1 }),

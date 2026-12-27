@@ -41,6 +41,11 @@ export interface ServiceVolume {
   readOnly?: boolean;
 }
 
+export type ServiceExposure =
+  | { kind: "traefik" }
+  | { kind: "cloudflare" }
+  | { kind: "direct"; hostPort: number; bindAddress?: string };
+
 export interface Service {
   id: string;
   environmentId: string;
@@ -51,6 +56,7 @@ export interface Service {
   image?: string;
   port?: number;
   domains?: string[];
+  exposure?: ServiceExposure;
   bindings?: Record<string, string>;
   links?: Record<string, string>;
   rpcBindings?: Record<string, RpcBinding>;

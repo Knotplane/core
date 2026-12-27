@@ -23,6 +23,10 @@ export interface GitHubCheckRunInput {
   conclusion?: Conclusion;
   title: string;
   summary: string;
+  /** Present only when the preview has a publicly reachable configured domain.
+   * Localhost previews are useful on the host, but must never become a broken
+   * GitHub link for collaborators. */
+  detailsUrl?: string;
 }
 
 /** Narrow GitHub App transport. It has no access to previews, Change payloads,
@@ -191,7 +195,7 @@ export class GitHubChecks {
       this.observe(row, now);
       return;
     }
-    const input = checkInput(row, row.desired);
+    const input = checkInput(row, row.desired, this.store);
     const repository = { installationId: row.installation_id, repositoryId: row.repository_id, repository: row.repository };
     let checkRunId = row.check_run_id;
     let recovered = false;
@@ -284,11 +288,29 @@ function validInput(input: PreviewCheckInput): boolean {
     /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(input.serviceName);
 }
 
-function checkInput(row: Row, desired: Desired): GitHubCheckRunInput {
+function checkInput(row: Row, desired: Desired, store: Store): GitHubCheckRunInput {
   const name = `Knotplane Preview / ${row.service_name}`;
   const externalId = `knotplane:preview:${row.connection_id}:${row.pull_number}:${row.head_sha}:${row.change_id}`;
-  if (desired === "in_progress") return { name, externalId, sha: row.head_sha, status: "in_progress", title: "Preview is deploying", summary: "Knotplane is preparing this same-repository preview." };
-  if (desired === "success") return { name, externalId, sha: row.head_sha, status: "completed", conclusion: "success", title: "Preview is ready", summary: "Knotplane confirmed the current preview revision is running." };
-  if (desired === "failure") return { name, externalId, sha: row.head_sha, status: "completed", conclusion: "failure", title: "Preview deployment failed", summary: "Knotplane could not apply this preview revision." };
-  return { name, externalId, sha: row.head_sha, status: "completed", conclusion: "cancelled", title: "Preview was superseded", summary: "Knotplane closed this preview or received a newer revision." };
+  const detailsUrl = previewDetailsUrl(row, store);
+  const link = detailsUrl ? { detailsUrl } : {};
+  if (desired === "in_progress") return { name, externalId, sha: row.head_sha, status: "in_progress", title: "Preview is deploying", summary: "Knotplane is preparing this same-repository preview.", ...link };
+  if (desired === "success") return { name, externalId, sha: row.head_sha, status: "completed", conclusion: "success", title: "Preview is ready", summary: "Knotplane confirmed the current preview revision is running.", ...link };
+  if (desired === "failure") return { name, externalId, sha: row.head_sha, status: "completed", conclusion: "failure", title: "Preview deployment failed", summary: "Knotplane could not apply this preview revision.", ...link };
+  return { name, externalId, sha: row.head_sha, status: "completed", conclusion: "cancelled", title: "Preview was superseded", summary: "Knotplane closed this preview or received a newer revision.", ...link };
+}
+
+function previewDetailsUrl(row: Row, store: Store): string | undefined {
+  const service = store.state().services.find((item) => item.environmentId === row.environment_id && item.name === row.service_name);
+  const hostname = service?.domains.find((domain) => isPublicHostname(domain));
+  return hostname ? `https://${hostname}` : undefined;
+}
+
+function isPublicHostname(value: string): boolean {
+  if (value.length > 253 || value.endsWith(".localhost")) return false;
+  try {
+    const url = new URL(`https://${value}`);
+    return url.hostname === value && url.protocol === "https:";
+  } catch {
+    return false;
+  }
 }

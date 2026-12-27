@@ -9,8 +9,9 @@ import {
   useState,
 } from "react";
 import { Link } from "@tanstack/react-router";
-import { api } from "./api";
+import { ApiError, api } from "./api";
 import { Account } from "./Account";
+import { Dialog } from "./Dialog";
 import { ActivityPanel, ActivityReopenButton, useActivityOpen, useAlertCenter } from "./Activity";
 import { Canvas } from "./Canvas";
 import { Changes } from "./Changes";
@@ -37,9 +38,11 @@ type ModalName =
   | "binding"
   | "create"
   | "preview"
+  | "preview-database"
   | "network"
   | "variables"
   | "sync"
+  | "compose"
   | null;
 const list = <T,>(value: unknown) => (Array.isArray(value) ? (value as T[]) : []);
 const record = (value: unknown): DashboardRecord =>
@@ -61,6 +64,7 @@ const canvasItem = (item: DashboardRecord): CanvasItem => ({
   type: text(item.type) || undefined,
   state: text(item.state) || undefined,
   domains: list<unknown>(item.domains).filter((domain): domain is string => typeof domain === "string"),
+  exposure: record(item.exposure),
   git: item.git,
   volumeName: text(item.volumeName) || undefined,
   bindings: stringMap(item.bindings),
@@ -72,6 +76,16 @@ const canvasItem = (item: DashboardRecord): CanvasItem => ({
     ]),
   ),
 });
+const previewUrls = (services: DashboardRecord[], localHttpsPort: unknown) => {
+  const port = typeof localHttpsPort === "number" && Number.isInteger(localHttpsPort) ? localHttpsPort : 8443;
+  return services.flatMap((service) =>
+    list<unknown>(service.domains).flatMap((domain) => {
+      if (typeof domain !== "string" || !domain) return [];
+      const localOnly = domain.endsWith(".localhost");
+      return [{ serviceName: name(service), localOnly, url: `https://${domain}${localOnly ? `:${port}` : ""}` }];
+    }),
+  );
+};
 
 function Brand() {
   return (
@@ -85,23 +99,24 @@ function Brand() {
     </svg>
   );
 }
-function Modal({ children, close }: { children: React.ReactNode; close: () => void }) {
+function Modal({ title, children, close }: { title: string; children: React.ReactNode; close: () => void }) {
   return (
-    <div
-      id="modal-backdrop"
-      className="modal-backdrop"
-      role="presentation"
-      onMouseDown={(event) => event.target === event.currentTarget && close()}
+    <Dialog
+      title={title}
+      onClose={close}
+      className="modal"
+      backdropClassName="modal-backdrop"
+      backdropId="modal-backdrop"
+      id="modal"
+      showHeader={false}
+      contentId="modal-content"
+      contentClassName="modal-content"
     >
-      <section id="modal" className="modal" role="dialog" aria-modal="true">
-        <button id="modal-close" className="modal-close" type="button" aria-label="閉じる" onClick={close}>
-          ×
-        </button>
-        <div id="modal-content" className="modal-content">
-          {children}
-        </div>
-      </section>
-    </div>
+      <button id="modal-close" className="modal-close" type="button" aria-label="閉じる" onClick={close}>
+        ×
+      </button>
+      {children}
+    </Dialog>
   );
 }
 function Toast({ value }: { value: { message: string; error?: boolean } | null }) {
@@ -110,6 +125,189 @@ function Toast({ value }: { value: { message: string; error?: boolean } | null }
       {value.message}
     </div>
   ) : null;
+}
+
+type ComposePlan = {
+  fingerprint: string;
+  projectName: string;
+  environmentName: string;
+  services: Array<{ name: string; spec: { kind: string; port?: number }; resourceNames: string[]; sourcePorts: string[] }>;
+  resources: Array<{ name: string; type: string }>;
+  warnings: string[];
+  unsupported: string[];
+  estimatedDowntime: string;
+};
+type ComposePublication = { exposure: "private" | "traefik" | "cloudflare" | "direct"; domain: string; hostPort: string };
+function ComposeImportForm({ close, refresh, select, toast }: { close: () => void; refresh: () => Promise<void>; select: (projectId: string, environmentId: string) => void; toast: (message: string, error?: boolean) => void }) {
+  const [compose, setCompose] = useState("");
+  const [plan, setPlan] = useState<ComposePlan | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [publications, setPublications] = useState<Record<string, ComposePublication>>({});
+  const review = async () => {
+    setBusy(true); setError("");
+    try {
+      const next = await api<ComposePlan>("/compose-import/plan", { method: "POST", body: { compose } });
+      setPlan(next);
+      setPublications(Object.fromEntries(next.services.filter((item) => item.sourcePorts.length).map((item) => [item.name, { exposure: "private", domain: "", hostPort: "" }] )));
+    }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "compose.yamlを確認できませんでした"); }
+    finally { setBusy(false); }
+  };
+  const apply = async () => {
+    if (!plan) return;
+    setBusy(true); setError("");
+    try {
+      const targets: Record<string, unknown> = {};
+      for (const [name, target] of Object.entries(publications)) {
+        if (target.exposure === "private") continue;
+        if (target.exposure === "direct") targets[name] = { exposure: { kind: "direct", hostPort: Number(target.hostPort), bindAddress: "127.0.0.1" } };
+        else targets[name] = { ...(target.domain.trim() ? { domain: target.domain.trim() } : {}), exposure: { kind: target.exposure } };
+      }
+      const result = record(await api("/compose-import/apply", { method: "POST", body: { compose, fingerprint: plan.fingerprint, confirm: true, acceptUnsupported: plan.unsupported.length > 0, targets } }));
+      await refresh(); select(text(result.projectId), text(result.environmentId)); close(); toast("Composeの取り込みを開始しました");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Composeを取り込めませんでした"); }
+    finally { setBusy(false); }
+  };
+  return <section className="compose-import" aria-label="Docker Composeを取り込む">
+    <p className="kicker">COMPOSE IMPORT</p><h2>compose.yamlを取り込む</h2>
+    <p>解析だけを行い、Docker Composeや記載されたコマンドはこのホストで実行しません。</p>
+    <label>compose.yaml<textarea value={compose} onChange={(event) => { setCompose(event.target.value); setPlan(null); }} rows={15} placeholder="services:\n  web:\n    image: nginx:1" spellCheck={false} /></label>
+    {error ? <p className="form-error" role="alert">{error}</p> : null}
+    {!plan ? <button type="button" className="button primary" disabled={busy || !compose.trim()} onClick={() => void review()}>取り込み内容を確認</button> : <>
+      <section className="compose-import-plan"><strong>{plan.projectName} / {plan.environmentName}</strong><p>停止時間の見込み {plan.estimatedDowntime}</p>
+        <p>サービス {plan.services.map((item) => `${item.name} (${item.spec.kind})`).join("、") || "なし"}</p><p>リソース {plan.resources.map((item) => `${item.name} (${item.type})`).join("、") || "なし"}</p>
+        {plan.services.filter((item) => item.sourcePorts.length).map((item) => {
+          const publication = publications[item.name] ?? { exposure: "private" as const, domain: "", hostPort: "" };
+          const update = (next: Partial<ComposePublication>) => setPublications((current) => ({ ...current, [item.name]: { ...publication, ...next } }));
+          return <fieldset key={item.name} className="compose-publication"><legend>{item.name} の公開</legend><p>Composeのport {item.sourcePorts.join("、")} は自動公開しません。</p>
+            <label>公開方法<select value={publication.exposure} onChange={(event) => update({ exposure: event.target.value as ComposePublication["exposure"] })}><option value="private">内部ネットワークのみ</option><option value="traefik">Traefikのドメイン</option><option value="cloudflare">Cloudflare Tunnel</option><option value="direct">ホストのTCPポート</option></select></label>
+            {(publication.exposure === "traefik" || publication.exposure === "cloudflare") ? <label>ドメイン<input value={publication.domain} onChange={(event) => update({ domain: event.target.value })} placeholder={publication.exposure === "cloudflare" ? "空欄でTunnelの自動ドメイン" : "app.example.com"} required={publication.exposure === "traefik"} /></label> : null}
+            {publication.exposure === "direct" ? <label>ホストport<input type="number" min="1" max="65535" value={publication.hostPort} onChange={(event) => update({ hostPort: event.target.value })} required /></label> : null}
+          </fieldset>;
+        })}
+        {plan.warnings.length ? <ul>{plan.warnings.map((item) => <li key={item}>{item}</li>)}</ul> : null}
+        {plan.unsupported.length ? <><p className="form-error">次の項目は取り込まれません。内容を手動で設定してください。</p><ul>{plan.unsupported.map((item) => <li key={item}>{item}</li>)}</ul></> : null}
+      </section>
+      <button type="button" className="button primary" disabled={busy} onClick={() => void apply()}>確認して取り込む</button><button type="button" className="quiet" disabled={busy} onClick={() => setPlan(null)}>内容を修正</button>
+    </>}
+  </section>;
+}
+
+type CloudflareNetwork = {
+  accountId: string;
+  zoneId: string;
+  zoneName: string;
+  tunnelName: string;
+  tunnelId: string | null;
+  updatedAt: number;
+  connection: null | {
+    state: "healthy" | "degraded" | "unknown";
+    connections: number | null;
+    checkedAt: number;
+  };
+};
+
+function cloudflareConnectionLabel(network: CloudflareNetwork) {
+  if (!network.tunnelId || !network.connection) return "Tunnelの作成を待機中";
+  if (network.connection.state === "healthy")
+    return `${network.connection.connections ?? "—"}本の接続が稼働中`;
+  if (network.connection.state === "degraded") return "接続の確認が必要です";
+  return "接続状態を確認中";
+}
+
+function CloudflareNetworkPanel({ toast }: { toast: (message: string, error?: boolean) => void }) {
+  const [network, setNetwork] = useState<CloudflareNetwork | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    void api<CloudflareNetwork>("/networking/cloudflare")
+      .then((value) => {
+        if (active) setNetwork(value);
+      })
+      .catch((caught) => {
+        if (!active) return;
+        if (caught instanceof ApiError && caught.status === 404) return;
+        setError(caught instanceof Error ? caught.message : "Cloudflare設定を読み込めませんでした。");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    setSaving(true);
+    setError("");
+    try {
+      const next = await api<CloudflareNetwork>("/networking/cloudflare", {
+        method: "PUT",
+        body: {
+          accountId: String(values.get("accountId") ?? "").trim(),
+          zoneId: String(values.get("zoneId") ?? "").trim(),
+          zoneName: String(values.get("zoneName") ?? "").trim(),
+          tunnelName: String(values.get("tunnelName") ?? "").trim(),
+          apiToken: String(values.get("apiToken") ?? ""),
+        },
+      });
+      setNetwork(next);
+      toast("Cloudflare Tunnelの同期設定を保存しました");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Cloudflare設定を保存できませんでした。");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <>
+      <p className="kicker">NETWORKING</p>
+      <h2>Cloudflare Tunnel</h2>
+      <p>1台のKnotplaneホストに1つのTunnelを作成し、Webサービスの公開ドメインを同期します。</p>
+      {loading ? <p className="network-copy">設定を読み込み中…</p> : null}
+      {!loading && network ? (
+        <div className="network-cloudflare-state" role="status">
+          <span className={`network-state-dot ${network.connection?.state ?? (network.tunnelId ? "unknown" : "pending")}`} />
+          <div>
+            <strong>{network.tunnelName}</strong>
+            <small>{network.zoneName} · {cloudflareConnectionLabel(network)}</small>
+          </div>
+        </div>
+      ) : null}
+      <form key={network?.updatedAt ?? "new"} onSubmit={(event) => void submit(event)}>
+        <label>
+          Cloudflare Account ID
+          <input name="accountId" defaultValue={network?.accountId ?? ""} autoComplete="off" required />
+        </label>
+        <label>
+          Zone ID
+          <input name="zoneId" defaultValue={network?.zoneId ?? ""} autoComplete="off" required />
+        </label>
+        <label>
+          Zone
+          <input name="zoneName" defaultValue={network?.zoneName ?? ""} placeholder="example.com" required />
+        </label>
+        <label>
+          Tunnel name
+          <input name="tunnelName" defaultValue={network?.tunnelName ?? "knotplane"} placeholder="knotplane-home" required />
+        </label>
+        <label>
+          Cloudflare API Token
+          <input name="apiToken" type="password" autoComplete="new-password" required={!network} />
+          <small>{network ? "空欄なら保存済みのトークンを保持します。" : "トークンは暗号化して保存され、保存後に再表示されません。"}</small>
+        </label>
+        {error ? <p className="form-error" role="alert">{error}</p> : null}
+        <button className="button primary" disabled={saving}>{saving ? "保存中…" : "保存して同期する"}</button>
+      </form>
+    </>
+  );
 }
 
 function SimpleForm({
@@ -538,6 +736,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
   const [loadedState, setLoadedState] = useState(false);
   const [environmentId, setEnvironmentId] = useState<string | null>(null);
   const [selected, setSelected] = useState<DashboardRecord | null>(null);
+  const [pendingNativeServiceId, setPendingNativeServiceId] = useState<string | null>(null);
   const [editingService, setEditingService] = useState<DashboardRecord | undefined>();
   const [serviceSource, setServiceSource] = useState<"git" | "image">("image");
   const [connectFrom, setConnectFrom] = useState<DashboardRecord | null>(null);
@@ -573,6 +772,18 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
   const [variableScope, setVariableScope] = useState<"project" | "environment">("environment");
   const stateRefresh = useRef(new StateRefreshCoordinator());
   const toast = useCallback((message: string, error = false) => setNotice({ message, error }), []);
+  const copyPreviewUrl = useCallback(async (url: string) => {
+    if (!navigator.clipboard?.writeText) {
+      toast("このブラウザではPreview URLをコピーできません", true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      toast("Preview URLをコピーしました");
+    } catch {
+      toast("Preview URLをコピーできませんでした", true);
+    }
+  }, [toast]);
   const refresh = useCallback(async (kind: StateRefreshKind = "manual") => {
     const coordinator = stateRefresh.current;
     const token = coordinator.begin(kind);
@@ -629,7 +840,21 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
     () => list<DashboardRecord>(data.resources).filter((item) => item.environmentId === environment?.id),
     [data.resources, environment?.id],
   );
+  const projectResources = useMemo(() => {
+    const projectEnvironmentIds = new Set(list<DashboardRecord>(data.environments)
+      .filter((item) => item.projectId === project?.id)
+      .map((item) => text(item.id)));
+    return list<DashboardRecord>(data.resources).filter((item) => projectEnvironmentIds.has(text(item.environmentId)));
+  }, [data.environments, data.resources, project?.id]);
+  const previewDatabaseBranches = useMemo(
+    () => list<DashboardRecord>(data.previewDatabaseBranches).filter((item) => item.previewEnvironmentId === environment?.id),
+    [data.previewDatabaseBranches, environment?.id],
+  );
   const canvasServices = useMemo(() => services.map(canvasItem), [services]);
+  const availablePreviewUrls = useMemo(
+    () => environment?.preview ? previewUrls(services, data.localHttpsPort) : [],
+    [data.localHttpsPort, environment?.preview, services],
+  );
   const canvasResources = useMemo(() => resources.map(canvasItem), [resources]);
   const changes = list<DashboardRecord>(data.changes);
   const selectItem = useCallback((item: DashboardRecord) => {
@@ -654,6 +879,14 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
     setImportRequest(null);
     setConnectionRequest(null);
   }, [environmentId]);
+  useEffect(() => {
+    if (!pendingNativeServiceId) return;
+    const service = services.find((item) => text(item.id) === pendingNativeServiceId);
+    if (!service) return;
+    setInspectorTab("overview");
+    setSelected(service);
+    setPendingNativeServiceId(null);
+  }, [pendingNativeServiceId, services]);
   useEffect(() => {
     if (!selected?.id) return;
     const current = [...services, ...resources].find((item) => item.id === selected.id) ?? null;
@@ -928,6 +1161,14 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
             >
               Preview
             </button>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => setModal("preview-database")}
+              disabled={!project}
+            >
+              Preview DB
+            </button>
             <button id="new-service-button" type="button" className="button primary" onClick={create}>
               ＋ 作成 <kbd>⌘K</kbd>
             </button>
@@ -1076,6 +1317,28 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
             </span>
           </div>
         </section>
+        {Boolean(environment?.preview) && (
+          <section className="environment-strip" aria-label="Preview URL">
+            <div>
+              <strong>Preview URL</strong>
+              {availablePreviewUrls.length ? <span id="environment-note">{availablePreviewUrls.map((preview) => <span key={preview.url}>{preview.serviceName} · {preview.localOnly ? <><a href={preview.url} target="_blank" rel="noreferrer">{preview.url}</a> <small>このKnotplaneホストから開けます</small></> : <><a href={preview.url} target="_blank" rel="noreferrer">{preview.url}</a> <small>外部共有できます</small></>} <button type="button" className="quiet" onClick={() => void copyPreviewUrl(preview.url)}>コピー</button></span>)}</span> : <span id="environment-note">公開URLはまだ構成されていません。localhostのPreview URLはサービスが起動すると表示されます。</span>}
+            </div>
+          </section>
+        )}
+        {Boolean(environment?.preview) && previewDatabaseBranches.length > 0 && (
+          <section className="environment-strip" aria-label="Preview database status">
+            <div>
+              <strong>Preview database</strong>
+              <span id="environment-note">
+                {previewDatabaseBranches.map((branch) => {
+                  const state = text(branch.state);
+                  const label = state === "ready" ? "検証データを準備済み" : state === "failed" ? "復元に失敗" : state === "closed" ? "閉鎖済み" : "検証データを準備中";
+                  return `${label}${text(branch.error) ? ` · ${text(branch.error)}` : ""}`;
+                }).join(" / ")}
+              </span>
+            </div>
+          </section>
+        )}
         {platformTab ? (
           <Platform
             projectId={project?.id ? text(project.id) : null}
@@ -1084,6 +1347,16 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
             onTab={navigatePlatform}
             onRefresh={refresh}
             toast={toast}
+            onOpenNativeService={(serviceId, targetEnvironmentId) => {
+              const service = list<DashboardRecord>(data.services).find((item) => text(item.id) === serviceId);
+              if (!service) {
+                toast("関連するネイティブサービスを現在の権限では開けません", true);
+                return;
+              }
+              setEnvironmentId(targetEnvironmentId);
+              setPendingNativeServiceId(serviceId);
+              navigatePlatform(null);
+            }}
           />
         ) : (
           (children ?? (
@@ -1182,7 +1455,24 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
       />
       {activity.popover}
       {modal && (
-        <Modal close={closeModal}>
+        <Modal
+          close={closeModal}
+          title={{
+            project: "プロジェクトを作成",
+            environment: "環境を作成",
+            resource: "リソースを追加",
+            service: "サービスを追加",
+            git: "Git連携",
+            binding: "接続を追加",
+            create: "新しい項目を作成",
+            preview: "Previewを作成",
+            "preview-database": "Preview用DBテンプレート",
+            network: "ネットワーク設定",
+            variables: "変数を設定",
+            sync: "同期を設定",
+            compose: "Docker Composeを取り込む",
+          }[modal]}
+        >
           {modal === "project" && (
             <SimpleForm
               title="プロジェクトを作成"
@@ -1346,6 +1636,10 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
                   <span>GitHub repository</span>
                   <small>pushでデプロイ</small>
                 </button>
+                <button type="button" data-create="compose" onClick={() => setModal("compose")}>
+                  <span>Docker Compose</span>
+                  <small>構成を確認して取り込む</small>
+                </button>
                 <button
                   type="button"
                   data-create="image"
@@ -1408,6 +1702,9 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
           {modal === "git" && selected && (
             <GitModal service={selected} close={closeModal} refresh={refresh} toast={toast} />
           )}
+          {modal === "compose" && (
+            <ComposeImportForm close={closeModal} refresh={refresh} select={(nextProjectId, nextEnvironmentId) => { navigateProject(nextProjectId); setEnvironmentId(nextEnvironmentId); }} toast={toast} />
+          )}
           {modal === "binding" && connectFrom && bindingTarget && (
             <BindingForm
               source={connectFrom}
@@ -1459,6 +1756,54 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
               }
             </SimpleForm>
           )}
+          {modal === "preview-database" && project && (
+            <SimpleForm
+              title="Preview用DBテンプレート"
+              kicker="SANITIZED POSTGRESQL"
+              submitLabel="テンプレートを保存"
+              submit={async (form) => {
+                await api("/preview-databases/templates", {
+                  method: "POST",
+                  body: {
+                    sourceResourceId: form.get("sourceResourceId"),
+                    templateResourceId: form.get("templateResourceId"),
+                    sanitized: form.get("sanitized") === "on",
+                  },
+                });
+                closeModal();
+                toast("Previewで使う検証データベースを保存しました");
+              }}
+            >
+              <>
+                <p>Previewには、ここで選んだ検証データベースだけをコピーします。</p>
+                <label>
+                  元になるアプリDB
+                  <select name="sourceResourceId" required defaultValue="">
+                    <option value="" disabled>選択してください</option>
+                    {projectResources.filter((item) => item.type === "postgresql" && !Boolean(find(list<DashboardRecord>(data.environments), text(item.environmentId))?.preview)).map((item) => (
+                      <option key={text(item.id)} value={text(item.id)}>{name(item)}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  検証用テンプレートDB
+                  <select name="templateResourceId" required defaultValue="">
+                    <option value="" disabled>選択してください</option>
+                    {projectResources.filter((item) => {
+                      const itemEnvironment = find(list<DashboardRecord>(data.environments), text(item.environmentId));
+                      return item.type === "postgresql" && !Boolean(itemEnvironment?.preview) && !protectedEnvironment(itemEnvironment);
+                    }).map((item) => (
+                      <option key={text(item.id)} value={text(item.id)}>{name(item)}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <input name="sanitized" type="checkbox" required />
+                  本番データや個人情報を含まない検証用データです
+                </label>
+              </>
+            </SimpleForm>
+          )}
           {modal === "variables" && project && environment && (
             <VariablesForm
               initialScope={variableScope}
@@ -1492,6 +1837,9 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
                   </code>
                 </p>
               ))}
+              <section className="network-cloudflare-setup" aria-label="Cloudflare Tunnelの設定">
+                <CloudflareNetworkPanel toast={toast} />
+              </section>
             </>
           )}
         </Modal>

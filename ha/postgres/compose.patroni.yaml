@@ -1,0 +1,39 @@
+# Start this file on every PostgreSQL node. Patroni elects the PostgreSQL
+# primary through the external three-member etcd cluster. The virtual-IP
+# managed router is started separately by Pacemaker.
+services:
+  postgres-patroni:
+    image: ${KNOTPLANE_HA_PATRONI_IMAGE:?pin a Patroni image by digest}
+    network_mode: host
+    environment:
+      PATRONI_SCOPE: ${KNOTPLANE_HA_POSTGRES_SCOPE:?set the PostgreSQL scope}
+      PATRONI_NAME: ${KNOTPLANE_HA_NODE_NAME:?set this node name}
+      PATRONI_RESTAPI_LISTEN: ${KNOTPLANE_HA_NODE_ADDRESS:?set this node address}:8008
+      PATRONI_RESTAPI_CONNECT_ADDRESS: ${KNOTPLANE_HA_NODE_ADDRESS:?set this node address}:8008
+      PATRONI_POSTGRESQL_LISTEN: ${KNOTPLANE_HA_NODE_ADDRESS:?set this node address}:5432
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: ${KNOTPLANE_HA_NODE_ADDRESS:?set this node address}:5432
+      PATRONI_POSTGRESQL_DATA_DIR: /var/lib/postgresql/data
+      PATRONI_ETCD3_HOSTS: ${KNOTPLANE_HA_ETCD_ENDPOINTS:?set three etcd endpoints}
+      PATRONI_SUPERUSER_USERNAME: postgres
+      PATRONI_SUPERUSER_PASSWORD: ${KNOTPLANE_HA_POSTGRES_SUPERUSER_PASSWORD:?set a generated PostgreSQL superuser password}
+      PATRONI_REPLICATION_USERNAME: replicator
+      PATRONI_REPLICATION_PASSWORD: ${KNOTPLANE_HA_POSTGRES_REPLICATION_PASSWORD:?set a generated replication password}
+      PATRONI_SYNCHRONOUS_MODE: ${KNOTPLANE_HA_POSTGRES_SYNCHRONOUS_MODE:-on}
+      PATRONI_SYNCHRONOUS_MODE_STRICT: ${KNOTPLANE_HA_POSTGRES_SYNCHRONOUS_MODE_STRICT:-on}
+      PATRONI_POSTGRESQL_PARAMETERS_MAX_CONNECTIONS: ${KNOTPLANE_HA_POSTGRES_MAX_CONNECTIONS:-200}
+    volumes:
+      - type: bind
+        source: ${KNOTPLANE_HA_POSTGRES_DATA_DIR:?set this node's local PostgreSQL data directory}
+        target: /var/lib/postgresql/data
+    restart: unless-stopped
+
+  postgres-router:
+    image: ${KNOTPLANE_HA_HAPROXY_IMAGE:?pin an HAProxy image by digest}
+    network_mode: host
+    command: ["haproxy", "-W", "-db", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
+    volumes:
+      - type: bind
+        source: ${KNOTPLANE_HA_PG_ROUTER_CONFIG:?generate router config before Pacemaker starts it}
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        read_only: true
+    restart: "no"

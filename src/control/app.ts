@@ -24,17 +24,27 @@ import { GitHub } from "./github.ts";
 import { GitHubApp } from "./github-app.ts";
 import { gitHubAppImportFingerprint, gitHubAppImportRequest } from "./github-import.ts";
 import { Backups } from "./backups.ts";
+import { PreviewDatabases } from "./preview-databases.ts";
 import { ServiceVolumeBackups } from "./service-volume-backups.ts";
 import { ApprovalRequired, Platform } from "./platform.ts";
 import { collectRpcUsage, rpcUsage } from "./rpc-runtime.ts";
 import { PasskeyError, PasskeyManager } from "./passkeys.ts";
 import { receiveInboundWebhook, receiveProviderWebhook } from "./automation.ts";
 import { auditMetadata, exportOtlpMetrics, prometheusMetrics } from "./observability.ts";
+import { Observability, ObservabilityError } from "./observability-projects.ts";
+import { AppAuth, AppAuthError, mountAppAuthRoutes } from "./app-auth.ts";
+import { ObservabilityGitHub } from "./observability-github.ts";
+import { mountObservabilityGitHubRoutes } from "./observability-github-routes.ts";
+import { ObservabilityAlerts } from "./observability-alerts.ts";
 import type { TrafficCollector } from "./traffic.ts";
 import { boundedUtf8, jsonContentType } from "./body.ts";
 import { handleSignedRequest } from "./s3-storage.ts";
 import { executeConsole, openConsoleTunnel } from "./console.ts";
 import { adminDomain as normalizedAdminDomain, adminBootstrapFromEnvironment, type AdminBootstrap } from "./admin-bootstrap.ts";
+import { StatusPages } from "./status-page.ts";
+import { statusHeaders, statusHtml } from "../status/public.ts";
+import { CloudflareReconciler } from "./cloudflare.ts";
+import { applyComposeImport, composeImportTargets, ComposeImportError, planComposeImport } from "./compose-import.ts";
 
 interface AppDependencies {
   store: Store;
@@ -48,6 +58,7 @@ interface AppDependencies {
   github?: GitHub;
   githubApp?: GitHubApp;
   backups?: Backups;
+  previewDatabases?: PreviewDatabases;
   serviceVolumeBackups?: ServiceVolumeBackups;
   platform?: Platform;
   passkeys?: PasskeyManager | null;
@@ -56,15 +67,25 @@ interface AppDependencies {
   /** Only for isolated in-process fixture apps. Production never sets this. */
   allowPasswordSetupForTests?: true;
   traffic?: TrafficCollector;
+  observability?: Observability;
+  observabilityAlerts?: ObservabilityAlerts;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
 const rateLimits = new Map<string, { count: number; resetAt: number }>();
 type RequestAdminContext = { store?: Store; adminBootstrap?: AdminBootstrap; passkeyAdminDomain?: string };
 const requestAdminContexts = new WeakMap<Request, RequestAdminContext>();
+const requestClientAddresses = new WeakMap<Request, string>();
 
 function error(message: string, status = 400): Response {
   return Response.json({ error: message }, { status });
+}
+function publicStatusNotFound(): Response {
+  const response = error("Not found", 404);
+  response.headers.set("cache-control", "no-store");
+  response.headers.set("x-content-type-options", "nosniff");
+  response.headers.set("referrer-policy", "no-referrer");
+  return response;
 }
 function platformError(failure: unknown): string {
   const message = failure instanceof Error ? failure.message : "Platform operation failed";
@@ -338,19 +359,85 @@ export function createApp(dependencies: AppDependencies): Hono {
   changes.setServiceCreationHook((changeId, serviceId) => github.materializeImport(changeId, serviceId));
   changes.setChangeTerminalHook((changeId) => github.cancelImport(changeId));
   const backups = dependencies.backups ?? new Backups(store, resources, agent);
+  const previewDatabases = dependencies.previewDatabases ?? new PreviewDatabases(store, resources, backups, agent);
+  changes.setResourceCreationHook((changeId, environmentId, name, resourceId) =>
+    previewDatabases.prepareResource(changeId, environmentId, name, resourceId));
   const serviceVolumeBackups = dependencies.serviceVolumeBackups ?? new ServiceVolumeBackups(store, agent);
   const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
+  const statusPages = new StatusPages(store);
+  const cloudflare = new CloudflareReconciler(store);
+  const observability = dependencies.observability ?? new Observability(store);
+  const appAuth = new AppAuth(store);
+  const observabilityAlerts = dependencies.observabilityAlerts ?? new ObservabilityAlerts(store);
+  observabilityAlerts.migrateLegacy(observability.list());
+  observability.setIssueObserver((issue) => {
+    const project = observability.project(issue.projectId);
+    if (project) observabilityAlerts.queue({ ...issue, observabilityProjectId: project.id, projectId: project.projectId });
+  });
+  const observabilityGitHub = new ObservabilityGitHub(store, githubApp);
+  github.addAppWebhookListener(observabilityGitHub);
+  const presentObservabilityIssue = (issue: ReturnType<Observability["issue"]>) => {
+    if (!issue) return null;
+    const git = observabilityGitHub.detail(issue.id);
+    const release = issue.lastRelease
+      ? observability.releases(issue.projectId).find((item) => item.version === issue.lastRelease)
+      : undefined;
+    const nativeServiceId = typeof release?.nativeServiceId === "string" ? release.nativeServiceId : undefined;
+    const nativeService = nativeServiceId ? store.state().services.find((service) => service.id === nativeServiceId) : undefined;
+    const repository = typeof release?.repository === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(release.repository)
+      ? release.repository
+      : undefined;
+    const commitSha = typeof release?.commitSha === "string" && /^[0-9a-f]{7,64}$/i.test(release.commitSha)
+      ? release.commitSha
+      : undefined;
+    return {
+      ...issue,
+      githubIssue: git.githubIssue,
+      pullRequests: git.pullRequests.map((pull) => ({ number: pull.pullNumber, url: pull.pullUrl, title: null, mergedAt: pull.merged ? issue.lastSeen : null })),
+      ...(nativeService && release ? {
+        nativeDeployment: {
+          serviceId: nativeService.id,
+          environmentId: nativeService.environmentId,
+          revisionId: typeof release.deploymentId === "string" ? release.deploymentId : nativeService.revisionId,
+          ...(commitSha ? { commitSha } : {}),
+          ...(repository && commitSha ? { commitUrl: `https://github.com/${repository}/commit/${commitSha}` } : {}),
+        },
+      } : {}),
+    };
+  };
   const passkeys = dependencies.passkeys ?? null;
   const adminBootstrap = dependencies.adminBootstrap ?? adminBootstrapFromEnvironment();
   const passkeyAdminDomain = dependencies.passkeyAdminDomain;
   const app = new Hono();
   app.use("*", async (context, next) => {
     requestAdminContexts.set(context.req.raw, { store, adminBootstrap, passkeyAdminDomain });
+    const incoming = (context.env ?? {}) as { incoming?: { socket?: { remoteAddress?: unknown } } };
+    const remoteAddress = incoming.incoming?.socket?.remoteAddress;
+    // This comes from Node's accepted socket. Do not accept X-Forwarded-For
+    // here because the Control Plane does not configure a trusted proxy list.
+    requestClientAddresses.set(context.req.raw, typeof remoteAddress === "string" && remoteAddress.length <= 128 ? remoteAddress : "unavailable");
     try {
       await next();
     } finally {
       requestAdminContexts.delete(context.req.raw);
+      requestClientAddresses.delete(context.req.raw);
     }
+  });
+  mountAppAuthRoutes(app, {
+    auth: appAuth,
+    store,
+    currentPrincipal: (request) => currentPrincipal(request, store),
+    requireScope: (request, minimum, projectId, environmentId) =>
+      requireScope(request, store, minimum, projectId, environmentId),
+    sameOrigin: (request) => sameOrigin(request, passkeys, store, adminBootstrap),
+    audit: (actor, type, target, detail) => store.auditEvent(actor, type, target, detail),
+    applyServiceBinding: (config, apiOrigin) => {
+      if (!config.serviceId) throw new AppAuthError("Choose a target service before applying the authentication binding", 409);
+      const denied = serviceDirectWriteDenied(store, config.serviceId);
+      if (denied) throw new AppAuthError("The target service accepts changes through an approved change set", 409);
+      return store.applyAppAuthBinding(config.serviceId, config.id, apiOrigin);
+    },
+    clientAddress: (request) => requestClientAddresses.get(request) ?? "unavailable",
   });
 
   const githubAppLanding = async () => {
@@ -361,6 +448,24 @@ export function createApp(dependencies: AppDependencies): Hono {
   };
   app.get("/github-app/callback", githubAppLanding);
   app.get("/github-app/installed", githubAppLanding);
+
+  app.get("/status/:publicId/snapshot.json", (context) => {
+    const snapshot = statusPages.snapshot(context.req.param("publicId"));
+    if (!snapshot) return publicStatusNotFound();
+    return new Response(JSON.stringify(snapshot), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+      },
+    });
+  });
+  app.get("/status/:publicId", (context) => {
+    const snapshot = statusPages.snapshot(context.req.param("publicId"));
+    if (!snapshot) return publicStatusNotFound();
+    return new Response(statusHtml(snapshot), { headers: statusHeaders() });
+  });
 
   app.get("/api/v1/session", (context) =>
     context.json({
@@ -524,6 +629,29 @@ export function createApp(dependencies: AppDependencies): Hono {
     context.header("set-cookie", expireSessionCookie(secureCookie(context.req.raw, passkeys)));
     return context.body(null, 204);
   });
+  app.get("/api/v1/networking/cloudflare", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const network = store.cloudflareNetwork();
+    if (!network) return error("Cloudflare networking is not configured", 404);
+    return context.json({ ...network, connection: await cloudflare.status() });
+  });
+  app.put("/api/v1/networking/cloudflare", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body || typeof body.accountId !== "string" || typeof body.zoneId !== "string" || typeof body.zoneName !== "string" || typeof body.tunnelName !== "string" || (body.apiToken !== undefined && typeof body.apiToken !== "string")) {
+      return error("Cloudflare network settings are invalid");
+    }
+    try {
+      const network = store.configureCloudflareNetwork({ accountId: body.accountId, zoneId: body.zoneId, zoneName: body.zoneName, tunnelName: body.tunnelName, ...(typeof body.apiToken === "string" ? { apiToken: body.apiToken } : {}) });
+      void reconciler.reconcileOne();
+      return context.json(network, 200);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Cloudflare network settings are invalid", 409);
+    }
+  });
   app.get("/api/v1/team", (context) => {
     const principal = currentPrincipal(context.req.raw, store);
     if (!principal) return error("Authentication required", 401);
@@ -663,6 +791,13 @@ export function createApp(dependencies: AppDependencies): Hono {
       services: state.services.filter((service) => visible.has(service.environmentId)),
       activityEvents: state.activityEvents.filter((event) => visible.has(event.environmentId)),
       resources: resources.listResources().filter((resource) => visible.has(resource.environmentId)),
+      previewDatabaseBranches: previewDatabases.listBranches().filter((branch) => {
+        const source = resources.resourceRuntime(branch.sourceResourceId);
+        const template = resources.resourceRuntime(branch.templateResourceId);
+        return Boolean(source && template && visible.has(branch.previewEnvironmentId) &&
+          store.canAccess(principal, "viewer", source.projectId, source.environmentId) &&
+          store.canAccess(principal, "viewer", template.projectId, template.environmentId));
+      }),
       // Change, provider-connection and backup records can contain an
       // unrelated environment identifier in their metadata. Do not expose
       // them to a scoped account until each model has a scope-aware query.
@@ -694,6 +829,183 @@ export function createApp(dependencies: AppDependencies): Hono {
     const traffic = dependencies.traffic.read(serviceId, minutes);
     if (!traffic) return error("Service not found", 404);
     return context.json(traffic, 200, { "cache-control": "no-store" });
+  });
+  app.get("/api/v1/observability/projects", (context) => {
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    return context.json({ projects: observability.list(store.visibleProjectIds(principal)) }, 200, { "cache-control": "no-store" });
+  });
+  app.post("/api/v1/observability/projects", async (context) => {
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const projectId = typeof body?.projectId === "string" ? body.projectId : "";
+    const environmentId = typeof body?.environmentId === "string" ? body.environmentId : null;
+    if (!store.canAccess(principal, "developer", projectId, environmentId)) return error("You do not have permission for this scope", 403);
+    try {
+      const project = observability.createProject({ name: typeof body?.name === "string" ? body.name : "", projectId, environmentId, nativeServiceId: typeof body?.nativeServiceId === "string" ? body.nativeServiceId : null, retentionDays: typeof body?.retentionDays === "number" ? body.retentionDays : undefined });
+      store.auditEvent(principal.owner ? "owner" : principal.userId, "observability.project.created", project.id, project.name);
+      return context.json(project, 201);
+    } catch (failure) { return error(platformError(failure)); }
+  });
+  app.get("/api/v1/observability/projects/:id", (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "viewer", project.projectId, project.environmentId);
+    return denied ?? context.json(project, 200, { "cache-control": "no-store" });
+  });
+  app.patch("/api/v1/observability/projects/:id", async (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "developer", project.projectId, project.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    try { return context.json(observability.updateProject(project.id, { name: typeof body?.name === "string" ? body.name : undefined, retentionDays: typeof body?.retentionDays === "number" ? body.retentionDays : undefined, status: body?.status === "active" || body?.status === "disabled" ? body.status : undefined })); }
+    catch (failure) { return error(platformError(failure)); }
+  });
+  app.post("/api/v1/observability/projects/:id/keys", async (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "admin", project.projectId, project.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    let key;
+    try { key = observability.createKey(project.id, { browser: body?.browser === true, allowedOrigins: body?.allowedOrigins }); }
+    catch (failure) { return error(platformError(failure)); }
+    store.auditEvent(currentPrincipal(context.req.raw, store)?.userId ?? "owner", "observability.key.created", key.id, project.id);
+    return context.json({ key }, 201, { "cache-control": "no-store" });
+  });
+  app.delete("/api/v1/observability/projects/:id/keys/:keyId", (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "admin", project.projectId, project.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    return observability.revokeKey(project.id, context.req.param("keyId")) ? context.body(null, 204) : error("Ingest key not found", 404);
+  });
+  app.get("/api/v1/observability/projects/:id/issues", (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "viewer", project.projectId, project.environmentId);
+    if (denied) return denied;
+    const rawLimit = Number.parseInt(context.req.query("limit") ?? "100", 10);
+    return context.json({ issues: observability.issues(project.id, { status: context.req.query("status"), environment: context.req.query("environment"), query: context.req.query("query"), limit: Number.isSafeInteger(rawLimit) ? rawLimit : 100 }).map((issue) => presentObservabilityIssue(issue)) }, 200, { "cache-control": "no-store" });
+  });
+  app.get("/api/v1/observability/projects/:id/issues/:issueId", (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "viewer", project.projectId, project.environmentId);
+    if (denied) return denied;
+    const issue = observability.issue(project.id, context.req.param("issueId"));
+    return issue ? context.json(presentObservabilityIssue(issue), 200, { "cache-control": "no-store" }) : error("Issue not found", 404);
+  });
+  app.post("/api/v1/observability/projects/:id/issues/:issueId/actions", async (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "developer", project.projectId, project.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    const action = body?.action;
+    if (action !== "resolve" && action !== "ignore" && action !== "reopen" && action !== "assign") return error("Issue action is invalid");
+    const issue = observability.actOnIssue(project.id, context.req.param("issueId"), { action, assignee: typeof body?.assignee === "string" ? body.assignee : undefined });
+    return issue ? context.json(presentObservabilityIssue(issue)) : error("Issue not found", 404);
+  });
+  app.get("/api/v1/observability/projects/:id/releases", (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "viewer", project.projectId, project.environmentId);
+    return denied ?? context.json({ releases: observability.releases(project.id) }, 200, { "cache-control": "no-store" });
+  });
+  app.post("/api/v1/observability/projects/:id/releases", async (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "developer", project.projectId, project.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    try {
+      const commitSha = typeof body?.commitSha === "string" ? body.commitSha : undefined;
+      const repository = typeof body?.repository === "string" ? body.repository : undefined;
+      const release = observability.createRelease(project.id, { version: typeof body?.version === "string" ? body.version : "", environment: typeof body?.environment === "string" ? body.environment : undefined, commitSha, repository, pullNumber: typeof body?.pullNumber === "number" ? body.pullNumber : undefined, deploymentId: typeof body?.deploymentId === "string" ? body.deploymentId : undefined, nativeServiceId: typeof body?.nativeServiceId === "string" ? body.nativeServiceId : undefined });
+      if (commitSha) for (const enabled of observabilityGitHub.repositories(project.id)) {
+        if (!repository || enabled.repository === repository) void observabilityGitHub.observeRelease(enabled, commitSha).catch(() => undefined);
+      }
+      return context.json(release, 201);
+    }
+    catch (failure) { return error(platformError(failure)); }
+  });
+  app.post("/api/v1/observability/projects/:id/source-maps", async (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "developer", project.projectId, project.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    let body: Record<string, unknown> | null = null;
+    try { const text = await boundedUtf8(context.req.raw, 5 * 1024 * 1024 + 32 * 1024, "Source map"); body = JSON.parse(text) as Record<string, unknown>; } catch { return error("Source map is invalid", 413); }
+    try { return context.json(observability.putSourceMap(project.id, { releaseId: typeof body?.releaseId === "string" ? body.releaseId : "", artifact: typeof body?.artifact === "string" ? body.artifact : "", content: typeof body?.content === "string" ? body.content : "" }), 201); }
+    catch (failure) { return error(platformError(failure)); }
+  });
+  app.get("/api/v1/observability/projects/:id/alerts", (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "viewer", project.projectId, project.environmentId);
+    return denied ?? context.json(observabilityAlerts.route(project.id), 200, { "cache-control": "no-store" });
+  });
+  app.put("/api/v1/observability/projects/:id/alerts", async (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "admin", project.projectId, project.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    try { return context.json(observabilityAlerts.configure(project.id, project.projectId, typeof body?.endpoint === "string" ? body.endpoint : "", body?.enabled !== false)); }
+    catch (failure) { return error(platformError(failure)); }
+  });
+  app.delete("/api/v1/observability/projects/:id/alerts", (context) => {
+    const project = observability.project(context.req.param("id"));
+    if (!project) return error("Observability project not found", 404);
+    const denied = requireScope(context.req.raw, store, "admin", project.projectId, project.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    return observabilityAlerts.remove(project.id) ? context.body(null, 204) : error("Alert route not found", 404);
+  });
+  app.options("/api/v1/ingest/v1/projects/:publicKey/events", (context) => {
+    const origin = observability.browserOrigin(context.req.param("publicKey"), context.req.header("origin") ?? null);
+    if (!origin) return error("Ingest origin is not allowed", 403);
+    return new Response(null, { status: 204, headers: { "access-control-allow-origin": origin, "access-control-allow-methods": "POST, OPTIONS", "access-control-allow-headers": "content-type", "access-control-max-age": "600", "vary": "Origin" } });
+  });
+  app.post("/api/v1/ingest/v1/projects/:publicKey/events", async (context) => {
+    const authorization = context.req.header("authorization") ?? "";
+    const secret = /^Ingest ([A-Za-z0-9_-]{20,})$/.exec(authorization)?.[1] ?? null;
+    const origin = context.req.header("origin") ?? null;
+    const allowedOrigin = observability.browserOrigin(context.req.param("publicKey"), origin);
+    if (!secret && !allowedOrigin) return error("Ingest credentials are required", 401);
+    if (!jsonContentType(context.req.raw)) return error("A JSON event is required", 415);
+    let text: string;
+    try { text = await boundedUtf8(context.req.raw, 64 * 1024, "Event"); } catch { return error("Event exceeds size limit", 413); }
+    let payload: Record<string, unknown>;
+    try { payload = JSON.parse(text) as Record<string, unknown>; } catch { return error("Event is invalid", 400); }
+    try {
+      const accepted = await observability.enqueue(context.req.param("publicKey"), secret, payload as import("./observability-projects.ts").IngestPayload, Buffer.byteLength(text, "utf8"), allowedOrigin);
+      const response = context.json(accepted, 202, { "cache-control": "no-store" });
+      if (allowedOrigin) { response.headers.set("access-control-allow-origin", allowedOrigin); response.headers.set("vary", "Origin"); }
+      return response;
+    }
+    catch (failure) { if (failure instanceof ObservabilityError) return Response.json({ error: failure.message, retryable: failure.retryable }, { status: failure.status, headers: { "cache-control": "no-store" } }); return error("Event could not be accepted", 503); }
+  });
+  mountObservabilityGitHubRoutes(app, {
+    githubApp,
+    integration: observabilityGitHub,
+    issueById: (issueId) => observability.issueById(issueId),
+    project: (projectId) => observability.project(projectId),
+    requireProjectDeveloper: (request, project) => requireScope(request, store, "developer", project.projectId, project.environmentId),
+    requireProjectViewer: (request, project) => requireScope(request, store, "viewer", project.projectId, project.environmentId),
+    requireOwner: (request) => requireOwner(request, store),
+    sameOrigin: (request) => sameOrigin(request, passkeys),
   });
   app.post("/api/v1/observability/metrics/export", async (context) => {
     const denied = requireOwner(context.req.raw, store);
@@ -760,6 +1072,38 @@ export function createApp(dependencies: AppDependencies): Hono {
       return context.json(store.createProject(name), 201);
     } catch {
       return error("A project with that name already exists", 409);
+    }
+  });
+  app.get("/api/v1/projects/:id/status-page", (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const settings = statusPages.settings(context.req.param("id"));
+    return settings ? context.json(settings) : error("Project not found", 404);
+  });
+  app.put("/api/v1/projects/:id/status-page", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body || Object.keys(body).some((key) => !["title", "environmentId", "serviceIds", "displayNames", "published"].includes(key))) {
+      return error("Status page settings are invalid");
+    }
+    const { title, environmentId, serviceIds, displayNames, published } = body;
+    if (typeof title !== "string" ||
+      (environmentId !== null && environmentId !== undefined && typeof environmentId !== "string") ||
+      !Array.isArray(serviceIds) || !serviceIds.every((item) => typeof item === "string") ||
+      (displayNames !== undefined && (displayNames === null || typeof displayNames !== "object" || Array.isArray(displayNames))) ||
+      typeof published !== "boolean") return error("Status page settings are invalid");
+    try {
+      return context.json(statusPages.update(context.req.param("id"), {
+        title,
+        environmentId: environmentId as string | null | undefined,
+        serviceIds: serviceIds as string[],
+        ...(displayNames === undefined ? {} : { displayNames: displayNames as Record<string, string> }),
+        published,
+      }));
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not update status page", 409);
     }
   });
   app.get("/api/v1/projects/:id/variables", (context) => {
@@ -1026,6 +1370,70 @@ export function createApp(dependencies: AppDependencies): Hono {
       return error(failure instanceof Error ? failure.message : "Could not close preview", 409);
     }
   });
+  app.get("/api/v1/preview-databases/templates", (context) => {
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    const visibleProjects = store.visibleProjectIds(principal);
+    const requested = context.req.query("projectId");
+    if (requested && !visibleProjects.has(requested)) return error("You do not have permission for this project", 403);
+    const templates = previewDatabases.listTemplates(requested).filter((item) => {
+      const source = resources.resourceRuntime(item.sourceResourceId);
+      const template = resources.resourceRuntime(item.templateResourceId);
+      return Boolean(source && template && visibleProjects.has(item.projectId) &&
+        store.canAccess(principal, "viewer", source.projectId, source.environmentId) &&
+        store.canAccess(principal, "viewer", template.projectId, template.environmentId));
+    });
+    return context.json({ templates }, 200, { "cache-control": "no-store" });
+  });
+  app.post("/api/v1/preview-databases/templates", async (context) => {
+    const body = await jsonBody(context.req.raw);
+    const sourceResourceId = typeof body?.sourceResourceId === "string" ? body.sourceResourceId : "";
+    const templateResourceId = typeof body?.templateResourceId === "string" ? body.templateResourceId : "";
+    if (body?.sanitized !== true) return error("Confirm that the template contains sanitized test data", 400);
+    const source = resources.resourceRuntime(sourceResourceId);
+    if (!source) return error("Source database was not found", 404);
+    const template = resources.resourceRuntime(templateResourceId);
+    if (!template) return error("Template database was not found", 404);
+    const denied = requireScope(context.req.raw, store, "admin", source.projectId, source.environmentId) ??
+      requireScope(context.req.raw, store, "admin", template.projectId, template.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    try { return context.json(previewDatabases.configure(sourceResourceId, templateResourceId), 201); }
+    catch (failure) { return error(platformError(failure), 409); }
+  });
+  app.delete("/api/v1/preview-databases/templates/:sourceResourceId", (context) => {
+    const source = resources.resourceRuntime(context.req.param("sourceResourceId"));
+    if (!source) return error("Source database was not found", 404);
+    const mapping = previewDatabases.listTemplates(source.projectId).find((item) => item.sourceResourceId === source.id);
+    if (!mapping) return error("Preview database template was not found", 404);
+    const template = resources.resourceRuntime(mapping.templateResourceId);
+    if (!template) return error("Template database was not found", 404);
+    const denied = requireScope(context.req.raw, store, "admin", source.projectId, source.environmentId) ??
+      requireScope(context.req.raw, store, "admin", template.projectId, template.environmentId);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    try { return previewDatabases.removeTemplate(source.id) ? context.body(null, 204) : error("Preview database template was not found", 404); }
+    catch (failure) { return error(platformError(failure), 409); }
+  });
+  app.get("/api/v1/preview-databases/branches", (context) => {
+    const principal = currentPrincipal(context.req.raw, store);
+    if (!principal) return error("Authentication required", 401);
+    const environmentId = context.req.query("environmentId");
+    if (environmentId) {
+      const denied = requireEnvironmentScope(context.req.raw, store, "viewer", environmentId);
+      if (denied) return denied;
+    }
+    const branches = previewDatabases.listBranches(environmentId).filter((item) => {
+      const source = resources.resourceRuntime(item.sourceResourceId);
+      const template = resources.resourceRuntime(item.templateResourceId);
+      const preview = store.environment(item.previewEnvironmentId);
+      return Boolean(source && template && preview &&
+        store.canAccess(principal, "viewer", source.projectId, source.environmentId) &&
+        store.canAccess(principal, "viewer", template.projectId, template.environmentId) &&
+        store.canAccess(principal, "viewer", preview.projectId, preview.id));
+    });
+    return context.json({ branches }, 200, { "cache-control": "no-store" });
+  });
   app.post("/api/v1/git/connections", async (context) => {
     const denied = requireOwner(context.req.raw, store);
     if (denied) return denied;
@@ -1272,6 +1680,42 @@ export function createApp(dependencies: AppDependencies): Hono {
     const secret = githubApp.webhookSecret();
     if (!secret) return error("GitHub App is not configured", 404);
     return github.appWebhook(context.req.raw, secret);
+  });
+  app.post("/api/v1/compose-import/plan", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys, store, adminBootstrap)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body || typeof body.compose !== "string") return error("compose.yaml text is required");
+    try {
+      return context.json(planComposeImport(body.compose, {
+        ...(typeof body.projectName === "string" ? { projectName: body.projectName } : {}),
+        ...(typeof body.environmentName === "string" ? { environmentName: body.environmentName } : {}),
+      }));
+    } catch (failure) {
+      return error(failure instanceof ComposeImportError ? failure.message : "Could not read compose.yaml");
+    }
+  });
+  app.post("/api/v1/compose-import/apply", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys, store, adminBootstrap)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    if (!body || typeof body.compose !== "string" || typeof body.fingerprint !== "string" || body.confirm !== true) return error("The reviewed compose plan must be confirmed");
+    try {
+      const plan = planComposeImport(body.compose, {
+        ...(typeof body.projectName === "string" ? { projectName: body.projectName } : {}),
+        ...(typeof body.environmentName === "string" ? { environmentName: body.environmentName } : {}),
+      });
+      if (plan.fingerprint !== body.fingerprint) return error("The Compose plan changed. Review it again.", 409);
+      if (plan.unsupported.length && body.acceptUnsupported !== true) return error("Unsupported Compose fields require explicit confirmation", 409);
+      const imported = applyComposeImport(plan, store, resources, composeImportTargets(body.targets, plan));
+      void reconciler.reconcileOne();
+      void resourceReconciler.reconcileOne();
+      return context.json({ ...imported, plan }, 201);
+    } catch (failure) {
+      return error(failure instanceof Error ? failure.message : "Could not import compose.yaml", 409);
+    }
   });
   app.post("/api/v1/services", async (context) => {
     if (!sameOrigin(context.req.raw)) {

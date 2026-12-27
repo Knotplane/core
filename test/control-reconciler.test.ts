@@ -63,6 +63,59 @@ test("defers a running service until its bound resource is ready without consumi
   }
 });
 
+test("defers Cloudflare connector preparation without exhausting service retries", async () => {
+  const fixture = testStore();
+  try {
+    fixture.store.configureCloudflareNetwork({ accountId: "a".repeat(32), zoneId: "b".repeat(32), zoneName: "example.test", tunnelName: "knotplane-home", apiToken: "api-token" });
+    const project = fixture.store.createProject("Cloudflare");
+    const environment = fixture.store.createEnvironment(project.id, "Production");
+    const service = fixture.store.createService(environment.id, "api", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 3000, domains: ["api.example.test"], exposure: { kind: "cloudflare" }, variables: {}, bindings: {}, limits: {},
+    }, null);
+    const cloudflare = {
+      prepareService: async () => { throw new Error("Cloudflare API is unavailable"); },
+      connector: () => null,
+      reconcileRoutes: async () => undefined,
+    } as unknown as import("../src/control/cloudflare.ts").CloudflareReconciler;
+    const reconciler = new Reconciler(fixture.store, {
+      ensureCloudflareConnector: async () => undefined,
+      reconcile: async () => ({ containerId: "container", state: "running" as const }),
+    } as unknown as AgentClient, null, cloudflare);
+    await reconciler.reconcileOne();
+    const operation = fixture.store.getOperation(service.operationId);
+    assert.equal(operation?.state, "queued");
+    assert.equal(operation?.attempts, 0);
+    assert.match(operation?.error ?? "", /Cloudflare API is unavailable/);
+  } finally { fixture.close(); }
+});
+
+test("Cloudflare API unavailability does not delay a stop", async () => {
+  const fixture = testStore();
+  try {
+    const project = fixture.store.createProject("Cloudflare stop");
+    const environment = fixture.store.createEnvironment(project.id, "Production");
+    const created = fixture.store.createService(environment.id, "api", {
+      source: { kind: "image", image: "nginx:alpine" }, kind: "web", port: 3000, domains: ["api.example.test"], exposure: { kind: "cloudflare" }, variables: {}, bindings: {}, limits: {},
+    }, null);
+    const initial = fixture.store.getOperation(created.operationId)!;
+    assert.equal(fixture.store.startOperation(initial.id), true);
+    fixture.store.completeOperation(initial, { containerId: "container", state: "running" });
+    const stopped = fixture.store.setDesired(created.serviceId, "stopped", null);
+    const cloudflare = {
+      prepareService: async () => { throw new Error("must not prepare on stop"); },
+      connector: () => null,
+      reconcileRoutes: async () => { throw new Error("API unavailable"); },
+    } as unknown as import("../src/control/cloudflare.ts").CloudflareReconciler;
+    let stopCalls = 0;
+    const reconciler = new Reconciler(fixture.store, {
+      reconcile: async (input: { desired: string }) => { if (input.desired === "stopped") stopCalls += 1; return { containerId: "container", state: "stopped" as const }; },
+    } as unknown as AgentClient, null, cloudflare);
+    await reconciler.reconcileOne();
+    assert.equal(stopCalls, 1);
+    assert.equal(fixture.store.getOperation(stopped.operationId)?.state, "succeeded");
+  } finally { fixture.close(); }
+});
+
 test("stopping bypasses unavailable bindings", async () => {
   const fixture = testStore();
   try {

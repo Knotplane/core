@@ -14,6 +14,26 @@ export type OperationState =
   | "cancelled";
 export type OperationKind = "reconcile" | "restart" | "rollback";
 export type ServiceKind = "web" | "bot" | "job";
+/** Selects the externally reachable path for a Web service. */
+export type ServiceExposure =
+  | { kind: "traefik" }
+  | { kind: "cloudflare" }
+  | { kind: "direct"; hostPort: number; bindAddress: string };
+
+/** One Cloudflare account and zone owned by this Knotplane host. */
+export interface CloudflareNetwork {
+  accountId: string;
+  zoneId: string;
+  zoneName: string;
+  tunnelName: string;
+  tunnelId: string | null;
+  updatedAt: number;
+}
+export interface CloudflareTunnelStatus {
+  state: "healthy" | "degraded" | "unknown";
+  connections: number | null;
+  checkedAt: number;
+}
 /** A named volume managed by Knotplane and scoped to one service. */
 export interface ServiceVolume {
   name: string;
@@ -47,6 +67,8 @@ export interface ServiceSpec {
   kind: ServiceKind;
   port?: number;
   domains: string[];
+  /** Undefined preserves the historical domain-based Traefik behaviour. */
+  exposure?: ServiceExposure;
   variables: Record<string, string>;
   bindings: Record<string, string>;
   /** Optional environment-local HTTP URLs injected into this service's runtime. */
@@ -82,6 +104,7 @@ export interface ServiceSummary {
   kind: ServiceKind;
   port?: number;
   domains: string[];
+  exposure?: ServiceExposure;
   git: { url: string; ref?: string; subdirectory?: string } | null;
   bindings: Record<string, string>;
   links: Record<string, string>;

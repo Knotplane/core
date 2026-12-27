@@ -1,6 +1,6 @@
 import { DeployFailure, parseDeployDiagnostic } from "../shared/deploy-diagnostics.ts";
 import { request } from "node:http";
-import type { DesiredState, ServiceSpec } from "./types.ts";
+import type { DesiredState, ServiceExposure, ServiceSpec } from "./types.ts";
 import type { ResourceCredentials, ResourceType } from "./resources.ts";
 import type { ConsoleCommandInput, ConsoleCommandResult, ConsoleTunnelInput, ConsoleTunnelResult } from "../agent/console.ts";
 import type { IngressTrafficBatch } from "../shared/ingress-traffic.ts";
@@ -18,6 +18,8 @@ interface ReconcileInput {
   kind: ServiceSpec["kind"];
   port?: number;
   domains: string[];
+  exposure?: ServiceExposure;
+  cloudflareTunnel?: { tunnelId: string; token: string };
   env: Record<string, string>;
   limits: ServiceSpec["limits"];
   preDeploy?: string[];
@@ -156,6 +158,9 @@ export class AgentClient {
       this.timeoutMs,
     );
   }
+  ensureCloudflareConnector(input: { tunnelId: string; token: string }): Promise<void> {
+    return unixRequest(this.socketPath, "POST", "/cloudflare/connector", input, this.timeoutMs).then(() => undefined);
+  }
   reconcileResource(input: ResourceReconcileInput): Promise<ReconcileResult> {
     return unixRequest<ReconcileResult>(
       this.socketPath,
@@ -164,6 +169,9 @@ export class AgentClient {
       input,
       this.timeoutMs,
     );
+  }
+  deleteResource(input: ResourceReconcileInput): Promise<void> {
+    return unixRequest<{ deleted: true }>(this.socketPath, "POST", "/resources/delete", input, this.timeoutMs).then(() => undefined);
   }
   backupPostgres(input: PostgresBackupInput): Promise<PostgresBackupResult> {
     return unixRequest<PostgresBackupResult>(
@@ -182,6 +190,10 @@ export class AgentClient {
       input,
       this.timeoutMs,
     );
+  }
+  deletePostgresBackup(backupId: string): Promise<void> {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(backupId)) return Promise.reject(new Error("PostgreSQL backup ID is invalid"));
+    return unixRequest<{ deleted: true }>(this.socketPath, "POST", "/postgres/backup/delete", { backupId }, this.timeoutMs).then(() => undefined);
   }
   platform(domain: string, action: string, input: Record<string, unknown>): Promise<unknown> {
     if (!/^[a-z][a-z0-9-]{0,62}$/.test(domain) || !/^[a-z][A-Za-z0-9-]{0,62}$/.test(action)) return Promise.reject(new Error("Platform agent route is invalid"));

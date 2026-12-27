@@ -55,6 +55,20 @@ export function createWakeProxyServer(config: WakeProxyConfig): http.Server {
     return work;
   }
 
+  function recordAccess(delta: 1 | -1): void {
+    const payload = JSON.stringify({ serviceId: config.serviceId, token: config.token, delta });
+    const request = http.request(`${config.agentUrl}/platform/scaling/access`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)) },
+      timeout: 1_000,
+    }, (response) => { response.resume(); });
+    // Request accounting informs capacity only. It must never decide whether a
+    // user request reaches the running service.
+    request.once("timeout", () => request.destroy());
+    request.once("error", () => undefined);
+    request.end(payload);
+  }
+
   async function body(request: http.IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let length = 0;
@@ -111,6 +125,7 @@ export function createWakeProxyServer(config: WakeProxyConfig): http.Server {
     return;
   }
   active += 1;
+  recordAccess(1);
   try {
     const payload = await body(request);
     await ensureAwake();
@@ -122,6 +137,7 @@ export function createWakeProxyServer(config: WakeProxyConfig): http.Server {
     response.end(status === 413 ? "Request body is too large" : "Knotplane service did not become ready");
   } finally {
     active -= 1;
+    recordAccess(-1);
   }
   });
 }

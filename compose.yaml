@@ -69,6 +69,11 @@ services:
       KNOTPLANE_BACKUP_MAX_BYTES: ${KNOTPLANE_BACKUP_MAX_BYTES:-67108864}
       KNOTPLANE_CONTROL_IMAGE: ${KNOTPLANE_CONTROL_IMAGE:-knotplane/control:local}
       KNOTPLANE_RUNTIME_IMAGE: ${KNOTPLANE_RUNTIME_IMAGE:-node:24.15.0-bookworm-slim}
+      # Required only when a Cloudflare Tunnel service is deployed. Pin an immutable digest.
+      KNOTPLANE_CLOUDFLARED_IMAGE: ${KNOTPLANE_CLOUDFLARED_IMAGE:-}
+      KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY: /tunnel-origin
+      KNOTPLANE_TUNNEL_CA_DIRECTORY: /tunnel-ca
+      KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY: /tunnel-ca-key
       KNOTPLANE_MEDIA_WORKER_IMAGE: ${KNOTPLANE_MEDIA_WORKER_IMAGE:-knotplane/media-worker:local}
       KNOTPLANE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-knotplane}
       KNOTPLANE_CONSOLE_TUNNEL_PORT: ${KNOTPLANE_CONSOLE_TUNNEL_PORT:-4322}
@@ -76,6 +81,9 @@ services:
       - knotplane-agent:/run/knotplane
       - knotplane-routes:/routes
       - knotplane-backups:/backups
+      - knotplane-tunnel-origin:/tunnel-origin
+      - knotplane-tunnel-ca:/tunnel-ca
+      - knotplane-tunnel-ca-key:/tunnel-ca-key
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - management
@@ -110,6 +118,7 @@ services:
     volumes:
       - knotplane-routes:/etc/traefik/dynamic:ro
       - knotplane-certificates:/certificates
+      - knotplane-tunnel-origin:/etc/traefik/tunnel-origin:ro
     networks:
       - management
     ports:
@@ -123,6 +132,9 @@ volumes:
   knotplane-routes:
   knotplane-certificates:
   knotplane-backups:
+  knotplane-tunnel-origin:
+  knotplane-tunnel-ca:
+  knotplane-tunnel-ca-key:
 
 networks:
   management: {}

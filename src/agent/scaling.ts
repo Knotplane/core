@@ -18,6 +18,13 @@ const maxReplicas = 16;
 const maxIdleMs = 30 * 24 * 60 * 60 * 1_000;
 const defaultWakeTimeoutMs = 30_000;
 const defaultWakeConcurrency = 16;
+const defaultAutoscaleCooldownMs = 60_000;
+
+type AutoscalePolicy = {
+  targetCpuPercent?: number;
+  targetConcurrency?: number;
+  cooldownMs: number;
+};
 
 type ReadinessClock = {
   now?: () => number;
@@ -39,7 +46,11 @@ type StoredPolicy = {
   idleMs: number | null;
   wakeTimeoutMs: number;
   wakeConcurrency: number;
+  autoscale: AutoscalePolicy | null;
   lastAccessAt: number;
+  lastScaledAt: number;
+  activeRequests: number;
+  idleStopped: boolean;
   token: string;
 };
 
@@ -102,6 +113,21 @@ function boundedInteger(value: unknown, name: string, minimum: number, maximum: 
   return value as number;
 }
 
+function autoscale(value: unknown, request: ReconcileRequest): AutoscalePolicy | null {
+  if (value === undefined || value === null) return null;
+  const input = object(value);
+  if (!input || Object.keys(input).some((key) => key !== "targetCpuPercent" && key !== "targetConcurrency" && key !== "cooldownMs")) throw new Error("autoscale is invalid");
+  const targetCpuPercent = input.targetCpuPercent === undefined ? undefined : boundedInteger(input.targetCpuPercent, "autoscale.targetCpuPercent", 10, 95, 0);
+  const targetConcurrency = input.targetConcurrency === undefined ? undefined : boundedInteger(input.targetConcurrency, "autoscale.targetConcurrency", 1, 10_000, 0);
+  if (targetCpuPercent === undefined && targetConcurrency === undefined) throw new Error("autoscale requires a CPU or concurrency target");
+  if (!request.limits?.cpu || !request.limits.memoryMB) throw new Error("Autoscaling requires CPU and memory limits");
+  return {
+    ...(targetCpuPercent === undefined ? {} : { targetCpuPercent }),
+    ...(targetConcurrency === undefined ? {} : { targetConcurrency }),
+    cooldownMs: boundedInteger(input.cooldownMs, "autoscale.cooldownMs", 10_000, 3_600_000, defaultAutoscaleCooldownMs),
+  };
+}
+
 function containsSecretEnvironment(request: ReconcileRequest): Omit<ReconcileRequest, "env"> {
   // Archive references are single-use Control-to-Agent handoffs. A durable
   // scale policy must never retain one after Control has deleted its file.
@@ -144,6 +170,7 @@ export class ScalingAgent {
   // Keep one writer even when Control's interval overlaps a wake or rollout.
   private writer: Promise<void> = Promise.resolve();
   private queuedTick: Promise<unknown> | null = null;
+  private readonly activeRequests = new Map<string, number>();
 
   constructor(
     docker: DockerTransport,
@@ -181,6 +208,7 @@ export class ScalingAgent {
     if (action === "sync") return this.sync(input);
     if (action === "wake") return this.wake(input);
     if (action === "status") return this.status(input);
+    if (action === "access") return this.access(input);
     if (action === "remove") return this.remove(input);
     throw new Error("Unsupported scaling action");
   }
@@ -199,12 +227,18 @@ export class ScalingAgent {
       if (value.version !== 1 || !value.policies || typeof value.policies !== "object")
         throw new Error("invalid");
       const policies = value.policies as Record<string, Partial<StoredPolicy>>;
-      for (const policy of Object.values(policies)) {
+      for (const [serviceId, policy] of Object.entries(policies)) {
         if (!Number.isInteger(policy.replicas) || !policy.request || typeof policy.token !== "string") throw new Error("invalid");
         policy.minReplicas ??= policy.replicas;
         policy.maxReplicas ??= policy.replicas;
         policy.wakeTimeoutMs ??= defaultWakeTimeoutMs;
         policy.wakeConcurrency ??= defaultWakeConcurrency;
+        policy.autoscale ??= null;
+        policy.lastScaledAt ??= 0;
+        policy.idleStopped ??= false;
+        // In-flight requests cannot survive a proxy restart. Keep this
+        // process-local, while still exposing it through status responses.
+        policy.activeRequests = this.activeRequests.get(serviceId) ?? 0;
       }
       return { version: 1, policies: policies as Record<string, StoredPolicy> };
     } catch {
@@ -241,11 +275,13 @@ export class ScalingAgent {
       throw new Error("Scale-to-zero requires an idle timeout");
     const wakeTimeoutMs = boundedInteger(input.wakeTimeoutMs, "wakeTimeoutMs", 1_000, 120_000, defaultWakeTimeoutMs);
     const wakeConcurrency = boundedInteger(input.wakeConcurrency, "wakeConcurrency", 1, 64, defaultWakeConcurrency);
+    const policyAutoscale = autoscale(input.autoscale, request);
     const state = this.readState();
     const prior = state.policies[request.serviceId];
     const policy: StoredPolicy = {
       request: containsSecretEnvironment(request), replicas, minReplicas, maxReplicas: maxReplicaCount, idleMs, wakeTimeoutMs, wakeConcurrency,
-      lastAccessAt: prior?.lastAccessAt ?? Date.now(),
+      autoscale: policyAutoscale, lastAccessAt: prior?.lastAccessAt ?? this.now(),
+      lastScaledAt: prior?.lastScaledAt ?? 0, activeRequests: 0, idleStopped: false,
       token: prior?.token ?? randomBytes(32).toString("base64url"),
     };
     await this.reconcile(request, replicas);
@@ -271,20 +307,125 @@ export class ScalingAgent {
     const request = policy.request as ReconcileRequest;
     const replicaCount = Math.max(1, policy.replicas);
     await this.reconcileFromStored(request, replicaCount);
+    policy.idleStopped = false;
+    this.writeState(state);
     return { serviceId, replicas: replicaCount, wakeTimeoutMs: policy.wakeTimeoutMs, wakeConcurrency: policy.wakeConcurrency };
+  }
+
+  /** Receives best-effort lifecycle signals from the public scale proxy. */
+  private async access(input: Record<string, unknown>): Promise<unknown> {
+    const serviceId = typeof input.serviceId === "string" ? input.serviceId : "";
+    const token = typeof input.token === "string" ? input.token : "";
+    if (input.delta !== 1 && input.delta !== -1) throw new Error("access delta is invalid");
+    const state = this.readState();
+    const policy = state.policies[serviceId];
+    if (!policy || token.length < 32 || token !== policy.token) throw new Error("Access request is unauthorized");
+    policy.lastAccessAt = this.now();
+    const activeRequests = Math.max(0, (this.activeRequests.get(serviceId) ?? 0) + input.delta);
+    this.activeRequests.set(serviceId, activeRequests);
+    policy.activeRequests = activeRequests;
+    this.writeState(state);
+    return { serviceId, activeRequests: policy.activeRequests };
   }
 
   private async tick(): Promise<unknown> {
     const state = this.readState();
-    const now = Date.now();
+    const now = this.now();
     const asleep: string[] = [];
+    const adjusted: Array<{ serviceId: string; replicas: number; reason: string }> = [];
     for (const [serviceId, policy] of Object.entries(state.policies)) {
-      if (policy.idleMs === null || policy.minReplicas >= policy.replicas || now - policy.lastAccessAt < policy.idleMs) continue;
+      policy.activeRequests = this.activeRequests.get(serviceId) ?? 0;
       const request = policy.request as ReconcileRequest;
-      await this.reconcileFromStored(request, policy.minReplicas);
-      asleep.push(serviceId);
+      if (!policy.idleStopped && policy.idleMs !== null && policy.minReplicas < policy.replicas && now - policy.lastAccessAt >= policy.idleMs) {
+        await this.reconcileFromStored(request, policy.minReplicas);
+        policy.idleStopped = true;
+        asleep.push(serviceId);
+        continue;
+      }
+      const result = await this.adjustForLoad(request, policy, state, now);
+      if (result) adjusted.push({ serviceId, ...result });
     }
-    return { asleep };
+    this.writeState(state);
+    return { asleep, adjusted };
+  }
+
+  private async adjustForLoad(
+    request: ReconcileRequest,
+    policy: StoredPolicy,
+    state: State,
+    now: number,
+  ): Promise<{ replicas: number; reason: string } | null> {
+    const configuration = policy.autoscale;
+    if (!configuration || now - policy.lastScaledAt < configuration.cooldownMs) return null;
+    const running = Math.max(1, policy.replicas);
+    const cpuPercent = configuration.targetCpuPercent === undefined ? null : await this.cpuPercent(request);
+    const concurrencyPerReplica = configuration.targetConcurrency === undefined ? null : policy.activeRequests / running;
+    const overCpu = cpuPercent !== null && cpuPercent > configuration.targetCpuPercent!;
+    const overConcurrency = concurrencyPerReplica !== null && concurrencyPerReplica > configuration.targetConcurrency!;
+    const underCpu = cpuPercent === null || cpuPercent < configuration.targetCpuPercent! * 0.5;
+    const underConcurrency = concurrencyPerReplica === null || concurrencyPerReplica < configuration.targetConcurrency! * 0.5;
+    let next = policy.replicas;
+    let reason = "";
+    if ((overCpu || overConcurrency) && policy.replicas < policy.maxReplicas) {
+      if (!(await this.hasHostBudget(state, request))) return null;
+      next += 1;
+      reason = overCpu ? "cpu" : "concurrency";
+    } else if (policy.replicas > policy.minReplicas && underCpu && underConcurrency) {
+      next -= 1;
+      reason = "low-load";
+    }
+    if (next === policy.replicas) return null;
+    await this.reconcileFromStored(request, next);
+    policy.replicas = next;
+    policy.idleStopped = false;
+    policy.lastScaledAt = now;
+    return { replicas: next, reason };
+  }
+
+  private async cpuPercent(request: ReconcileRequest): Promise<number | null> {
+    const containers = (await this.findContainers(request)).filter((container) => container.State === "running");
+    if (containers.length === 0) return 0;
+    let total = 0;
+    let sampled = 0;
+    for (const container of containers) {
+      try {
+        const value = await dockerRequest(this.docker, "GET", `/containers/${pathSegment(container.Id)}/stats?stream=false`) as {
+          cpu_stats?: { cpu_usage?: { total_usage?: number }; system_cpu_usage?: number; online_cpus?: number };
+          precpu_stats?: { cpu_usage?: { total_usage?: number }; system_cpu_usage?: number };
+        };
+        const cpuDelta = (value.cpu_stats?.cpu_usage?.total_usage ?? 0) - (value.precpu_stats?.cpu_usage?.total_usage ?? 0);
+        const systemDelta = (value.cpu_stats?.system_cpu_usage ?? 0) - (value.precpu_stats?.system_cpu_usage ?? 0);
+        if (cpuDelta >= 0 && systemDelta > 0) {
+          total += cpuDelta / systemDelta * (value.cpu_stats?.online_cpus ?? 1) * 100;
+          sampled += 1;
+        }
+      } catch { /* a transient metric failure must not change capacity */ }
+    }
+    return sampled ? total / sampled : null;
+  }
+
+  private async hasHostBudget(state: State, candidate: ReconcileRequest): Promise<boolean> {
+    const configuredCpu = Number(process.env.KNOTPLANE_SCALE_HOST_CPU_BUDGET ?? "");
+    const configuredMemory = Number(process.env.KNOTPLANE_SCALE_HOST_MEMORY_MB_BUDGET ?? "");
+    let capacityCpu = Number.isFinite(configuredCpu) && configuredCpu > 0 ? configuredCpu : 0;
+    let capacityMemory = Number.isFinite(configuredMemory) && configuredMemory >= 16 ? configuredMemory : 0;
+    if (!capacityCpu || !capacityMemory) {
+      try {
+        const info = await dockerRequest(this.docker, "GET", "/info") as { NCPU?: number; MemTotal?: number };
+        if (!capacityCpu && Number.isInteger(info.NCPU) && info.NCPU! > 0) capacityCpu = info.NCPU! * 0.8;
+        if (!capacityMemory && Number.isFinite(info.MemTotal) && info.MemTotal! > 0) capacityMemory = info.MemTotal! / 1024 / 1024 * 0.8;
+      } catch { return false; }
+    }
+    if (!capacityCpu || !capacityMemory || !candidate.limits?.cpu || !candidate.limits.memoryMB) return false;
+    let reservedCpu = candidate.limits.cpu;
+    let reservedMemory = candidate.limits.memoryMB;
+    for (const policy of Object.values(state.policies)) {
+      const limits = policy.request.limits;
+      if (!limits?.cpu || !limits.memoryMB) continue;
+      reservedCpu += limits.cpu * policy.replicas;
+      reservedMemory += limits.memoryMB * policy.replicas;
+    }
+    return reservedCpu <= capacityCpu && reservedMemory <= capacityMemory;
   }
 
   private async status(input: Record<string, unknown>): Promise<unknown> {
@@ -306,6 +447,7 @@ export class ScalingAgent {
     // lifecycle cleanup is an intentional discard and must not restart a
     // stopped/closed service merely to remove its scaling artifacts.
     const state = this.readState();
+    this.activeRequests.delete(request.serviceId);
     const primary = request.githubAppSource && !discard
       ? (await this.findContainers(request)).find((container) => replicaIndex(container, request) === 0)
       : undefined;
@@ -342,7 +484,7 @@ export class ScalingAgent {
     return { serviceId: request.serviceId, removed: true, ...(discard ? { discarded: true } : {}) };
   }
 
-  private async statusFor(request: ReconcileRequest, policy: Pick<StoredPolicy, "replicas" | "minReplicas" | "maxReplicas" | "idleMs" | "wakeTimeoutMs" | "wakeConcurrency" | "lastAccessAt">): Promise<unknown> {
+  private async statusFor(request: ReconcileRequest, policy: Pick<StoredPolicy, "replicas" | "minReplicas" | "maxReplicas" | "idleMs" | "wakeTimeoutMs" | "wakeConcurrency" | "lastAccessAt" | "autoscale" | "lastScaledAt" | "activeRequests" | "idleStopped">): Promise<unknown> {
     const containers = await this.findContainers(request);
     const indexes = containers
       .map((container) => ({ container, index: replicaIndex(container, request) }))
@@ -353,15 +495,17 @@ export class ScalingAgent {
     return {
       serviceId: request.serviceId,
       revisionId: request.revisionId,
-      desiredReplicas: policy.replicas,
+      desiredReplicas: policy.idleStopped ? policy.minReplicas : policy.replicas,
       minReplicas: policy.minReplicas,
       maxReplicas: policy.maxReplicas,
       runningReplicas: indexes.length,
       indexes,
       ...(policy.idleMs !== null ? { idleMs: policy.idleMs } : {}),
+      ...(policy.idleStopped ? { idle: true, wakeReplicas: policy.replicas } : {}),
       wakeTimeoutMs: policy.wakeTimeoutMs,
       wakeConcurrency: policy.wakeConcurrency,
       lastAccessAt: policy.lastAccessAt,
+      ...(policy.autoscale ? { autoscale: policy.autoscale, lastScaledAt: policy.lastScaledAt, activeRequests: policy.activeRequests } : {}),
     };
   }
 

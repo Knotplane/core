@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { api } from "./api";
+import { ApiError, api } from "./api";
+import { Dialog } from "./Dialog";
 import { resourceBindingNames, validateGitWatchPaths } from "./inspector/logic";
 import type { DashboardRecord, InspectorProps as DashboardInspectorProps } from "./dashboard-types";
 import type {
@@ -13,6 +14,7 @@ import type {
   RpcBinding,
   RpcConfig,
   Service,
+  ServiceExposure,
   ServiceDraft,
   ServiceVolume,
 } from "./inspector/types";
@@ -68,35 +70,57 @@ interface ModalProps {
 
 function Modal({ title, children, onClose }: ModalProps) {
   return (
-    <div
-      id="modal-backdrop"
-      className="modal-backdrop"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
+    <Dialog
+      title={title}
+      onClose={onClose}
+      className="modal"
+      backdropClassName="modal-backdrop"
+      backdropId="modal-backdrop"
+      id="modal"
+      closeClassName="quiet modal-close"
+      contentId="modal-content"
+      contentClassName="modal-content"
     >
-      <section id="modal" className="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-        <button
-          id="modal-close"
-          type="button"
-          className="quiet modal-close"
-          aria-label="閉じる"
-          onClick={onClose}
-        >
-          ×
-        </button>
-        <div id="modal-content">
-          <h2 id="modal-title">{title}</h2>
-          {children}
-        </div>
-      </section>
-    </div>
+      {children}
+    </Dialog>
   );
 }
 
 function message(error: unknown, fallback = "操作を完了できませんでした") {
   return error instanceof Error && error.message ? error.message : fallback;
+}
+
+type ExposureChoice = "private" | "traefik" | "cloudflare" | "direct";
+
+function exposureChoice(exposure: ServiceExposure | undefined, domains: string[] | undefined): ExposureChoice {
+  if (exposure?.kind === "cloudflare" || exposure?.kind === "direct" || exposure?.kind === "traefik")
+    return exposure.kind;
+  return domains?.length ? "traefik" : "private";
+}
+
+function directExposure(values: FormData, current: ServiceExposure | undefined) {
+  const hostPort = Number(String(values.get("hostPort") ?? "").trim());
+  if (!Number.isInteger(hostPort) || hostPort < 1 || hostPort > 65_535)
+    throw new Error("公開するホストポートは1〜65535で入力してください。");
+  const bindAddress = String(values.get("bindAddress") ?? "").trim();
+  if (!isIPv4Address(bindAddress)) throw new Error("バインド先は有効なIPv4アドレスで入力してください。");
+  return {
+    kind: "direct" as const,
+    hostPort,
+    ...(bindAddress !== "127.0.0.1" || current?.kind === "direct" && current.bindAddress ? { bindAddress } : {}),
+  };
+}
+
+function isIPv4Address(value: string) {
+  const octets = value.split(".");
+  return octets.length === 4 && octets.every((octet) => /^(0|[1-9][0-9]{0,2})$/.test(octet) && Number(octet) <= 255);
+}
+
+function domainsFrom(values: FormData) {
+  return String(values.get("domains") ?? "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
 }
 
 function validatedVolumes(volumes: ServiceVolume[]) {
@@ -193,7 +217,13 @@ function logicalService(service: Service, data: DashboardState, draft: ServiceDr
     name: service.name,
     kind: service.kind,
     ...(service.git ? { git: service.git } : { image: service.image }),
-    ...(service.kind === "web" && service.port ? { port: service.port, domains: service.domains ?? [] } : {}),
+    ...(service.kind === "web" && service.port
+      ? {
+          port: service.port,
+          domains: service.domains ?? [],
+          ...(service.exposure ? { exposure: service.exposure } : {}),
+        }
+      : {}),
     bindings: resourceNames,
     links: draft.links,
     limits: service.limits ?? {},
@@ -1227,6 +1257,11 @@ function InspectorView({
     service.kind === "web" && service.port && privateDnsName(service.name)
       ? `http://${service.name}.knotplane.internal:${service.port}`
       : null;
+  const exposure = exposureChoice(service.exposure, service.domains);
+  const directUrl =
+    service.exposure?.kind === "direct" && service.exposure.hostPort
+      ? `http://${service.exposure.bindAddress ?? "127.0.0.1"}:${service.exposure.hostPort}`
+      : null;
   return (
     <aside id="inspector" className="inspector" aria-live="polite">
       <button id="close-inspector" type="button" className="quiet" onClick={onClose}>
@@ -1434,6 +1469,29 @@ function InspectorView({
                 </div>
               </label>
             )}
+            {service.kind === "web" && (
+              <section className="network-exposure" aria-label="公開設定">
+                <strong>公開設定</strong>
+                <p>
+                  {exposure === "cloudflare"
+                    ? "Cloudflare Tunnel"
+                    : exposure === "traefik"
+                      ? "Traefik 経由のドメイン公開"
+                      : exposure === "direct"
+                        ? "ホストの指定ポート"
+                        : "プライベートネットワークのみ"}
+                </p>
+                {service.domains?.length ? (
+                  <ul className="network-domains">
+                    {service.domains.map((domain) => <li key={domain}>{domain}</li>)}
+                  </ul>
+                ) : null}
+                {directUrl ? <code>{directUrl}</code> : null}
+                {exposure === "cloudflare" ? (
+                  <small>DNSとTunnelの同期結果はデプロイ操作の状態に表示されます。</small>
+                ) : null}
+              </section>
+            )}
           </div>
         )}
         {tab === "rpc" && rpcCapable(service) && (
@@ -1589,6 +1647,7 @@ export function ServiceEditorDialog({
   const [serviceKind, setServiceKind] = useState<"web" | "bot" | "job">(
     service?.kind === "job" ? "job" : service?.kind === "bot" ? "bot" : "web",
   );
+  const [exposureKind, setExposureKind] = useState<ExposureChoice>(() => exposureChoice(service?.exposure, service?.domains));
   const [volumeRows, setVolumeRows] = useState<ServiceVolume[]>(() => service?.volumes ?? []);
   useEffect(() => setSource(sourceFor()), [service?.id, service?.git, initialSource]);
   useEffect(
@@ -1596,6 +1655,21 @@ export function ServiceEditorDialog({
     [service?.id, service?.kind],
   );
   useEffect(() => setVolumeRows(service?.volumes ?? []), [service?.id]);
+  useEffect(() => setExposureKind(exposureChoice(service?.exposure, service?.domains)), [service?.id, service?.exposure, service?.domains]);
+  useEffect(() => {
+    if (service || serviceKind !== "web") return;
+    let active = true;
+    void api("/networking/cloudflare")
+      .then(() => {
+        if (active) setExposureKind((current) => current === "private" ? "cloudflare" : current);
+      })
+      .catch((error) => {
+        if (!(error instanceof ApiError && error.status === 404)) return;
+      });
+    return () => {
+      active = false;
+    };
+  }, [service?.id, serviceKind]);
   if (!open || !environment) return null;
   const defaultDraft = draft ?? {
     bindings: service?.bindings ?? {},
@@ -1635,16 +1709,24 @@ export function ServiceEditorDialog({
       const preDeploy = isJob ? undefined : parsePreDeploy(String(values.get("preDeploy") ?? ""), Boolean(service));
       const command = isJob ? parseJobCommand(String(values.get("command") ?? "")) : undefined;
       const volumes = volumeRows.length ? validatedVolumes(volumeRows) : service ? [] : undefined;
+      const domains = isWeb ? domainsFrom(values) : [];
+      const exposure = isWeb && exposureKind !== "private"
+        ? exposureKind === "direct"
+          ? directExposure(values, service?.exposure)
+          : { kind: exposureKind }
+        : undefined;
+      if (isWeb && exposureKind === "traefik" && !domains.length)
+        throw new Error("Traefikで公開するには少なくとも1つのドメインを入力してください。");
+      if (isWeb && exposureKind === "direct" && domains.length)
+        throw new Error("指定ポート公開ではドメインを設定できません。");
       const spec = {
         name,
         kind,
         ...(isWeb
           ? {
               port: Number(values.get("port")),
-              domains: String(values.get("domains") ?? "")
-                .split(",")
-                .map((item) => item.trim())
-                .filter(Boolean),
+              domains: exposureKind === "private" || exposureKind === "direct" ? [] : domains,
+              ...(exposure ? { exposure } : {}),
             }
           : {}),
         ...(git ? { git } : { image: String(values.get("image") ?? "") }),
@@ -1732,16 +1814,50 @@ export function ServiceEditorDialog({
         </label>
       )}
       {serviceKind === "web" ? (
-        <div className="limit-grid">
+        <>
           <label>
-            Port
+            Container port
             <input name="port" type="number" min="1" max="65535" defaultValue={service?.port ?? 3000} />
           </label>
-          <label>
-            Domains
-            <input name="domains" defaultValue={service?.domains?.join(", ") ?? ""} />
-          </label>
-        </div>
+          <fieldset className="service-exposure">
+            <legend>公開方法</legend>
+            <label className="exposure-choice">
+              <input type="radio" name="exposureKind" checked={exposureKind === "private"} onChange={() => setExposureKind("private")} />
+              <span><strong>公開しない</strong><small>同じ環境のサービスからのみ接続できます。</small></span>
+            </label>
+            <label className="exposure-choice">
+              <input type="radio" name="exposureKind" checked={exposureKind === "cloudflare"} onChange={() => setExposureKind("cloudflare")} />
+              <span><strong>Cloudflare Tunnel</strong><small>設定済みなら新規サービスにサブドメインを自動発行します。</small></span>
+            </label>
+            <label className="exposure-choice">
+              <input type="radio" name="exposureKind" checked={exposureKind === "traefik"} onChange={() => setExposureKind("traefik")} />
+              <span><strong>Traefik 経由</strong><small>サーバーの 80/443 からドメインで公開します。</small></span>
+            </label>
+            <label className="exposure-choice">
+              <input type="radio" name="exposureKind" checked={exposureKind === "direct"} onChange={() => setExposureKind("direct")} />
+              <span><strong>指定ポート</strong><small>ホストのIPアドレスとポートで接続します。</small></span>
+            </label>
+            {(exposureKind === "cloudflare" || exposureKind === "traefik") ? (
+              <label>
+                Domains
+                <input name="domains" defaultValue={service?.domains?.join(", ") ?? ""} placeholder="app.example.com, api.example.com" />
+                <small>{exposureKind === "cloudflare" ? "空欄なら設定済みのCloudflareゾーンでサブドメインを自動発行します。" : "複数指定する場合はカンマ区切りで入力してください。"}</small>
+              </label>
+            ) : null}
+            {exposureKind === "direct" ? (
+              <div className="limit-grid">
+                <label>
+                  Host port
+                  <input name="hostPort" type="number" min="1" max="65535" defaultValue={service?.exposure?.kind === "direct" ? service.exposure.hostPort : ""} required />
+                </label>
+                <label>
+                  Bind address
+                  <input name="bindAddress" inputMode="decimal" defaultValue={service?.exposure?.kind === "direct" ? service.exposure.bindAddress ?? "127.0.0.1" : "127.0.0.1"} required />
+                </label>
+              </div>
+            ) : null}
+          </fieldset>
+        </>
       ) : null}
       <div className="limit-grid">
         <label>
@@ -1936,6 +2052,7 @@ function asService(value: DashboardRecord): Service {
     image: text(value.image) || undefined,
     port: typeof value.port === "number" ? value.port : undefined,
     domains: list<string>(value.domains),
+    exposure: serviceExposure(value.exposure),
     bindings: (value.bindings && typeof value.bindings === "object" ? value.bindings : {}) as Record<
       string,
       string
@@ -1952,6 +2069,18 @@ function asService(value: DashboardRecord): Service {
     preDeploy: list<string>(value.preDeploy),
     command: list<string>(value.command),
     volumes: list<ServiceVolume>(value.volumes),
+  };
+}
+
+function serviceExposure(value: unknown): ServiceExposure | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const input = value as Record<string, unknown>;
+  if (input.kind === "cloudflare" || input.kind === "traefik") return { kind: input.kind };
+  if (input.kind !== "direct" || !Number.isInteger(input.hostPort)) return undefined;
+  return {
+    kind: "direct",
+    hostPort: input.hostPort as number,
+    ...(typeof input.bindAddress === "string" ? { bindAddress: input.bindAddress } : {}),
   };
 }
 

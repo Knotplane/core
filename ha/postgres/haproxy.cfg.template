@@ -1,0 +1,17 @@
+global
+  log stdout format raw local0
+
+defaults
+  mode tcp
+  timeout connect 5s
+  timeout client 60s
+  timeout server 60s
+
+frontend postgres
+  bind {{POSTGRES_VIP}}:5432
+  default_backend patroni_primary
+
+backend patroni_primary
+  option httpchk GET /primary
+  http-check expect status 200
+{{PATRONI_SERVERS}}
