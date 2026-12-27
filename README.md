@@ -382,6 +382,20 @@ Environmentに新しいPostgreSQL resourceとして行います。稼働中のDB
 時点復旧します。外部保存、Volume snapshot、alertのprovider deliveryはoperator設定と個別の復元試験が必要です。
 バックアップや復元の失敗はCanvasのAlert一覧と履歴に残りますが、外部の監視も併用してください。
 
+## 公開方式と Cloudflare Tunnel
+
+Web service は、内部ネットワーク、Traefik のドメイン、Cloudflare Tunnel、またはホストの指定 IPv4 と TCP ポートで公開できます。既存サービスは従来の Traefik 動作を維持します。
+
+Cloudflare Tunnel は管理画面の Private network から Account ID、Zone ID、Zone name、Tunnel name、API token を登録します。API token には対象アカウントの **Cloudflare Tunnel Edit** と対象 zone の **DNS Edit** が必要です。Knotplane はホストごとに 1 本の Tunnel と、Knotplane が作成した CNAME レコードだけを同期します。
+
+`cloudflared` のイメージは release Compose に固定 digest で含まれます。Tunnel と Traefik の接続は Knotplane 管理の内部 CA で検証します。証明書は自動作成・更新されるため、手動の証明書準備は不要です。
+
+## 本体の更新
+
+公式installerで導入したホストでは、Private network の「本体の更新」から公開済みの検証済みリリースへ更新できます。画面には現在版と最新公開版を表示し、更新対象がある場合だけ確認操作を表示します。更新では管理画面が短時間再起動します。
+
+管理画面は固定形式の更新要求だけをホストへ渡します。ホスト側のroot serviceが公式manifest、Compose checksum、OCI digestを再検証し、最新版が現在版より新しい場合にだけ `knotplane-host update-from-ui` を実行します。URL、実行コマンド、任意のリリース版は管理画面から指定できません。ローカル開発環境と旧installerのホストでは、本体更新は利用できません。
+
 ## P1B–P2 の運用機能
 
 Canvasの環境選択後にある「運用」から、Group、Micro DB、Document、Bucket、Queue、Cron、Actor、

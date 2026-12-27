@@ -11,6 +11,9 @@ services:
       HOST: 0.0.0.0
       PORT: "4310"
       DATA_DIR: /data
+      # Local development has no root updater. The mount lets the UI report
+      # availability while keeping the container-side path stable.
+      KNOTPLANE_UPDATE_DIRECTORY: /host-update
       AGENT_SOCKET: /run/knotplane/agent.sock
       KNOTPLANE_HTTPS_PORT: ${KNOTPLANE_HTTPS_PORT:-8443}
       KNOTPLANE_PITR_ENABLED: ${KNOTPLANE_PITR_ENABLED:-0}
@@ -46,6 +49,7 @@ services:
       KNOTPLANE_SITES_URL: ${KNOTPLANE_SITES_URL:-http://sites.localhost:${KNOTPLANE_SITES_PORT:-4311}}
     volumes:
       - knotplane-data:/data
+      - "${KNOTPLANE_UPDATE_DIRECTORY:-./.data/update-control}:/host-update"
       - knotplane-agent:/run/knotplane
     networks:
       - management
@@ -69,14 +73,13 @@ services:
       KNOTPLANE_BACKUP_MAX_BYTES: ${KNOTPLANE_BACKUP_MAX_BYTES:-67108864}
       KNOTPLANE_CONTROL_IMAGE: ${KNOTPLANE_CONTROL_IMAGE:-knotplane/control:local}
       KNOTPLANE_RUNTIME_IMAGE: ${KNOTPLANE_RUNTIME_IMAGE:-node:24.15.0-bookworm-slim}
-      # Required only when a Cloudflare Tunnel service is deployed. Pin an immutable digest.
-      KNOTPLANE_CLOUDFLARED_IMAGE: ${KNOTPLANE_CLOUDFLARED_IMAGE:-}
-      KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY: /tunnel-origin
-      KNOTPLANE_TUNNEL_CA_DIRECTORY: /tunnel-ca
-      KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY: /tunnel-ca-key
       KNOTPLANE_MEDIA_WORKER_IMAGE: ${KNOTPLANE_MEDIA_WORKER_IMAGE:-knotplane/media-worker:local}
       KNOTPLANE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-knotplane}
       KNOTPLANE_CONSOLE_TUNNEL_PORT: ${KNOTPLANE_CONSOLE_TUNNEL_PORT:-4322}
+      KNOTPLANE_CLOUDFLARED_IMAGE: ${KNOTPLANE_CLOUDFLARED_IMAGE:-cloudflare/cloudflared@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4}
+      KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY: /tunnel-origin
+      KNOTPLANE_TUNNEL_CA_DIRECTORY: /tunnel-ca
+      KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY: /tunnel-ca-key
     volumes:
       - knotplane-agent:/run/knotplane
       - knotplane-routes:/routes
@@ -117,8 +120,8 @@ services:
         max-file: "3"
     volumes:
       - knotplane-routes:/etc/traefik/dynamic:ro
-      - knotplane-certificates:/certificates
       - knotplane-tunnel-origin:/etc/traefik/tunnel-origin:ro
+      - knotplane-certificates:/certificates
     networks:
       - management
     ports:

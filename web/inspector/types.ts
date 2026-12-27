@@ -40,7 +40,6 @@ export interface ServiceVolume {
   mountPath: string;
   readOnly?: boolean;
 }
-
 export type ServiceExposure =
   | { kind: "traefik" }
   | { kind: "cloudflare" }

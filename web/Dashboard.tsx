@@ -1292,6 +1292,16 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
             </button>
             <button
               type="button"
+              data-mobile-action="host-update"
+              onClick={() => {
+                document.getElementById("host-update-open")?.click();
+                setMobileMenu(false);
+              }}
+            >
+              本体の更新
+            </button>
+            <button
+              type="button"
               data-mobile-action="logout"
               onClick={() => {
                 setMobileMenu(false);

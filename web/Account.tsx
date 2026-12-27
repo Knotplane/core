@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { api } from "./api.js";
+import { HostUpdate } from "./HostUpdate";
 
 type Message = { text: string; error?: boolean } | null;
 type Repository = {
@@ -151,12 +152,14 @@ function Modal({
   onClose,
   className = "github-app-dialog",
   id,
+  eyebrow = "GitHub App",
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   className?: string;
   id?: string;
+  eyebrow?: string;
 }) {
   useEffect(() => {
     const listener = (event: KeyboardEvent) => {
@@ -177,7 +180,7 @@ function Modal({
         <button type="button" className="github-app-close" aria-label="閉じる" onClick={onClose}>
           ×
         </button>
-        <p className="github-app-eyebrow">GitHub App</p>
+        <p className="github-app-eyebrow">{eyebrow}</p>
         <h2>{title}</h2>
         <div className="github-app-dialog-body">{children}</div>
       </section>
@@ -1372,7 +1375,7 @@ export function PasskeyPanel({ onClose, onRefresh }: { onClose: () => void; onRe
 }
 
 export function Account(props: AccountProps) {
-  const [screen, setScreen] = useState<"passkeys" | "github" | null>(null);
+  const [screen, setScreen] = useState<"passkeys" | "github" | "host-update" | null>(null);
   const [onboardingShown, setOnboardingShown] = useState(false);
   useEffect(() => {
     if (openGitHubSettingsAfterCallback) {
@@ -1401,6 +1404,9 @@ export function Account(props: AccountProps) {
         <button id="passkey-open" type="button" className="quiet" onClick={() => setScreen("passkeys")}>
           パスキー
         </button>
+        <button id="host-update-open" type="button" className="quiet" onClick={() => setScreen("host-update")}>
+          本体更新
+        </button>
       </div>
       {screen === "passkeys" && (
         <PasskeyPanel onClose={() => setScreen(null)} onRefresh={props.onRefresh} />
@@ -1413,6 +1419,11 @@ export function Account(props: AccountProps) {
             props.onGitHubClose?.();
           }}
         />
+      )}
+      {screen === "host-update" && (
+        <Modal id="host-update-dialog" title="本体の更新" eyebrow="Knotplane" onClose={() => setScreen(null)}>
+          <HostUpdate />
+        </Modal>
       )}
     </>
   );

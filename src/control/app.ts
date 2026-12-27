@@ -45,6 +45,7 @@ import { StatusPages } from "./status-page.ts";
 import { statusHeaders, statusHtml } from "../status/public.ts";
 import { CloudflareReconciler } from "./cloudflare.ts";
 import { applyComposeImport, composeImportTargets, ComposeImportError, planComposeImport } from "./compose-import.ts";
+import { HostUpdateControl, HostUpdateError } from "./host-update.ts";
 
 interface AppDependencies {
   store: Store;
@@ -69,6 +70,7 @@ interface AppDependencies {
   traffic?: TrafficCollector;
   observability?: Observability;
   observabilityAlerts?: ObservabilityAlerts;
+  hostUpdate?: HostUpdateControl | null;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
@@ -406,6 +408,7 @@ export function createApp(dependencies: AppDependencies): Hono {
     };
   };
   const passkeys = dependencies.passkeys ?? null;
+  const hostUpdate = dependencies.hostUpdate ?? null;
   const adminBootstrap = dependencies.adminBootstrap ?? adminBootstrapFromEnvironment();
   const passkeyAdminDomain = dependencies.passkeyAdminDomain;
   const app = new Hono();
@@ -628,6 +631,27 @@ export function createApp(dependencies: AppDependencies): Hono {
     store.removeSession(sessionId(context.req.raw));
     context.header("set-cookie", expireSessionCookie(secureCookie(context.req.raw, passkeys)));
     return context.body(null, 204);
+  });
+  app.get("/api/v1/host-update", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!hostUpdate) return context.json({ available: false, status: null, reason: "このホストでは管理画面から更新できません" }, 200, { "cache-control": "no-store" });
+    return context.json(await hostUpdate.status(), 200, { "cache-control": "no-store" });
+  });
+  app.post("/api/v1/host-update", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys)) return error("Cross-origin request rejected", 403);
+    if (!hostUpdate) return error("このホストでは管理画面から更新できません", 503);
+    const principal = currentPrincipal(context.req.raw, store)!;
+    try {
+      const status = await hostUpdate.request(principal.userId);
+      store.auditEvent(principal.userId, "host.update.requested", status.requestId ?? null, null);
+      return context.json(status, 202, { "cache-control": "no-store" });
+    } catch (failure) {
+      const updateError = failure instanceof HostUpdateError ? failure : null;
+      return error(updateError?.message ?? "更新を要求できませんでした", updateError?.status ?? 500);
+    }
   });
   app.get("/api/v1/networking/cloudflare", async (context) => {
     const denied = requireOwner(context.req.raw, store);

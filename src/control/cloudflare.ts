@@ -6,7 +6,7 @@ const tunnelOriginCaPath = "/etc/cloudflared/tunnel-ca/ca.pem";
 
 type CloudflareResponse<T> = { success: boolean; errors?: Array<{ message?: string }>; result: T };
 
-type Tunnel = { id: string };
+type Tunnel = { id: string; name?: string };
 type DnsRecord = { id: string; name: string; type: string; content: string };
 type TunnelStatus = { status?: unknown; connections?: unknown };
 
@@ -24,6 +24,7 @@ export class CloudflareReconciler {
   private readonly store: Store;
   private readonly fetcher: typeof fetch;
   private syncing: Promise<void> | null = null;
+  private tunnelPending: Promise<{ tunnelId: string; tunnelToken: string }> | null = null;
   constructor(
     store: Store,
     fetcher: typeof fetch = fetch,
@@ -107,21 +108,64 @@ export class CloudflareReconciler {
     }
   }
 
-  private async ensureTunnel(credentials: NonNullable<ReturnType<Store["cloudflareCredentials"]>>): Promise<{ tunnelId: string; tunnelToken: string }> {
+  private ensureTunnel(credentials: NonNullable<ReturnType<Store["cloudflareCredentials"]>>): Promise<{ tunnelId: string; tunnelToken: string }> {
+    if (this.tunnelPending) return this.tunnelPending;
+    const work = this.ensureTunnelOnce(credentials);
+    this.tunnelPending = work;
+    void work.finally(() => { if (this.tunnelPending === work) this.tunnelPending = null; }).catch(() => undefined);
+    return work;
+  }
+
+  private async ensureTunnelOnce(credentials: NonNullable<ReturnType<Store["cloudflareCredentials"]>>): Promise<{ tunnelId: string; tunnelToken: string }> {
+    if (!credentials.tunnelId && !credentials.tunnelSuffix) credentials = { ...credentials, tunnelSuffix: this.store.ensureCloudflareTunnelSuffix(credentials) };
     let tunnelId = credentials.tunnelId;
     let tunnelToken = credentials.tunnelToken;
+    // A Control restart can happen after Cloudflare accepted the create
+    // request but before the ID reached SQLite. The persisted provisioning
+    // marker is deliberately retained across that restart: look up the
+    // exact configured name first, so retrying does not create a second
+    // Tunnel. A missing remote object means the previous attempt never
+    // completed and may safely be retried.
+    if (!tunnelId && credentials.provisioning) {
+      const recovered = await this.findProvisionedTunnel(credentials);
+      if (recovered) {
+        tunnelId = recovered.id;
+        this.store.saveCloudflareTunnelId(tunnelId, credentials);
+      } else {
+        this.store.clearCloudflareTunnelProvision(credentials);
+      }
+    }
     if (!tunnelId) {
-      const tunnel = await this.request<Tunnel>(credentials.apiToken, "POST", `/accounts/${credentials.accountId}/cfd_tunnel`, { name: credentials.tunnelName, config_src: "cloudflare" });
-      tunnelId = tunnel.id;
-      // Persist the remote ID before requesting its connector credential. A
-      // response loss or token API outage can then retry the same Tunnel.
-      this.store.saveCloudflareTunnelId(tunnelId);
+      this.store.beginCloudflareTunnelProvision(credentials);
+      try {
+        const tunnel = await this.request<Tunnel>(credentials.apiToken, "POST", `/accounts/${credentials.accountId}/cfd_tunnel`, { name: this.remoteTunnelName(credentials), config_src: "cloudflare" });
+        tunnelId = tunnel.id;
+        // Persist the remote ID before requesting its connector credential. A
+        // response loss or token API outage can then retry the same Tunnel.
+        this.store.saveCloudflareTunnelId(tunnelId, credentials);
+      } catch (error) {
+        this.store.clearCloudflareTunnelProvision(credentials);
+        throw error;
+      }
     }
     if (!tunnelToken) {
       tunnelToken = await this.request<string>(credentials.apiToken, "GET", `/accounts/${credentials.accountId}/cfd_tunnel/${tunnelId}/token`);
-      this.store.saveCloudflareTunnel(tunnelId, tunnelToken);
+      this.store.saveCloudflareTunnel(tunnelId, tunnelToken, credentials);
     }
     return { tunnelId, tunnelToken };
+  }
+
+  private async findProvisionedTunnel(credentials: NonNullable<ReturnType<Store["cloudflareCredentials"]>>): Promise<Tunnel | null> {
+    const remoteName = this.remoteTunnelName(credentials);
+    const tunnels = await this.request<Tunnel[]>(credentials.apiToken, "GET", `/accounts/${credentials.accountId}/cfd_tunnel?name=${encodeURIComponent(remoteName)}`);
+    const matches = tunnels.filter((tunnel) => tunnel.name === remoteName);
+    if (matches.length > 1) throw new Error(`Multiple Cloudflare Tunnels match ${credentials.tunnelName}; rename or remove the duplicates before retrying`);
+    return matches[0] ?? null;
+  }
+
+  private remoteTunnelName(credentials: NonNullable<ReturnType<Store["cloudflareCredentials"]>>): string {
+    if (!credentials.tunnelSuffix) throw new Error("Cloudflare Tunnel suffix is unavailable");
+    return `${credentials.tunnelName}-${credentials.tunnelSuffix}`;
   }
 
   private assertZoneHostname(hostname: string, zoneName: string): void {
