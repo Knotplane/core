@@ -96,15 +96,17 @@ test("recovers an orphaned Tunnel after a Control restart without creating anoth
   const directory = mkdtempSync(join(tmpdir(), "knotplane-cloudflare-recover-"));
   let store = new Store(directory);
   let creates = 0;
+  let remoteName = "";
   const fetcher: typeof fetch = async (input, init) => {
     const url = String(input);
-    if (url.includes("/cfd_tunnel?name=knotplane-home")) return response([{ id: "2badd766-fef1-4ce6-b15b-d90afe6a37ab", name: "knotplane-home" }]);
+    if (url.includes(`/cfd_tunnel?name=${encodeURIComponent(remoteName)}`)) return response([{ id: "2badd766-fef1-4ce6-b15b-d90afe6a37ab", name: remoteName }]);
     if (url.endsWith("/cfd_tunnel") && init?.method === "POST") { creates += 1; return response({ id: "3badd766-fef1-4ce6-b15b-d90afe6a37ab" }); }
     if (url.endsWith("/token")) return response("connector-token");
     throw new Error(`Unexpected Cloudflare request ${url}`);
   };
   try {
     store.configureCloudflareNetwork({ accountId: "a".repeat(32), zoneId: "b".repeat(32), zoneName: "example.test", tunnelName: "knotplane-home", apiToken: "api-token" });
+    remoteName = `knotplane-home-${store.cloudflareCredentials()?.tunnelSuffix}`;
     // Simulate a Control process stopping after it sent the create request
     // but before it persisted the returned Tunnel ID.
     store.beginCloudflareTunnelProvision(store.cloudflareNetwork()!);
@@ -135,6 +137,29 @@ test("retries provisioning after a restart when Cloudflare has no orphaned Tunne
     await new CloudflareReconciler(store, fetcher).prepareService(["api.example.test"]);
     assert.equal(creates, 1);
     assert.equal(store.cloudflareCredentials()?.provisioning, false);
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("does not adopt a legacy same-name Tunnel during restart recovery", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-cloudflare-legacy-name-"));
+  const store = new Store(directory);
+  let createdName = "";
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/cfd_tunnel?name=")) return response([{ id: "2badd766-fef1-4ce6-b15b-d90afe6a37ab", name: "knotplane-home" }]);
+    if (url.endsWith("/cfd_tunnel") && init?.method === "POST") {
+      createdName = String(JSON.parse(String(init.body)).name);
+      return response({ id: "3badd766-fef1-4ce6-b15b-d90afe6a37ab" });
+    }
+    if (url.endsWith("/token")) return response("connector-token");
+    throw new Error(`Unexpected Cloudflare request ${url}`);
+  };
+  try {
+    store.configureCloudflareNetwork({ accountId: "a".repeat(32), zoneId: "b".repeat(32), zoneName: "example.test", tunnelName: "knotplane-home", apiToken: "api-token" });
+    store.beginCloudflareTunnelProvision(store.cloudflareNetwork()!);
+    await new CloudflareReconciler(store, fetcher).prepareService(["api.example.test"]);
+    assert.match(createdName, /^knotplane-home-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+    assert.equal(store.cloudflareNetwork()?.tunnelId, "3badd766-fef1-4ce6-b15b-d90afe6a37ab");
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -174,6 +199,35 @@ test("rejects a network settings change while a Tunnel is provisioning", async (
     await new CloudflareReconciler(store, fetcher).prepareService(["api.example.test"]);
     assert.equal(store.cloudflareNetwork()?.zoneName, "example.test");
     assert.equal(store.cloudflareNetwork()?.tunnelId, "2badd766-fef1-4ce6-b15b-d90afe6a37ab");
+  } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("allows replacing a token during provisioning and retries with the replacement", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-cloudflare-token-replacement-"));
+  const store = new Store(directory);
+  let attempts = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/cfd_tunnel") && init?.method === "POST") {
+      attempts += 1;
+      const token = new Headers(init.headers).get("authorization");
+      if (attempts === 1) {
+        assert.equal(token, "Bearer expired-token");
+        store.configureCloudflareNetwork({ accountId: "a".repeat(32), zoneId: "b".repeat(32), zoneName: "example.test", tunnelName: "knotplane-home", apiToken: "replacement-token" });
+        return response(null, 403);
+      }
+      assert.equal(token, "Bearer replacement-token");
+      return response({ id: "2badd766-fef1-4ce6-b15b-d90afe6a37ab" });
+    }
+    if (url.endsWith("/token")) return response("connector-token");
+    throw new Error(`Unexpected Cloudflare request ${url}`);
+  };
+  try {
+    store.configureCloudflareNetwork({ accountId: "a".repeat(32), zoneId: "b".repeat(32), zoneName: "example.test", tunnelName: "knotplane-home", apiToken: "expired-token" });
+    const cloudflare = new CloudflareReconciler(store, fetcher);
+    await assert.rejects(cloudflare.prepareService(["api.example.test"]));
+    await cloudflare.prepareService(["api.example.test"]);
+    assert.equal(attempts, 2);
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 

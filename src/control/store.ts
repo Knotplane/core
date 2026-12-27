@@ -167,7 +167,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS operations_ready ON operations(state, next_attempt_at);
       CREATE TABLE IF NOT EXISTS cloudflare_network (
         id INTEGER PRIMARY KEY CHECK(id = 1), account_id TEXT NOT NULL, zone_id TEXT NOT NULL,
-        zone_name TEXT NOT NULL, tunnel_name TEXT NOT NULL, tunnel_id TEXT, provisioning INTEGER NOT NULL DEFAULT 0 CHECK(provisioning IN (0, 1)),
+        zone_name TEXT NOT NULL, tunnel_name TEXT NOT NULL, tunnel_suffix TEXT, tunnel_id TEXT, provisioning INTEGER NOT NULL DEFAULT 0 CHECK(provisioning IN (0, 1)),
         encrypted_api_token TEXT NOT NULL, encrypted_tunnel_token TEXT, updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS cloudflare_dns_records (
@@ -198,6 +198,7 @@ export class Store {
     this.ensureColumn("operations", "revision_id", "TEXT");
     this.ensureColumn("operations", "desired", "TEXT");
     this.ensureColumn("cloudflare_network", "provisioning", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("cloudflare_network", "tunnel_suffix", "TEXT");
     this.ensureColumn(
       "operations",
       "kind",
@@ -228,28 +229,44 @@ export class Store {
   configureCloudflareNetwork(input: { accountId: string; zoneId: string; zoneName: string; tunnelName: string; apiToken?: string }): CloudflareNetwork {
     if (!/^[a-f0-9]{32}$/i.test(input.accountId) || !/^[a-f0-9]{32}$/i.test(input.zoneId) || !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(input.zoneName) || !/^[a-z][a-z0-9-]{0,62}$/i.test(input.tunnelName) || (input.apiToken !== undefined && (input.apiToken.length < 1 || input.apiToken.length > 4096 || /[\0\r\n]/.test(input.apiToken)))) throw new Error("Cloudflare network settings are invalid");
     const existing = this.cloudflareCredentials();
-    if (existing?.provisioning) throw new Error("Cloudflare Tunnel is provisioning. Try the settings update again shortly");
-    if (!input.apiToken && !existing) throw new Error("A Cloudflare API token is required for the first configuration");
     const accountId = input.accountId.toLowerCase();
     const zoneId = input.zoneId.toLowerCase();
     const zoneName = input.zoneName.toLowerCase();
+    const sameTunnelSettings = existing?.accountId === accountId && existing.zoneId === zoneId && existing.zoneName === zoneName && existing.tunnelName === input.tunnelName;
+    if (existing?.provisioning) {
+      if (!sameTunnelSettings) throw new Error("Cloudflare Tunnel is provisioning. Try the settings update again shortly");
+      if (input.apiToken !== undefined) this.db.prepare("UPDATE cloudflare_network SET encrypted_api_token=?, updated_at=? WHERE id=1 AND provisioning=1 AND account_id=? AND zone_id=? AND zone_name=? AND tunnel_name=?").run(this.vault.encrypt({ token: input.apiToken }), Date.now(), accountId, zoneId, zoneName, input.tunnelName);
+      this.audit("owner", "cloudflare.network.configured", null, zoneName);
+      return this.cloudflareNetwork()!;
+    }
+    if (!input.apiToken && !existing) throw new Error("A Cloudflare API token is required for the first configuration");
     if (existing?.tunnelId && (existing.accountId !== accountId || existing.zoneId !== zoneId || existing.zoneName !== zoneName || existing.tunnelName !== input.tunnelName)) throw new Error("Disconnect the existing Cloudflare tunnel before changing its account, zone, or name");
     const now = Date.now();
-    this.db.prepare(`INSERT INTO cloudflare_network(id, account_id, zone_id, zone_name, tunnel_name, tunnel_id, provisioning, encrypted_api_token, encrypted_tunnel_token, updated_at)
-      VALUES (1, ?, ?, ?, ?, NULL, 0, ?, NULL, ?)
-      ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id, zone_id=excluded.zone_id, zone_name=excluded.zone_name, tunnel_name=excluded.tunnel_name, tunnel_id=NULL, provisioning=0, encrypted_api_token=excluded.encrypted_api_token, encrypted_tunnel_token=NULL, updated_at=excluded.updated_at`)
-      .run(accountId, zoneId, zoneName, input.tunnelName, this.vault.encrypt({ token: input.apiToken ?? existing!.apiToken }), now);
+    this.db.prepare(`INSERT INTO cloudflare_network(id, account_id, zone_id, zone_name, tunnel_name, tunnel_suffix, tunnel_id, provisioning, encrypted_api_token, encrypted_tunnel_token, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?, NULL, 0, ?, NULL, ?)
+      ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id, zone_id=excluded.zone_id, zone_name=excluded.zone_name, tunnel_name=excluded.tunnel_name, tunnel_suffix=COALESCE(cloudflare_network.tunnel_suffix, excluded.tunnel_suffix), tunnel_id=NULL, provisioning=0, encrypted_api_token=excluded.encrypted_api_token, encrypted_tunnel_token=NULL, updated_at=excluded.updated_at`)
+      .run(accountId, zoneId, zoneName, input.tunnelName, existing?.tunnelSuffix ?? randomUUID(), this.vault.encrypt({ token: input.apiToken ?? existing!.apiToken }), now);
     if (existing?.tunnelId && existing.tunnelToken) this.saveCloudflareTunnel(existing.tunnelId, existing.tunnelToken);
     this.audit("owner", "cloudflare.network.configured", null, zoneName);
     return this.cloudflareNetwork()!;
   }
-  cloudflareCredentials(): (CloudflareNetwork & { apiToken: string; tunnelToken: string | null; provisioning: boolean }) | null {
-    const row = this.db.prepare("SELECT account_id, zone_id, zone_name, tunnel_name, tunnel_id, provisioning, encrypted_api_token, encrypted_tunnel_token, updated_at FROM cloudflare_network WHERE id = 1").get() as Record<string, unknown> | undefined;
+  cloudflareCredentials(): (CloudflareNetwork & { apiToken: string; tunnelToken: string | null; provisioning: boolean; tunnelSuffix: string | null }) | null {
+    const row = this.db.prepare("SELECT account_id, zone_id, zone_name, tunnel_name, tunnel_suffix, tunnel_id, provisioning, encrypted_api_token, encrypted_tunnel_token, updated_at FROM cloudflare_network WHERE id = 1").get() as Record<string, unknown> | undefined;
     if (!row) return null;
     const api = this.vault.decrypt<{ token: string }>(String(row.encrypted_api_token));
     const tunnel = row.encrypted_tunnel_token === null ? null : this.vault.decrypt<{ token: string }>(String(row.encrypted_tunnel_token)).token;
     if (typeof api.token !== "string" || !api.token) throw new Error("Cloudflare API token is unavailable");
-    return { accountId: String(row.account_id), zoneId: String(row.zone_id), zoneName: String(row.zone_name), tunnelName: String(row.tunnel_name), tunnelId: row.tunnel_id === null ? null : String(row.tunnel_id), updatedAt: Number(row.updated_at), apiToken: api.token, tunnelToken: tunnel, provisioning: Number(row.provisioning) === 1 };
+    const tunnelSuffix = row.tunnel_suffix === null ? null : String(row.tunnel_suffix);
+    if (tunnelSuffix !== null && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(tunnelSuffix)) throw new Error("Cloudflare Tunnel suffix is invalid");
+    return { accountId: String(row.account_id), zoneId: String(row.zone_id), zoneName: String(row.zone_name), tunnelName: String(row.tunnel_name), tunnelId: row.tunnel_id === null ? null : String(row.tunnel_id), updatedAt: Number(row.updated_at), apiToken: api.token, tunnelToken: tunnel, provisioning: Number(row.provisioning) === 1, tunnelSuffix };
+  }
+  ensureCloudflareTunnelSuffix(expected: Pick<CloudflareNetwork, "accountId" | "zoneId" | "zoneName" | "tunnelName">): string {
+    const suffix = randomUUID();
+    const changed = this.db.prepare("UPDATE cloudflare_network SET tunnel_suffix=?, updated_at=? WHERE id=1 AND tunnel_suffix IS NULL AND account_id=? AND zone_id=? AND zone_name=? AND tunnel_name=?").run(suffix, Date.now(), expected.accountId, expected.zoneId, expected.zoneName, expected.tunnelName);
+    if (changed.changes === 1) return suffix;
+    const row = this.db.prepare("SELECT tunnel_suffix FROM cloudflare_network WHERE id=1 AND account_id=? AND zone_id=? AND zone_name=? AND tunnel_name=?").get(expected.accountId, expected.zoneId, expected.zoneName, expected.tunnelName) as { tunnel_suffix: unknown } | undefined;
+    if (typeof row?.tunnel_suffix === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(row.tunnel_suffix)) return row.tunnel_suffix;
+    throw new Error("Cloudflare settings changed while the Tunnel was provisioning");
   }
   beginCloudflareTunnelProvision(expected: Pick<CloudflareNetwork, "accountId" | "zoneId" | "zoneName" | "tunnelName">): void {
     const changed = this.db.prepare("UPDATE cloudflare_network SET provisioning=1, updated_at=? WHERE id=1 AND tunnel_id IS NULL AND provisioning=0 AND account_id=? AND zone_id=? AND zone_name=? AND tunnel_name=?").run(Date.now(), expected.accountId, expected.zoneId, expected.zoneName, expected.tunnelName);
