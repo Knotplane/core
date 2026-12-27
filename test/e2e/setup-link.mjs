@@ -131,9 +131,20 @@ try {
     const style = getComputedStyle(card);
     return [style.backgroundColor, style.color];
   });
+  const primaryHoverColors = async () => {
+    const button = page.locator("#setup-form .button.primary");
+    await button.hover();
+    await page.waitForTimeout(200);
+    return button.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return [style.backgroundColor, style.color];
+    });
+  };
   assert.deepEqual(await cardColors(), ["rgb(255, 255, 255)", "rgb(23, 23, 23)"]);
+  assert.deepEqual(await primaryHoverColors(), ["rgb(56, 56, 56)", "rgb(250, 250, 250)"]);
   await page.emulateMedia({ colorScheme: "dark" });
   assert.deepEqual(await cardColors(), ["rgb(25, 25, 25)", "rgb(250, 250, 250)"]);
+  assert.deepEqual(await primaryHoverColors(), ["rgb(222, 222, 222)", "rgb(16, 16, 16)"]);
 
   const missing = await context.newPage();
   await missing.goto(`${origin}/setup`);

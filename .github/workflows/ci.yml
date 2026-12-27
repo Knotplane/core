@@ -57,6 +57,7 @@ jobs:
         env:
           KNOTPLANE_E2E: "1"
           KNOTPLANE_E2E_SETUP_LINK: "1"
+          KNOTPLANE_E2E_STATUS_PAGE: "1"
         run: |
           export KNOTPLANE_E2E_HELPER_DIR="$(mktemp -d)"
           trap 'rm -rf "$KNOTPLANE_E2E_HELPER_DIR"' EXIT
@@ -73,3 +74,4 @@ jobs:
             KNOTPLANE_PASSKEY_E2E_EXECUTABLE="${KNOTPLANE_E2E_CHROMIUM_EXECUTABLE:-}" \
             KNOTPLANE_E2E_PASSKEY=1 node test/e2e/passkey.mjs
           node test/e2e/projects-home.mjs
+          npm run test:e2e:status-page

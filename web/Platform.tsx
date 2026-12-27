@@ -8,6 +8,7 @@ import {
   MediaPanel,
   RoutesPanel,
 } from "./PlatformExtensions";
+import { StatusPage, type StatusPageConfig } from "./StatusPage";
 import { ObservabilityPanel } from "./PlatformObservability";
 import { PlatformAutomation } from "./PlatformAutomation";
 import { PlatformTeam } from "./PlatformTeam";
@@ -457,6 +458,9 @@ export function Platform(
   const [traffic, setTraffic] = useState<TrafficData | null>(null);
   const [trafficError, setTrafficError] = useState("");
   const [trafficLoading, setTrafficLoading] = useState(false);
+  const [statusPage, setStatusPage] = useState<StatusPageConfig | null>(null);
+  const [statusPageProjectId, setStatusPageProjectId] = useState<string | null>(null);
+  const [statusPageError, setStatusPageError] = useState("");
   const [leases, setLeases] = useState<PlatformItem[]>([]);
   const [queueId, setQueueId] = useState<string | null>(null);
   const [reloadGeneration, setReloadGeneration] = useState(0);
@@ -468,6 +472,7 @@ export function Platform(
   const itemsScope = useRef(scope);
   const listRequests = useRef(new Map<string, Promise<PlatformItem[]>>());
   const pendingApproval = useRef<Approval>(null);
+  const statusPageRequest = useRef(0);
   const trafficRequest = useRef(0);
   latestEnvironmentScope.current = environmentScope;
   latestScope.current = scope;
@@ -546,6 +551,32 @@ export function Platform(
       active = false;
     };
   }, [activeTab, reloadGeneration, tab]);
+  useEffect(() => {
+    if (activeTab !== "observability" || !tab || !projectId) return;
+    let active = true;
+    const request = ++statusPageRequest.current;
+    setStatusPage(null);
+    setStatusPageProjectId(null);
+    setStatusPageError("");
+    void api<StatusPageConfig>(`/projects/${projectId}/status-page`)
+      .then((result) => {
+        if (!active || statusPageRequest.current !== request) return;
+        setStatusPage(result);
+        setStatusPageProjectId(projectId);
+        setStatusPageError("");
+      })
+      .catch((reason) => {
+        if (!active || statusPageRequest.current !== request) return;
+        setStatusPage(null);
+        setStatusPageProjectId(null);
+        setStatusPageError(
+          reason instanceof Error ? reason.message : "ステータスページ設定を読み込めませんでした",
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeTab, projectId, reloadGeneration, tab]);
   useEffect(() => {
     if (activeTab !== "observability" || !tab) return;
     let active = true;
@@ -1082,6 +1113,32 @@ export function Platform(
           setMinutes={setTrafficMinutes}
           retry={() => setReloadGeneration((generation) => generation + 1)}
         />
+        {projectId
+          ? (
+            <StatusPage
+              key={projectId}
+              projectId={projectId}
+              config={statusPageProjectId === projectId ? statusPage : null}
+              error={statusPageError}
+              save={async (body) => {
+                const request = ++statusPageRequest.current;
+                const result = await api<StatusPageConfig>(
+                  `/projects/${projectId}/status-page`,
+                  { method: "PUT", body },
+                );
+                if (statusPageRequest.current !== request) return;
+                setStatusPage(result);
+                setStatusPageProjectId(projectId);
+                setStatusPageError("");
+                await done(
+                  result.published
+                    ? "ステータスページを公開しました"
+                    : "ステータスページを非公開にしました",
+                );
+              }}
+            />
+          )
+          : null}
       </div>
     );
   } else if (activeTab === "app-auth") {
