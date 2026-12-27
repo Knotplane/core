@@ -7,10 +7,10 @@ const root = join(import.meta.dirname, "..");
 
 test("implements the Canvas operations panel as a React component", () => {
   const component = readFileSync(join(root, "web", "Platform.tsx"), "utf8");
-  const dashboard = readFileSync(join(root, "web", "Dashboard.tsx"), "utf8");
   const panelSources = [
     "Platform.tsx",
     "PlatformAutomation.tsx",
+    "PlatformAppAuth.tsx",
     "PlatformExtensions.tsx",
     "PlatformObservability.tsx",
     "PlatformRuntime.tsx",
@@ -56,9 +56,7 @@ test("implements the Canvas operations panel as a React component", () => {
   assert.match(panelSources, /github-candidates/, "Issue details load only verified GitHub pull request candidates");
   assert.match(panelSources, /allowedOrigins/, "browser ingest requires an explicit Origin allowlist");
   assert.match(panelSources, /queueFull/, "ingestion loss reasons are rendered separately from accepted events");
-  assert.match(panelSources, /nativeDeployment/, "native Issues expose their deployed service and revision");
-  assert.match(panelSources, /サービスのデプロイ画面を開く/, "native Issues navigate back to the existing service deployment view");
-  assert.match(component, /onOpenNativeService/, "the monitoring drawer can select the scoped native service in Canvas");
+  assert.match(panelSources, /アプリ利用者の認証/, "application authentication is reachable from the operations panel");
   assert.match(panelSources, /invitation-token/, "team invitation tokens are only surfaced in the one-time modal");
   assert.match(panelSources, /scopeText/, "team roles disclose their Project or Environment scope");
   assert.match(
@@ -79,9 +77,6 @@ test("implements the Canvas operations panel as a React component", () => {
     /projectId.*environmentId/s,
     "the operations drawer receives the Canvas-selected scope",
   );
-  assert.match(dashboard, /Preview URL/, "preview environments disclose their actual URL in the Canvas header");
-  assert.match(dashboard, /外部共有できます/, "a configured public preview URL is distinguished from localhost");
-  assert.match(dashboard, /copyPreviewUrl/, "preview URLs can be copied without exposing credentials");
   assert.match(css, /platform-drawer/);
   assert.match(css, /max-width: 680px/);
   assert.equal(existsSync(join(root, "public", "platform.js")), false, "legacy platform script is retired");

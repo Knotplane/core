@@ -335,4 +335,3 @@ export type PlatformDone = (message?: string, error?: boolean) => Promise<void>;
 export function stringValues(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
-

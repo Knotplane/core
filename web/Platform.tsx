@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { api } from "./api";
-import { Dialog } from "./Dialog";
 import {
   AiPanel,
   ConfigPanel,
@@ -9,7 +8,6 @@ import {
   MediaPanel,
   RoutesPanel,
 } from "./PlatformExtensions";
-import { StatusPage, type StatusPageConfig } from "./StatusPage";
 import { ObservabilityPanel } from "./PlatformObservability";
 import { PlatformAutomation } from "./PlatformAutomation";
 import { PlatformTeam } from "./PlatformTeam";
@@ -423,16 +421,18 @@ function Modal(
   { title, children, close }: { title: string; children: ReactNode; close: () => void },
 ) {
   return (
-    <Dialog
-      title={title}
-      onClose={close}
-      className="platform-modal"
-      backdropClassName="platform-modal-backdrop"
-      backdropId="platform-modal"
-      closeClassName="quiet"
+    <div
+      id="platform-modal"
+      className="platform-modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.currentTarget === event.target) close();
+      }}
     >
-      {children}
-    </Dialog>
+      <section className="platform-modal" role="dialog" aria-modal="true" aria-label={title}>
+        {children}
+      </section>
+    </div>
   );
 }
 
@@ -457,9 +457,6 @@ export function Platform(
   const [traffic, setTraffic] = useState<TrafficData | null>(null);
   const [trafficError, setTrafficError] = useState("");
   const [trafficLoading, setTrafficLoading] = useState(false);
-  const [statusPage, setStatusPage] = useState<StatusPageConfig | null>(null);
-  const [statusPageProjectId, setStatusPageProjectId] = useState<string | null>(null);
-  const [statusPageError, setStatusPageError] = useState("");
   const [leases, setLeases] = useState<PlatformItem[]>([]);
   const [queueId, setQueueId] = useState<string | null>(null);
   const [reloadGeneration, setReloadGeneration] = useState(0);
@@ -471,13 +468,7 @@ export function Platform(
   const itemsScope = useRef(scope);
   const listRequests = useRef(new Map<string, Promise<PlatformItem[]>>());
   const pendingApproval = useRef<Approval>(null);
-  const statusPageRequest = useRef(0);
-  const statusPageProject = useRef(projectId);
   const trafficRequest = useRef(0);
-  if (statusPageProject.current !== projectId) {
-    statusPageProject.current = projectId;
-    statusPageRequest.current += 1;
-  }
   latestEnvironmentScope.current = environmentScope;
   latestScope.current = scope;
   const environment = useMemo(
@@ -555,32 +546,6 @@ export function Platform(
       active = false;
     };
   }, [activeTab, reloadGeneration, tab]);
-  useEffect(() => {
-    if (activeTab !== "observability" || !tab || !projectId) return;
-    let active = true;
-    const request = ++statusPageRequest.current;
-    setStatusPage(null);
-    setStatusPageProjectId(null);
-    setStatusPageError("");
-    void api<StatusPageConfig>(`/projects/${projectId}/status-page`)
-      .then((result) => {
-        if (!active || statusPageRequest.current !== request) return;
-        setStatusPage(result);
-        setStatusPageProjectId(projectId);
-        setStatusPageError("");
-      })
-      .catch((reason) => {
-        if (!active || statusPageRequest.current !== request) return;
-        setStatusPage(null);
-        setStatusPageProjectId(null);
-        setStatusPageError(
-          reason instanceof Error ? reason.message : "ステータスページ設定を読み込めませんでした",
-        );
-      });
-    return () => {
-      active = false;
-    };
-  }, [activeTab, projectId, reloadGeneration, tab]);
   useEffect(() => {
     if (activeTab !== "observability" || !tab) return;
     let active = true;
@@ -1087,13 +1052,6 @@ export function Platform(
         done={done}
       />
     );
-  } else if (activeTab === "app-auth") {
-    content = <PlatformAppAuth
-      projectId={projectId}
-      environmentId={environmentId}
-      services={services}
-      done={done}
-    />;
   } else if (activeTab === "observability") {
     content = (
       <div className="platform-grid platform-observability">
@@ -1124,29 +1082,16 @@ export function Platform(
           setMinutes={setTrafficMinutes}
           retry={() => setReloadGeneration((generation) => generation + 1)}
         />
-        <StatusPage
-          key={projectId}
-          projectId={projectId}
-          config={statusPageProjectId === projectId ? statusPage : null}
-          error={statusPageError}
-          save={async (body) => {
-            const request = ++statusPageRequest.current;
-            const result = await api<StatusPageConfig>(
-              `/projects/${projectId}/status-page`,
-              { method: "PUT", body },
-            );
-            if (statusPageRequest.current !== request) return;
-            setStatusPage(result);
-            setStatusPageProjectId(projectId);
-            setStatusPageError("");
-            await done(
-              result.published
-                ? "ステータスページを公開しました"
-                : "ステータスページを非公開にしました",
-            );
-          }}
-        />
       </div>
+    );
+  } else if (activeTab === "app-auth") {
+    content = (
+      <PlatformAppAuth
+        projectId={projectId}
+        environmentId={environmentId}
+        services={array<PlatformItem>(state?.services).filter((service) => service.environmentId === environmentId)}
+        done={done}
+      />
     );
   } else if (activeTab === "automation") {
     content = (
