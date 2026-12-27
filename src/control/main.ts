@@ -19,6 +19,7 @@ import { renderDynamicSite } from "./runtime.ts";
 import { PasskeyManager, passkeyConfigFromEnvironment } from "./passkeys.ts";
 import { adminBootstrapFromEnvironment, resolvePasskeyAdminDomain } from "./admin-bootstrap.ts";
 import { TrafficCollector } from "./traffic.ts";
+import { HostUpdateControl } from "./host-update.ts";
 
 const dataDir = resolve(process.env.DATA_DIR ?? ".data");
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -45,6 +46,7 @@ const github = new GitHub(store, changes, githubChecks);
 const backups = new Backups(store, resources, agent);
 const serviceVolumeBackups = new ServiceVolumeBackups(store, agent);
 const traffic = new TrafficCollector(store, agent);
+const hostUpdate = HostUpdateControl.fromEnvironment();
 const platform = new Platform({ store, agent, backups, changes });
 backups.recover();
 serviceVolumeBackups.recover();
@@ -67,6 +69,7 @@ const app = createApp({
   adminBootstrap,
   passkeyAdminDomain,
   traffic,
+  hostUpdate,
   publicDir: resolve("dist/web"),
   sessionTtlMs: 12 * 60 * 60 * 1_000,
 });

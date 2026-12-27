@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { UnixDockerTransport } from "./docker.ts";
-import { Reconciler, validateReconcileRequest, validateRestartRequest } from "./reconciler.ts";
+import { Reconciler, validateCloudflareConnector, validateReconcileRequest, validateRestartRequest } from "./reconciler.ts";
 import { ResourceReconciler, validatePostgresBackupRequest, validateResourceReconcileRequest } from "./resources.ts";
 import { execute as runtimeExecute } from "./runtime.ts";
 import { execute as recoveryExecute } from "./recovery.ts";
@@ -70,6 +70,11 @@ export function createAgentServer(reconciler: Reconciler, resources?: ResourceRe
       if (method === "POST" && pathname === "/restart") {
         const input = validateRestartRequest(await readJson(request));
         respond(response, 200, await reconciler.restart(input));
+        return;
+      }
+      if (method === "POST" && pathname === "/cloudflare/connector") {
+        await reconciler.ensureCloudflareConnector(validateCloudflareConnector(await readJson(request)));
+        respond(response, 200, { ok: true });
         return;
       }
       if (method === "POST" && pathname === "/resources/reconcile") {

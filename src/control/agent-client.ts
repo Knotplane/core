@@ -1,6 +1,6 @@
 import { DeployFailure, parseDeployDiagnostic } from "../shared/deploy-diagnostics.ts";
 import { request } from "node:http";
-import type { DesiredState, ServiceSpec } from "./types.ts";
+import type { DesiredState, ServiceExposure, ServiceSpec } from "./types.ts";
 import type { ResourceCredentials, ResourceType } from "./resources.ts";
 import type { ConsoleCommandInput, ConsoleCommandResult, ConsoleTunnelInput, ConsoleTunnelResult } from "../agent/console.ts";
 import type { IngressTrafficBatch } from "../shared/ingress-traffic.ts";
@@ -18,6 +18,8 @@ interface ReconcileInput {
   kind: ServiceSpec["kind"];
   port?: number;
   domains: string[];
+  exposure?: ServiceExposure;
+  cloudflareTunnel?: { tunnelId: string; token: string };
   env: Record<string, string>;
   limits: ServiceSpec["limits"];
   preDeploy?: string[];
@@ -146,6 +148,9 @@ export class AgentClient {
       input,
       this.timeoutMs,
     );
+  }
+  ensureCloudflareConnector(input: { tunnelId: string; token: string }): Promise<void> {
+    return unixRequest(this.socketPath, "POST", "/cloudflare/connector", input, this.timeoutMs).then(() => undefined);
   }
   restart(input: RestartInput): Promise<ReconcileResult> {
     return unixRequest<ReconcileResult>(

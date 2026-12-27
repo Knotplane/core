@@ -12,6 +12,9 @@ services:
       HOST: 0.0.0.0
       PORT: "4310"
       DATA_DIR: /data
+      # A root-owned systemd service consumes fixed update requests from this
+      # directory. Control receives no host command, URL, or target version.
+      KNOTPLANE_UPDATE_DIRECTORY: /host-update
       AGENT_SOCKET: /run/knotplane/agent.sock
       KNOTPLANE_HTTPS_PORT: ${KNOTPLANE_HTTPS_PORT:-8443}
       KNOTPLANE_PITR_ENABLED: ${KNOTPLANE_PITR_ENABLED:-0}
@@ -49,6 +52,7 @@ services:
       KNOTPLANE_SITES_URL: ${KNOTPLANE_SITES_URL:-http://sites.localhost:${KNOTPLANE_SITES_PORT:-4311}}
     volumes:
       - knotplane-data:/data
+      - "${KNOTPLANE_UPDATE_DIRECTORY:-/opt/knotplane/update-control}:/host-update"
       - knotplane-agent:/run/knotplane
       - knotplane-routes:/routes
     networks:
@@ -77,10 +81,17 @@ services:
       # DNS service routes opt in through this value. Empty retains the
       # existing local-only default for source and historical installations.
       KNOTPLANE_ACME_RESOLVER: ${KNOTPLANE_ACME_RESOLVER:-}
+      KNOTPLANE_CLOUDFLARED_IMAGE: ${KNOTPLANE_CLOUDFLARED_IMAGE:-cloudflare/cloudflared@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4}
+      KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY: /tunnel-origin
+      KNOTPLANE_TUNNEL_CA_DIRECTORY: /tunnel-ca
+      KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY: /tunnel-ca-key
     volumes:
       - knotplane-agent:/run/knotplane
       - knotplane-routes:/routes
       - knotplane-backups:/backups
+      - knotplane-tunnel-origin:/tunnel-origin
+      - knotplane-tunnel-ca:/tunnel-ca
+      - knotplane-tunnel-ca-key:/tunnel-ca-key
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - management
@@ -121,6 +132,7 @@ services:
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
     volumes:
       - knotplane-routes:/etc/traefik/dynamic:ro
+      - knotplane-tunnel-origin:/etc/traefik/tunnel-origin:ro
       - knotplane-certificates:/certificates
     logging:
       driver: json-file
@@ -140,6 +152,9 @@ volumes:
   knotplane-routes:
   knotplane-certificates:
   knotplane-backups:
+  knotplane-tunnel-origin:
+  knotplane-tunnel-ca:
+  knotplane-tunnel-ca-key:
 
 networks:
   management: {}

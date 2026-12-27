@@ -11,6 +11,9 @@ RUN npm run build:web
 FROM node:24.15.0-bookworm-slim AS runtime
 
 WORKDIR /app
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends openssl \
+  && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=web-build /app/dist ./dist

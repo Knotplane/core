@@ -5,6 +5,7 @@ import {
   type DockerTransport,
 } from "./docker.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import {
   ImageDelivery,
@@ -18,7 +19,7 @@ import {
   validateP0ImageReference,
   validateP0ServiceSource,
 } from "../source-validation.ts";
-import type { ServiceVolume } from "../control/types.ts";
+import type { ServiceExposure, ServiceVolume } from "../control/types.ts";
 import {
   buildContainerCreatePayload,
   createContainer,
@@ -30,6 +31,7 @@ import {
 import type { IngressTrafficBatch } from "../shared/ingress-traffic.ts";
 import { aggregateIngressTraffic } from "./ingress-traffic.ts";
 import { DeployFailure, redactDeployLogs, type DeployDiagnostic } from "../shared/deploy-diagnostics.ts";
+import { TunnelOriginTls } from "./tunnel-origin-tls.ts";
 
 export type DesiredState = "running" | "stopped";
 
@@ -60,6 +62,8 @@ export type ReconcileRequest = {
   kind?: ServiceKind;
   port?: number;
   domains?: string[];
+  exposure?: ServiceExposure;
+  cloudflareTunnel?: { tunnelId: string; token: string };
   env?: Record<string, string>;
   limits?: ServiceLimits;
   preDeploy?: PreDeploy;
@@ -172,6 +176,8 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     throw new Error("web services require a port");
   }
   const domains = validateDomains(input.domains);
+  const exposure = validateExposure(input.exposure, kind, domains);
+  const cloudflareTunnel = validateCloudflareTunnel(input.cloudflareTunnel, exposure);
   if (kind === "job" && (port !== undefined || domains.length > 0)) {
     throw new Error("job services cannot define a public port or domains");
   }
@@ -218,6 +224,8 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     kind,
     ...(port === undefined ? {} : { port }),
     domains,
+    ...(exposure ? { exposure } : {}),
+    ...(cloudflareTunnel ? { cloudflareTunnel } : {}),
     env,
     limits,
     ...(preDeploy ? { preDeploy } : {}),
@@ -226,6 +234,37 @@ export function validateReconcileRequest(value: unknown): ReconcileRequest {
     ...(githubArchive ? { githubArchive } : {}),
     ...(input.githubAppSource === true ? { githubAppSource: true } : {}),
   } as unknown as ReconcileRequest;
+}
+
+function validateCloudflareTunnel(value: unknown, exposure: ServiceExposure | undefined): { tunnelId: string; token: string } | undefined {
+  if (value === undefined) return undefined;
+  if (exposure?.kind !== "cloudflare") throw new Error("cloudflareTunnel is invalid");
+  return validateCloudflareConnector(value);
+}
+
+export function validateCloudflareConnector(value: unknown): { tunnelId: string; token: string } {
+  const tunnel = asObject(value);
+  if (!tunnel || typeof tunnel.tunnelId !== "string" || !uuidPattern.test(tunnel.tunnelId) || typeof tunnel.token !== "string" || tunnel.token.length < 1 || tunnel.token.length > 4096 || /[\0\r\n]/.test(tunnel.token) || Object.keys(tunnel).some((key) => key !== "tunnelId" && key !== "token")) throw new Error("cloudflareTunnel is invalid");
+  return { tunnelId: tunnel.tunnelId, token: tunnel.token };
+}
+
+function validateExposure(value: unknown, kind: ServiceKind, domains: string[]): ServiceExposure | undefined {
+  if (value === undefined) return undefined;
+  const exposure = asObject(value);
+  if (!exposure || kind !== "web") throw new Error("exposure is only supported by web services");
+  if (exposure.kind === "traefik" || exposure.kind === "cloudflare") {
+    if (Object.keys(exposure).length !== 1 || (exposure.kind === "traefik" && domains.length === 0)) throw new Error("exposure is invalid");
+    return { kind: exposure.kind };
+  }
+  if (exposure.kind !== "direct" || domains.length > 0 || !Number.isInteger(exposure.hostPort) || Number(exposure.hostPort) < 1 || Number(exposure.hostPort) > 65_535) throw new Error("direct exposure is invalid");
+  const bindAddress = exposure.bindAddress === undefined ? "127.0.0.1" : exposure.bindAddress;
+  if (typeof bindAddress !== "string" || !isIpv4(bindAddress) || Object.keys(exposure).some((key) => key !== "kind" && key !== "hostPort" && key !== "bindAddress")) throw new Error("direct exposure is invalid");
+  return { kind: "direct", hostPort: Number(exposure.hostPort), bindAddress };
+}
+
+function isIpv4(value: string): boolean {
+  const parts = value.split(".");
+  return parts.length === 4 && parts.every((part) => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255);
 }
 
 function validateVolumes(value: unknown): ServiceVolume[] {
@@ -561,6 +600,8 @@ export class Reconciler {
   private readonly githubArchiveDirectory: string;
   private readonly preDeployTimeoutMs: number;
   private readonly secretPolicy = secretPolicyFromEnvironment();
+  private readonly tunnelOriginTls: TunnelOriginTls;
+  private readonly cloudflareConnectorPending = new Map<string, Promise<void>>();
 
   constructor(
     docker: DockerTransport,
@@ -588,6 +629,17 @@ export class Reconciler {
       Number.isSafeInteger(preDeployTimeoutMs) && preDeployTimeoutMs >= 0
         ? preDeployTimeoutMs
         : 60_000;
+    this.tunnelOriginTls = new TunnelOriginTls({ routeDirectory });
+  }
+
+  async ensureCloudflareConnector(tunnel: { tunnelId: string; token: string }): Promise<void> {
+    const pending = this.cloudflareConnectorPending.get(tunnel.tunnelId);
+    if (pending) return pending;
+    const work = this.ensureCloudflared(tunnel).finally(() => {
+      if (this.cloudflareConnectorPending.get(tunnel.tunnelId) === work) this.cloudflareConnectorPending.delete(tunnel.tunnelId);
+    });
+    this.cloudflareConnectorPending.set(tunnel.tunnelId, work);
+    return work;
   }
 
   reconcile(request: ReconcileRequest): Promise<ReconcileResult> {
@@ -746,9 +798,10 @@ export class Reconciler {
     );
     const hadCurrentRevision = Boolean(container);
     await this.ensureEnvironmentNetwork(request);
-    if (request.kind === "web") {
+    if (request.kind === "web" && request.exposure?.kind !== "direct") {
       await this.ensureIngressEnvironmentNetwork(request);
     }
+    if (request.cloudflareTunnel) await this.ensureCloudflareConnector(request.cloudflareTunnel);
     const image = await this.materializeImage(request, container);
     await this.ensureVolumes(request);
     if (request.kind === "job") {
@@ -765,11 +818,19 @@ export class Reconciler {
     }
     let stoppedBotContainers: string[] = [];
     let stoppedVolumeContainers: string[] = [];
+    let stoppedDirectContainers: string[] = [];
     let startedCandidate = false;
     let checkingStartup = false;
     try {
       if (request.kind === "bot") {
         await this.routes.unpublish(request.serviceId);
+      }
+      if (request.kind === "web" && request.exposure?.kind === "direct") {
+        stoppedDirectContainers = await this.stopOtherRunningContainers(
+          containers,
+          request,
+          request.revisionId,
+        );
       }
       // A named volume is persistent across revisions.  Docker would permit
       // two revisions to mount it read-write, so fence every prior revision
@@ -810,7 +871,10 @@ export class Reconciler {
       }
       await this.waitForReadiness(inspection.Id, request);
       checkingStartup = false;
-      if (request.kind === "web" && (request.domains?.length ?? 0) > 0) {
+      if (request.kind === "web" && request.exposure?.kind === "direct") {
+        await this.routes.unpublish(request.serviceId);
+        await this.stopOtherRunningContainers(containers, request, request.revisionId);
+      } else if (request.kind === "web" && (request.domains?.length ?? 0) > 0) {
         await this.routes.publish({
           serviceId: request.serviceId,
           hostnames: request.domains ?? [],
@@ -855,6 +919,9 @@ export class Reconciler {
       }
       if (stoppedVolumeContainers.length > 0) {
         await this.restartContainers(stoppedVolumeContainers);
+      }
+      if (stoppedDirectContainers.length > 0) {
+        await this.restartContainers(stoppedDirectContainers);
       }
       if (
         request.kind === "web" && !hadCurrentRevision && !startedCandidate &&
@@ -1380,6 +1447,7 @@ export class Reconciler {
           endpoints,
           mounts: this.mounts(request),
           limits: request.limits,
+          ...(request.exposure?.kind === "direct" ? { publishedPort: { containerPort: request.port as number, hostPort: request.exposure.hostPort, bindAddress: request.exposure.bindAddress } } : {}),
         }));
       return {
         Id: containerId,
@@ -1401,6 +1469,34 @@ export class Reconciler {
       }
       return existing;
     }
+  }
+
+  /** A host owns one remotely managed connector shared by all Cloudflare routes. */
+  private async ensureCloudflared(tunnel: { tunnelId: string; token: string }): Promise<void> {
+    const tls = await this.tunnelOriginTls.ensure();
+    const tokenFingerprint = createHash("sha256").update(tunnel.token).digest("hex");
+    const filters = { label: [`${labelPrefix}cloudflared=true`] };
+    const listed = await dockerRequest(this.docker, "GET", `/containers/json?all=true&filters=${jsonQuery(filters)}`) as DockerContainer[];
+    const current = listed.find((item) => item.Labels?.[`${labelPrefix}cloudflared`] === "true");
+    if (current?.Labels?.[`${labelPrefix}cloudflared-token`] === tokenFingerprint && current.Labels?.[`${labelPrefix}cloudflared-origin-tls`] === "v1" && current.Labels?.[`${labelPrefix}cloudflared-origin-ca-version`] === tls.connectorVersion && current.State === "running") {
+      await this.tunnelOriginTls.cleanup();
+      return;
+    }
+    if (current) await dockerRequest(this.docker, "DELETE", `/containers/${dockerPathSegment(current.Id)}?force=true`);
+    const network = process.env.KNOTPLANE_MANAGEMENT_NETWORK ?? `${process.env.KNOTPLANE_COMPOSE_PROJECT ?? "knotplane"}_management`;
+    const image = process.env.KNOTPLANE_CLOUDFLARED_IMAGE;
+    if (!image || !/^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/i.test(image)) throw new Error("KNOTPLANE_CLOUDFLARED_IMAGE must be an immutable image digest");
+    const created = await dockerRequest(this.docker, "POST", "/containers/create?name=knotplane-cloudflared", {
+      Image: image,
+      Cmd: ["tunnel", "--no-autoupdate", "run", "--token", tunnel.token],
+      Labels: { [`${labelPrefix}managed`]: "true", [`${labelPrefix}cloudflared`]: "true", [`${labelPrefix}cloudflared-tunnel-id`]: tunnel.tunnelId, [`${labelPrefix}cloudflared-token`]: tokenFingerprint, [`${labelPrefix}cloudflared-origin-tls`]: "v1", [`${labelPrefix}cloudflared-origin-ca-version`]: tls.connectorVersion },
+      HostConfig: { NetworkMode: network, RestartPolicy: { Name: "unless-stopped" }, Mounts: [{ Type: "volume", Source: process.env.KNOTPLANE_TUNNEL_CA_VOLUME ?? `${process.env.KNOTPLANE_COMPOSE_PROJECT ?? "knotplane"}_tunnel-ca`, Target: "/etc/cloudflared/tunnel-ca", ReadOnly: true }] },
+      NetworkingConfig: { EndpointsConfig: { [network]: {} } },
+    }) as { Id?: unknown };
+    if (typeof created.Id !== "string" || !created.Id) throw new Error("Docker did not create the Cloudflare connector");
+    await dockerRequest(this.docker, "POST", `/containers/${dockerPathSegment(created.Id)}/start`);
+    if (tls.activationRequired && await this.tunnelOriginTls.activate()) return this.ensureCloudflared(tunnel);
+    await this.tunnelOriginTls.cleanup();
   }
 
   /** Jobs are immutable one-shot containers. A terminal revision is never
@@ -1620,7 +1716,7 @@ export class Reconciler {
   ): Promise<void> {
     await waitForContainerReadiness(this.runtimeOperations(), id, {
       web: request.kind === "web" && request.port !== undefined,
-      probe: request.kind === "web" && request.port !== undefined
+      probe: request.kind === "web" && request.port !== undefined && request.exposure?.kind !== "direct"
         ? () => this.probeServicePort(request, request.port!)
         : undefined,
     });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -159,7 +159,7 @@ class FakeDocker implements DockerTransport {
       });
       return { status: 201, body: { Id: id } };
     }
-    const removeMatch = path.match(/^\/containers\/([^/?]+)\?force=true&v=true$/);
+    const removeMatch = path.match(/^\/containers\/([^/?]+)\?force=true(?:&v=true)?$/);
     if (removeMatch && method === "DELETE") {
       this.containers.delete(decodeURIComponent(removeMatch[1]));
       return { status: 204, body: "" };
@@ -258,6 +258,128 @@ test("reconciles a locally available image without exposing ports or mounts", as
       EndpointsConfig: { [`knotplane-env-${request.environmentId}`]: {} },
     },
   });
+});
+
+test("publishes an explicitly selected IPv4 host port without a Traefik route", async () => {
+  const docker = new FakeDocker();
+  await new Reconciler(docker).reconcile({
+    ...request,
+    kind: "web",
+    port: 3000,
+    domains: [],
+    exposure: { kind: "direct", hostPort: 4312, bindAddress: "192.168.1.20" },
+  });
+  const create = docker.calls.find((call) => call.path.startsWith("/containers/create"));
+  assert.ok(create);
+  const payload = create!.body as { ExposedPorts?: Record<string, unknown>; HostConfig?: { PortBindings?: Record<string, Array<{ HostIp: string; HostPort: string }>> } };
+  assert.deepEqual(payload.ExposedPorts, { "3000/tcp": {} });
+  assert.deepEqual(payload.HostConfig?.PortBindings, { "3000/tcp": [{ HostIp: "192.168.1.20", HostPort: "4312" }] });
+  assert.equal(docker.calls.some((call) => call.path.includes("/routes")), false);
+});
+
+test("maintains one Cloudflare connector without persisting its token in Docker labels", async () => {
+  const docker = new FakeDocker();
+  const tunnel = { tunnelId: "2badd766-fef1-4ce6-b15b-d90afe6a37ab", token: "connector-secret" };
+  const previousImage = process.env.KNOTPLANE_CLOUDFLARED_IMAGE;
+  const previousOriginDirectory = process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY;
+  const previousCaDirectory = process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY;
+  const previousCaKeyDirectory = process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY;
+  const certificateDirectory = mkdtempSync(join(tmpdir(), "knotplane-tunnel-origin-"));
+  process.env.KNOTPLANE_CLOUDFLARED_IMAGE = `cloudflare/cloudflared@sha256:${"a".repeat(64)}`;
+  process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY = join(certificateDirectory, "origin");
+  process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY = join(certificateDirectory, "ca");
+  process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY = join(certificateDirectory, "ca-key");
+  try {
+    const reconciler = new Reconciler(docker);
+    await reconciler.ensureCloudflareConnector(tunnel);
+    await reconciler.ensureCloudflareConnector(tunnel);
+    const creates = docker.calls.filter((call) => call.path.startsWith("/containers/create"));
+    assert.equal(creates.length, 1);
+    const labels = (creates[0]?.body as { Labels: Record<string, string> }).Labels;
+    assert.equal(labels["io.knotplane.cloudflared"], "true");
+    assert.equal(labels["io.knotplane.cloudflared-origin-tls"], "v1");
+    assert.equal(Object.values(labels).includes("connector-secret"), false);
+    const payload = creates[0]?.body as { HostConfig: { Mounts?: Array<{ Source: string; Target: string; ReadOnly: boolean }> } };
+    assert.deepEqual(payload.HostConfig.Mounts, [{ Type: "volume", Source: "knotplane_tunnel-ca", Target: "/etc/cloudflared/tunnel-ca", ReadOnly: true }]);
+    const authority = JSON.parse(readFileSync(join(certificateDirectory, "ca-key", "current.json"), "utf8")) as { certificate: string };
+    writeFileSync(join(certificateDirectory, "ca", authority.certificate), "invalid certificate\n");
+    await reconciler.ensureCloudflareConnector(tunnel);
+    assert.equal(docker.calls.filter((call) => call.path.startsWith("/containers/create")).length, 3, "a rotated CA restarts cloudflared for the transition and the retired CA bundle");
+    assert.equal(docker.calls.some((call) => call.method === "DELETE" && call.path.includes("container-1")), true);
+  } finally {
+    if (previousImage === undefined) delete process.env.KNOTPLANE_CLOUDFLARED_IMAGE;
+    else process.env.KNOTPLANE_CLOUDFLARED_IMAGE = previousImage;
+    if (previousOriginDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY;
+    else process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY = previousOriginDirectory;
+    if (previousCaDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY;
+    else process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY = previousCaDirectory;
+    if (previousCaKeyDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY;
+    else process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY = previousCaKeyDirectory;
+    rmSync(certificateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("shares one connector creation across concurrent Cloudflare requests", async () => {
+  const docker = new FakeDocker();
+  const previousImage = process.env.KNOTPLANE_CLOUDFLARED_IMAGE;
+  const previousOriginDirectory = process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY;
+  const previousCaDirectory = process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY;
+  const previousCaKeyDirectory = process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY;
+  const certificateDirectory = mkdtempSync(join(tmpdir(), "knotplane-tunnel-concurrent-"));
+  process.env.KNOTPLANE_CLOUDFLARED_IMAGE = `cloudflare/cloudflared@sha256:${"a".repeat(64)}`;
+  process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY = join(certificateDirectory, "origin");
+  process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY = join(certificateDirectory, "ca");
+  process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY = join(certificateDirectory, "ca-key");
+  try {
+    const reconciler = new Reconciler(docker);
+    await Promise.all([
+      reconciler.ensureCloudflareConnector({ tunnelId: "2badd766-fef1-4ce6-b15b-d90afe6a37ab", token: "connector-secret" }),
+      reconciler.ensureCloudflareConnector({ tunnelId: "2badd766-fef1-4ce6-b15b-d90afe6a37ab", token: "connector-secret" }),
+    ]);
+    assert.equal(docker.calls.filter((call) => call.path.startsWith("/containers/create")).length, 1);
+  } finally {
+    if (previousImage === undefined) delete process.env.KNOTPLANE_CLOUDFLARED_IMAGE; else process.env.KNOTPLANE_CLOUDFLARED_IMAGE = previousImage;
+    if (previousOriginDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY; else process.env.KNOTPLANE_TUNNEL_ORIGIN_DIRECTORY = previousOriginDirectory;
+    if (previousCaDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY; else process.env.KNOTPLANE_TUNNEL_CA_DIRECTORY = previousCaDirectory;
+    if (previousCaKeyDirectory === undefined) delete process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY; else process.env.KNOTPLANE_TUNNEL_CA_KEY_DIRECTORY = previousCaKeyDirectory;
+    rmSync(certificateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("direct exposure removes a stale Traefik route and releases the prior revision port first", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-direct-route-"));
+  try {
+    writeFileSync(join(directory, `service-${request.serviceId}.yml`), "stale route\n");
+    const docker = new FakeDocker();
+    const reconciler = new Reconciler(docker, directory);
+    const first = { ...request, kind: "web" as const, port: 3000, domains: [], exposure: { kind: "direct" as const, hostPort: 4312, bindAddress: "127.0.0.1" } };
+    await reconciler.reconcile(first);
+    const second = { ...first, revisionId: "c9ad69e5-5609-4d29-a462-31436b2b9e2f" };
+    await reconciler.reconcile(second);
+    assert.equal(existsSync(join(directory, `service-${request.serviceId}.yml`)), false);
+    const creates = docker.calls.map((call, index) => ({ call, index })).filter(({ call }) => call.path.startsWith("/containers/create"));
+    const secondCreate = creates[1]?.index ?? -1;
+    const previousStop = docker.calls.findIndex((call) => call.path === "/containers/container-1/stop?t=10");
+    assert.ok(previousStop >= 0 && previousStop < secondCreate);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a failed direct cutover restores the prior container and leaves its Traefik route", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "knotplane-direct-rollback-"));
+  try {
+    writeFileSync(join(directory, `service-${request.serviceId}.yml`), "prior route\n");
+    const docker = new FakeDocker();
+    const reconciler = new Reconciler(docker, directory);
+    const first = { ...request, kind: "web" as const, port: 3000, domains: [], exposure: { kind: "direct" as const, hostPort: 4312, bindAddress: "127.0.0.1" } };
+    await reconciler.reconcile(first);
+    // Model an earlier Traefik revision that is being migrated to direct.
+    writeFileSync(join(directory, `service-${request.serviceId}.yml`), "prior route\n");
+    const failedRevision = "c9ad69e5-5609-4d29-a462-31436b2b9e2f";
+    docker.failRevisionId = failedRevision;
+    await assert.rejects(reconciler.reconcile({ ...first, revisionId: failedRevision }), /health check failed/);
+    assert.equal(existsSync(join(directory, `service-${request.serviceId}.yml`)), true);
+    assert.equal(docker.containers.get("container-1")?.running, true);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("creates a service-owned named volume once and mounts it into later revisions", async () => {

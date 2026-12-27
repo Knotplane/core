@@ -14,6 +14,7 @@ import type {
   RpcConfig,
   Service,
   ServiceDraft,
+  ServiceExposure,
   ServiceVolume,
 } from "./inspector/types";
 
@@ -1590,12 +1591,14 @@ export function ServiceEditorDialog({
     service?.kind === "job" ? "job" : service?.kind === "bot" ? "bot" : "web",
   );
   const [volumeRows, setVolumeRows] = useState<ServiceVolume[]>(() => service?.volumes ?? []);
+  const [exposureKind, setExposureKind] = useState<"private" | "traefik" | "cloudflare" | "direct">(() => service?.exposure?.kind ?? (service?.domains?.length ? "traefik" : "private"));
   useEffect(() => setSource(sourceFor()), [service?.id, service?.git, initialSource]);
   useEffect(
     () => setServiceKind(service?.kind === "job" ? "job" : service?.kind === "bot" ? "bot" : "web"),
     [service?.id, service?.kind],
   );
   useEffect(() => setVolumeRows(service?.volumes ?? []), [service?.id]);
+  useEffect(() => setExposureKind(service?.exposure?.kind ?? (service?.domains?.length ? "traefik" : "private")), [service?.id, service?.exposure, service?.domains]);
   if (!open || !environment) return null;
   const defaultDraft = draft ?? {
     bindings: service?.bindings ?? {},
@@ -1635,16 +1638,21 @@ export function ServiceEditorDialog({
       const preDeploy = isJob ? undefined : parsePreDeploy(String(values.get("preDeploy") ?? ""), Boolean(service));
       const command = isJob ? parseJobCommand(String(values.get("command") ?? "")) : undefined;
       const volumes = volumeRows.length ? validatedVolumes(volumeRows) : service ? [] : undefined;
+      const domains = String(values.get("domains") ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+      if (isWeb && exposureKind === "traefik" && !domains.length) throw new Error("Traefik公開にはドメインが必要です。");
+      if (isWeb && exposureKind === "direct" && domains.length) throw new Error("指定ポート公開にはドメインを設定できません。");
+      const hostPort = Number(values.get("hostPort"));
+      const bindAddress = String(values.get("bindAddress") ?? "127.0.0.1").trim();
+      if (isWeb && exposureKind === "direct" && (!Number.isInteger(hostPort) || hostPort < 1 || hostPort > 65535 || !isIPv4Address(bindAddress))) throw new Error("公開ポートとバインド先IPv4を確認してください。");
+      const exposure = !isWeb || exposureKind === "private" ? undefined : exposureKind === "direct" ? { kind: "direct" as const, hostPort, bindAddress } : { kind: exposureKind };
       const spec = {
         name,
         kind,
         ...(isWeb
           ? {
               port: Number(values.get("port")),
-              domains: String(values.get("domains") ?? "")
-                .split(",")
-                .map((item) => item.trim())
-                .filter(Boolean),
+              domains: exposureKind === "private" || exposureKind === "direct" ? [] : domains,
+              ...(exposure ? { exposure } : {}),
             }
           : {}),
         ...(git ? { git } : { image: String(values.get("image") ?? "") }),
@@ -1732,16 +1740,25 @@ export function ServiceEditorDialog({
         </label>
       )}
       {serviceKind === "web" ? (
+        <>
+        <fieldset className="service-exposure"><legend>公開方法</legend>
+          <label className="check"><input type="radio" checked={exposureKind === "private"} onChange={() => setExposureKind("private")} />内部ネットワークのみ</label>
+          <label className="check"><input type="radio" checked={exposureKind === "cloudflare"} onChange={() => setExposureKind("cloudflare")} />Cloudflare Tunnel</label>
+          <label className="check"><input type="radio" checked={exposureKind === "traefik"} onChange={() => setExposureKind("traefik")} />Traefikのドメイン</label>
+          <label className="check"><input type="radio" checked={exposureKind === "direct"} onChange={() => setExposureKind("direct")} />ホストの指定ポート</label>
+        </fieldset>
         <div className="limit-grid">
           <label>
             Port
             <input name="port" type="number" min="1" max="65535" defaultValue={service?.port ?? 3000} />
           </label>
-          <label>
+          {(exposureKind === "cloudflare" || exposureKind === "traefik") ? <label>
             Domains
             <input name="domains" defaultValue={service?.domains?.join(", ") ?? ""} />
-          </label>
+          </label> : null}
         </div>
+        {exposureKind === "direct" ? <div className="limit-grid"><label>Host port<input name="hostPort" type="number" min="1" max="65535" defaultValue={service?.exposure?.kind === "direct" ? service.exposure.hostPort : ""} required /></label><label>Bind IPv4<input name="bindAddress" defaultValue={service?.exposure?.kind === "direct" ? service.exposure.bindAddress ?? "127.0.0.1" : "127.0.0.1"} required /></label></div> : null}
+        </>
       ) : null}
       <div className="limit-grid">
         <label>
@@ -1924,6 +1941,10 @@ function text(value: unknown) {
 function list<T>(value: unknown) {
   return Array.isArray(value) ? (value as T[]) : [];
 }
+function isIPv4Address(value: string): boolean {
+  const parts = value.split(".");
+  return parts.length === 4 && parts.every((part) => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255);
+}
 
 function asService(value: DashboardRecord): Service {
   return {
@@ -1936,6 +1957,7 @@ function asService(value: DashboardRecord): Service {
     image: text(value.image) || undefined,
     port: typeof value.port === "number" ? value.port : undefined,
     domains: list<string>(value.domains),
+    exposure: value.exposure && typeof value.exposure === "object" ? value.exposure as ServiceExposure : undefined,
     bindings: (value.bindings && typeof value.bindings === "object" ? value.bindings : {}) as Record<
       string,
       string

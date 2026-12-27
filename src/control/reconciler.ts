@@ -2,6 +2,7 @@ import { DeployFailure } from "../shared/deploy-diagnostics.ts";
 import type { AgentClient } from "./agent-client.ts";
 import type { Store } from "./store.ts";
 import { collectRpcUsage } from "./rpc-runtime.ts";
+import { CloudflareReconciler } from "./cloudflare.ts";
 import type { GitHubSource, PreparedGitHubSource } from "./github-source.ts";
 import {
   hasRoutePolicies,
@@ -14,14 +15,17 @@ export class Reconciler {
   private readonly store: Store;
   private readonly agent: AgentClient;
   private readonly githubSource: GitHubSource | null;
+  private readonly cloudflare: CloudflareReconciler;
   constructor(
     store: Store,
     agent: AgentClient,
     githubSource: GitHubSource | null = null,
+    cloudflare: CloudflareReconciler = new CloudflareReconciler(store),
   ) {
     this.store = store;
     this.agent = agent;
     this.githubSource = githubSource;
+    this.cloudflare = cloudflare;
   }
   async reconcileOne(): Promise<void> {
     if (this.active) return;
@@ -67,6 +71,16 @@ export class Reconciler {
       if (!this.store.startOperation(operation.id)) return;
       let githubSource: PreparedGitHubSource | null = null;
       try {
+        let cloudflareTunnel: { tunnelId: string; tunnelToken: string } | null = null;
+        if (service.desired === "running" && service.spec.exposure?.kind === "cloudflare") {
+          try {
+            cloudflareTunnel = await this.cloudflare.prepareService(service.spec.domains);
+            await this.agent.ensureCloudflareConnector({ tunnelId: cloudflareTunnel.tunnelId, token: cloudflareTunnel.tunnelToken });
+          } catch (error) {
+            this.store.deferOperation(operation, error instanceof Error ? error.message : "Cloudflare Tunnel is unavailable", 30_000);
+            return;
+          }
+        }
         let policyEnabled = hasRoutePolicies(this.store, service.id);
         let policyTarget = policyEnabled
           ? publicRouteTarget(this.store, service.id)
@@ -109,6 +123,8 @@ export class Reconciler {
             ? {}
             : { port: service.spec.port }),
           domains: service.spec.domains,
+          ...(service.spec.exposure ? { exposure: service.spec.exposure } : {}),
+          ...(cloudflareTunnel ? { cloudflareTunnel: { tunnelId: cloudflareTunnel.tunnelId, token: cloudflareTunnel.tunnelToken } } : {}),
           env: environment,
           limits: service.spec.limits,
           ...(service.spec.volumes?.length
@@ -139,6 +155,9 @@ export class Reconciler {
           await synchronizeService(this.store, this.agent, service);
         }
         this.store.completeOperation(operation, result);
+        if (service.spec.exposure?.kind === "cloudflare" || this.store.cloudflareDnsRecords().some((record) => record.serviceId === service.id)) {
+          await this.cloudflare.reconcileRoutes().catch(() => undefined);
+        }
       } catch (error) {
         if (error instanceof DeployFailure) {
           try {
@@ -171,7 +190,15 @@ export class Reconciler {
     void this.reconcileOne();
     const timer = setInterval(() => void this.reconcileOne(), intervalMs);
     timer.unref();
-    return () => clearInterval(timer);
+    const cloudflareTimer = setInterval(() => void this.reconcileCloudflare().catch(() => undefined), 30_000);
+    cloudflareTimer.unref();
+    void this.reconcileCloudflare().catch(() => undefined);
+    return () => { clearInterval(timer); clearInterval(cloudflareTimer); };
+  }
+  private async reconcileCloudflare(): Promise<void> {
+    await this.cloudflare.reconcileRoutes();
+    const connector = this.cloudflare.connector();
+    if (connector) await this.agent.ensureCloudflareConnector({ tunnelId: connector.tunnelId, token: connector.tunnelToken });
   }
 }
 

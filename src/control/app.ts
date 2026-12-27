@@ -35,6 +35,8 @@ import { boundedUtf8, jsonContentType } from "./body.ts";
 import { handleSignedRequest } from "./s3-storage.ts";
 import { executeConsole, openConsoleTunnel } from "./console.ts";
 import { adminDomain as normalizedAdminDomain, adminBootstrapFromEnvironment, type AdminBootstrap } from "./admin-bootstrap.ts";
+import { HostUpdateControl, HostUpdateError } from "./host-update.ts";
+import { CloudflareReconciler } from "./cloudflare.ts";
 
 interface AppDependencies {
   store: Store;
@@ -56,6 +58,7 @@ interface AppDependencies {
   /** Only for isolated in-process fixture apps. Production never sets this. */
   allowPasswordSetupForTests?: true;
   traffic?: TrafficCollector;
+  hostUpdate?: HostUpdateControl | null;
 }
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$/;
@@ -340,7 +343,9 @@ export function createApp(dependencies: AppDependencies): Hono {
   const backups = dependencies.backups ?? new Backups(store, resources, agent);
   const serviceVolumeBackups = dependencies.serviceVolumeBackups ?? new ServiceVolumeBackups(store, agent);
   const platform = dependencies.platform ?? new Platform({ store, agent, backups, changes });
+  const cloudflare = new CloudflareReconciler(store);
   const passkeys = dependencies.passkeys ?? null;
+  const hostUpdate = dependencies.hostUpdate ?? null;
   const adminBootstrap = dependencies.adminBootstrap ?? adminBootstrapFromEnvironment();
   const passkeyAdminDomain = dependencies.passkeyAdminDomain;
   const app = new Hono();
@@ -370,6 +375,29 @@ export function createApp(dependencies: AppDependencies): Hono {
       ...(adminBootstrap.enabled ? { adminDomainEnabled: true } : {}),
       ...(!store.initialized() && passkeys ? { passkeySetupOrigin: passkeys.config.origin } : {}),
     }));
+  app.get("/api/v1/networking/cloudflare", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    const network = store.cloudflareNetwork();
+    if (!network) return error("Cloudflare networking is not configured", 404);
+    return context.json({ ...network, connection: await cloudflare.status() });
+  });
+  app.put("/api/v1/networking/cloudflare", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys, store, adminBootstrap)) return error("Cross-origin request rejected", 403);
+    const body = await jsonBody(context.req.raw);
+    try {
+      const network = store.configureCloudflareNetwork({
+        accountId: typeof body?.accountId === "string" ? body.accountId : "",
+        zoneId: typeof body?.zoneId === "string" ? body.zoneId : "",
+        zoneName: typeof body?.zoneName === "string" ? body.zoneName : "",
+        tunnelName: typeof body?.tunnelName === "string" ? body.tunnelName : "",
+        ...(typeof body?.apiToken === "string" && body.apiToken ? { apiToken: body.apiToken } : {}),
+      });
+      return context.json(network);
+    } catch (failure) { return error(failure instanceof Error ? failure.message : "Cloudflare settings are invalid", 409); }
+  });
   app.post("/api/v1/setup", async (context) => {
     if (!dependencies.allowPasswordSetupForTests) return error("First-owner setup now requires a passkey", 410);
     if (!sameOrigin(context.req.raw, passkeys, store, adminBootstrap)) {
@@ -523,6 +551,27 @@ export function createApp(dependencies: AppDependencies): Hono {
     store.removeSession(sessionId(context.req.raw));
     context.header("set-cookie", expireSessionCookie(secureCookie(context.req.raw, passkeys)));
     return context.body(null, 204);
+  });
+  app.get("/api/v1/host-update", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!hostUpdate) return context.json({ available: false, status: null, reason: "このホストでは管理画面から更新できません" }, 200, { "cache-control": "no-store" });
+    return context.json(await hostUpdate.status(), 200, { "cache-control": "no-store" });
+  });
+  app.post("/api/v1/host-update", async (context) => {
+    const denied = requireOwner(context.req.raw, store);
+    if (denied) return denied;
+    if (!sameOrigin(context.req.raw, passkeys, store, adminBootstrap)) return error("Cross-origin request rejected", 403);
+    if (!hostUpdate) return error("このホストでは管理画面から更新できません", 503);
+    const principal = currentPrincipal(context.req.raw, store)!;
+    try {
+      const status = await hostUpdate.request(principal.userId);
+      store.auditEvent(principal.userId, "host.update.requested", status.requestId ?? null, null);
+      return context.json(status, 202, { "cache-control": "no-store" });
+    } catch (failure) {
+      const updateError = failure instanceof HostUpdateError ? failure : null;
+      return error(updateError?.message ?? "更新を要求できませんでした", updateError?.status ?? 500);
+    }
   });
   app.get("/api/v1/team", (context) => {
     const principal = currentPrincipal(context.req.raw, store);

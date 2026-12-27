@@ -160,6 +160,7 @@ body { background:var(--kp-base); color:var(--kp-fg); } button,input,select,text
   .activity-panel,.passkey-panel,.inspector { bottom:58px; }
   .changes-drawer { bottom:70px; }
 }
+.network-exposure { border-top:1px solid var(--kp-line); display:grid; gap:8px; margin-top:18px; padding-top:18px; }.network-exposure h2 { margin:0; }.network-exposure>p { color:var(--kp-secondary); font-size:11px; line-height:1.5; margin:0; }
 @media (max-width:360px) {
   .workspace-head { padding:0 8px; }
   .workspace-identity { gap:3px; padding-right:70px; }

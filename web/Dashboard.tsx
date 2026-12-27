@@ -112,6 +112,50 @@ function Toast({ value }: { value: { message: string; error?: boolean } | null }
   ) : null;
 }
 
+type CloudflareNetwork = {
+  accountId: string;
+  zoneId: string;
+  zoneName: string;
+  tunnelName: string;
+  tunnelId: string | null;
+  connection?: { state: "healthy" | "degraded" | "unknown"; connections: number | null };
+};
+
+function CloudflareNetworkPanel({ toast }: { toast: (message: string, error?: boolean) => void }) {
+  const [network, setNetwork] = useState<CloudflareNetwork | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void api<CloudflareNetwork>("networking/cloudflare").then((value) => { if (active) setNetwork(value); }).catch((failure) => {
+      if (active && !(failure instanceof Error && /not configured/i.test(failure.message))) setError(failure instanceof Error ? failure.message : "Cloudflare設定を読み込めませんでした。");
+    });
+    return () => { active = false; };
+  }, []);
+  const save = async (values: FormData) => {
+    setError("");
+    try {
+      const value = await api<CloudflareNetwork>("networking/cloudflare", { method: "PUT", body: {
+        accountId: String(values.get("accountId") ?? "").trim(), zoneId: String(values.get("zoneId") ?? "").trim(), zoneName: String(values.get("zoneName") ?? "").trim(), tunnelName: String(values.get("tunnelName") ?? "").trim(), apiToken: String(values.get("apiToken") ?? "").trim() || undefined,
+      } });
+      setNetwork(value);
+      toast("Cloudflare Tunnelの同期設定を保存しました");
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "Cloudflare設定を保存できませんでした。"); }
+  };
+  return <section className="network-exposure" aria-label="Cloudflare Tunnelの設定">
+    <p className="kicker">CLOUDFLARE TUNNEL</p>
+    <h2>Cloudflare Tunnel</h2>
+    <p>{network?.connection?.state === "healthy" ? "接続済み" : network?.tunnelId ? "Tunnelを確認中" : "未設定"}</p>
+    <SimpleForm title="Tunnelの接続設定" kicker="NETWORKING" submitLabel="保存" submit={save}>
+      <label>Cloudflare Account ID<input name="accountId" defaultValue={network?.accountId ?? ""} required /></label>
+      <label>Zone ID<input name="zoneId" defaultValue={network?.zoneId ?? ""} required /></label>
+      <label>Zone name<input name="zoneName" defaultValue={network?.zoneName ?? ""} placeholder="example.com" required /></label>
+      <label>Tunnel name<input name="tunnelName" defaultValue={network?.tunnelName ?? "knotplane"} required /></label>
+      <label>Cloudflare API Token<input name="apiToken" type="password" autoComplete="off" required={!network} /><small>保存済みの場合は空欄で保持します。</small></label>
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
+    </SimpleForm>
+  </section>;
+}
+
 function SimpleForm({
   title,
   kicker,
@@ -1051,6 +1095,16 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
             </button>
             <button
               type="button"
+              data-mobile-action="host-update"
+              onClick={() => {
+                document.getElementById("host-update-open")?.click();
+                setMobileMenu(false);
+              }}
+            >
+              本体の更新
+            </button>
+            <button
+              type="button"
               data-mobile-action="logout"
               onClick={() => {
                 setMobileMenu(false);
@@ -1492,6 +1546,7 @@ export function Dashboard({ onLogout, afterSetup, platformTab, navigatePlatform,
                   </code>
                 </p>
               ))}
+              <CloudflareNetworkPanel toast={toast} />
             </>
           )}
         </Modal>
