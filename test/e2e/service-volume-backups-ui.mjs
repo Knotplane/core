@@ -79,6 +79,19 @@ const policy = {
   intervalMinutes: 60, retainCount: 3, nextAttemptAt: fixtureNow + 3_600_000, lastSkipReason: "service_running", lastRunAt: fixtureNow - 60_000, createdAt: fixtureNow - 120_000, updatedAt: fixtureNow - 60_000,
 };
 const configuredPolicy = { ...policy, id: "policy-configured", serviceId: configuredService.id, volumeName: "only-volume" };
+const pitrBaseline = {
+  id: "baseline-fixture", projectId: "project-volume", environmentId: "environment-source",
+  resourceId: "resource-postgres", status: "succeeded", createdAt: fixtureNow - 300_000,
+  completedAt: fixtureNow - 240_000, error: null,
+};
+const pitrRestore = {
+  id: "restore-fixture", baselineId: pitrBaseline.id, projectId: "project-volume",
+  sourceEnvironmentId: "environment-source", sourceResourceId: "resource-postgres",
+  targetEnvironmentId: "environment-target", targetResourceId: "resource-restored",
+  targetEnvironmentName: "restore", targetTime: fixtureNow - 180_000,
+  status: "completed", createdAt: fixtureNow - 170_000, completedAt: fixtureNow - 120_000,
+  error: null,
+};
 
 const json = (response, value, status = 200) => {
   response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
@@ -117,7 +130,9 @@ const server = createServer(async (request, response) => {
   if (url.pathname === "/api/v1/state") return json(response, state);
   if (url.pathname === "/api/v1/platform/groups/list") return json(response, { groups: [] });
   if (url.pathname === "/api/v1/platform/policies/list") return json(response, { policies: [] });
-  if (url.pathname === "/api/v1/platform/pitr/list") return json(response, { baselines: [], restores: [] });
+  if (url.pathname === "/api/v1/platform/pitr/list") {
+    return json(response, { baselines: [pitrBaseline], restores: [pitrRestore] });
+  }
   if (url.pathname === "/api/v1/service-volume-backups" && request.method === "GET") {
     const serviceId = url.searchParams.get("serviceId");
     if (serviceId === sourceService.id) return json(response, { items: [completedBackup], policies: [policy] });
@@ -181,6 +196,12 @@ try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   const page = await context.newPage();
   await page.goto(`http://127.0.0.1:${port}/platform/recovery`, { waitUntil: "networkidle" });
+  const pitrCard = page.locator(".platform-card", { hasText: "PITR" });
+  await pitrCard.waitFor({ state: "visible" });
+  await pitrCard.getByText(pitrBaseline.id, { exact: true }).waitFor({ state: "visible" });
+  await pitrCard.getByText("succeeded", { exact: true }).waitFor({ state: "visible" });
+  await pitrCard.getByText(pitrRestore.id, { exact: true }).waitFor({ state: "visible" });
+  await pitrCard.getByText("completed", { exact: true }).waitFor({ state: "visible" });
   const card = page.locator(".platform-card", { hasText: "Service Volume" });
   await card.waitFor({ state: "visible" });
   await card.getByText("前回スキップ: サービスが稼働中のためスキップ").waitFor({ state: "visible" });

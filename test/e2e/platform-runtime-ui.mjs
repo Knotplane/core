@@ -16,6 +16,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { submitPasskeySetup } from "./project-home-flow.mjs";
 
 const coreDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const helperDirectory = process.env.KNOTPLANE_E2E_HELPER_DIR;
@@ -140,14 +141,16 @@ const dataDirectory = await mkdtemp(
 );
 const port = await freePort();
 const sitesPort = await freePort();
-const origin = `http://127.0.0.1:${port}`;
-const password = `ui-${randomBytes(24).toString("base64url")}`;
+const origin = `http://localhost:${port}`;
 const control = spawn(process.execPath, ["src/control/main.ts"], {
   cwd: coreDirectory,
   env: {
     ...process.env,
     DATA_DIR: dataDirectory,
+    HOST: "127.0.0.1",
     PORT: String(port),
+    KNOTPLANE_WEBAUTHN_ORIGIN: origin,
+    KNOTPLANE_WEBAUTHN_RP_ID: "localhost",
     KNOTPLANE_SITES_PORT: String(sitesPort),
     KNOTPLANE_SITES_URL: `http://sites.localhost:${sitesPort}`,
   },
@@ -162,8 +165,14 @@ try {
   });
   const token = (await readFile(resolve(dataDirectory, "setup-token"), "utf8"))
     .trim();
-  const setup = await json(origin, "setup", { body: { token, password } });
-  const session = cookieValue(setup.response);
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const page = await context.newPage();
+  await page.goto(`${origin}/setup`, { waitUntil: "networkidle" });
+  await submitPasskeySetup(page, token);
+  const sessionCookie = (await context.cookies(origin)).find((cookie) => cookie.name === "kp_session");
+  assert.ok(sessionCookie, "passkey setup must create an owner session");
+  const session = sessionCookie.value;
   const project = (await json(origin, "projects", {
     cookie: session,
     body: { name: "Runtime UI" },
@@ -206,16 +215,6 @@ try {
     },
   });
 
-  browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 860 },
-  });
-  await context.addCookies([{
-    name: "kp_session",
-    value: session,
-    url: origin,
-  }]);
-  const page = await context.newPage();
   await page.goto(`${origin}/platform/runtime`, { waitUntil: "networkidle" });
   await page.locator("#platform-drawer").waitFor({ state: "visible" });
   await page.locator(".platform-group select").selectOption(group.id);
