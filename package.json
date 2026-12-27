@@ -18,6 +18,7 @@
     "typecheck": "npm run typecheck:server && npm run typecheck:web",
     "typecheck:server": "tsc --noEmit",
     "test:e2e:platform": "node test/e2e/platform.mjs",
+    "test:e2e:status-page": "node test/e2e/status-page.mjs",
     "test:e2e:mail-provider": "node test/e2e/mail-provider.mjs",
     "test:e2e:ethereal": "node test/e2e/ethereal.mjs"
   },
