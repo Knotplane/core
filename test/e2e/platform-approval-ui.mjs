@@ -9,13 +9,13 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { submitPasskeySetup } from "./project-home-flow.mjs";
 
 const coreDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const helperDirectory = process.env.KNOTPLANE_E2E_HELPER_DIR;
@@ -83,14 +83,6 @@ async function waitForSignal(label, signal, timeoutMs = 5_000) {
   }
 }
 
-function cookieValue(response) {
-  const match = response.headers.get("set-cookie")?.match(
-    /(?:^|,\s*)kp_session=([^;]+)/,
-  );
-  assert.ok(match?.[1], "owner authentication must return a session cookie");
-  return match[1];
-}
-
 async function json(origin, path, options = {}) {
   const response = await fetch(
     new URL(`/api/v1/${path.replace(/^\/+/, "")}`, origin),
@@ -151,14 +143,16 @@ const dataDirectory = await mkdtemp(
 );
 const port = await freePort();
 const sitesPort = await freePort();
-const origin = `http://127.0.0.1:${port}`;
-const password = `approval-ui-${randomBytes(24).toString("base64url")}`;
+const origin = `http://localhost:${port}`;
 const control = spawn(process.execPath, ["src/control/main.ts"], {
   cwd: coreDirectory,
   env: {
     ...process.env,
     DATA_DIR: dataDirectory,
+    HOST: "127.0.0.1",
     PORT: String(port),
+    KNOTPLANE_WEBAUTHN_ORIGIN: origin,
+    KNOTPLANE_WEBAUTHN_RP_ID: "localhost",
     KNOTPLANE_SITES_PORT: String(sitesPort),
     KNOTPLANE_SITES_URL: `http://sites.localhost:${sitesPort}`,
   },
@@ -175,8 +169,14 @@ try {
   });
   const token = (await readFile(resolve(dataDirectory, "setup-token"), "utf8"))
     .trim();
-  const setup = await json(origin, "setup", { body: { token, password } });
-  const session = cookieValue(setup.response);
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const page = await context.newPage();
+  await page.goto(`${origin}/setup`, { waitUntil: "networkidle" });
+  await submitPasskeySetup(page, token);
+  const sessionCookie = (await context.cookies(origin)).find((cookie) => cookie.name === "kp_session");
+  assert.ok(sessionCookie, "passkey setup must create an owner session");
+  const session = sessionCookie.value;
   const project = (await json(origin, "projects", {
     cookie: session,
     body: { name: "Platform approval UI" },
@@ -203,15 +203,6 @@ try {
       quotaBytes: 1024,
     },
   )).body;
-
-  browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
-  await context.addCookies([{
-    name: "kp_session",
-    value: session,
-    url: origin,
-  }]);
-  const page = await context.newPage();
 
   await page.goto(`${origin}/platform/events`, { waitUntil: "networkidle" });
   await page.locator("#platform-drawer").waitFor({ state: "visible" });

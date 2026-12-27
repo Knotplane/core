@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ButtonHTMLAttributes, FormEvent, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { api } from "./api";
 import {
   AiPanel,
@@ -8,8 +8,37 @@ import {
   MediaPanel,
   RoutesPanel,
 } from "./PlatformExtensions";
+import { ObservabilityPanel } from "./PlatformObservability";
+import { PlatformAutomation } from "./PlatformAutomation";
+import { PlatformTeam } from "./PlatformTeam";
+import { PlatformRuntime } from "./PlatformRuntime";
+import {
+  TrafficAnalytics,
+  type TrafficData,
+} from "./PlatformTraffic";
+import { ServiceVolumeBackups } from "./PlatformVolumeBackups";
+import { Button, Card, Empty, Field, Form, List, SelectOptions } from "./PlatformUi";
+import {
+  isPlatformApprovalRequired,
+  platformOperationList,
+  platformOperationOutput,
+  type PlatformAction,
+  type PlatformDomain,
+  type PlatformListDomain,
+  type PlatformOperationInput,
+  type PlatformOperationOutput,
+} from "./platform-operations";
+import {
+  type PlatformDone,
+  type PlatformInput,
+  type PlatformInvoke,
+  type PlatformItem,
+  type PlatformItems,
+  type PlatformResponse,
+  type PlatformState,
+  platformState,
+} from "./platform-types";
 
-type RecordValue = Record<string, any>;
 type Props = {
   projectId: string | null;
   environmentId: string | null;
@@ -24,42 +53,19 @@ type Group = {
   expiresAt?: number | null;
   pinned?: boolean;
 };
-type Dialog = { kind: string; value?: RecordValue } | null;
+type Dialog = { kind: string; value?: PlatformResponse } | null;
 type Approval = {
-  domain: string;
+  domain: PlatformDomain;
   action: string;
-  body: RecordValue;
-  approval: RecordValue;
+  body: PlatformInput;
+  approval: { id: string; specHash: string; expiresAt: number };
   scope: string;
-  resolve: (result: RecordValue) => void;
+  resolve: (result: unknown) => void;
   reject: (reason: unknown) => void;
 } | null;
-type TrafficBucket = {
-  minute: number;
-  requests: number;
-  status2xx: number;
-  status3xx: number;
-  status4xx: number;
-  status5xx: number;
-  responses403: number;
-  responses429: number;
-  bytes: number;
-  durationMs: number;
-};
-type TrafficEvent = {
-  minute: number;
-  kind: "request_spike" | "many_403" | "many_429" | "many_5xx";
-  count: number;
-};
-type TrafficData = {
-  serviceId: string;
-  from: number;
-  until: number;
-  lastCollectedAt: number | null;
-  state: "waiting" | "ok" | "partial" | "unavailable";
-  buckets: TrafficBucket[];
-  events: TrafficEvent[];
-};
+
+const array = <T,>(value: readonly T[] | null | undefined): T[] =>
+  value ? [...value] : [];
 
 class ApprovalCancelled extends Error {
   constructor() {
@@ -87,9 +93,6 @@ const tabs = [
   ["scale", "公開"],
 ] as const;
 const names = new Set<string>(tabs.map(([id]) => id));
-const array = <T,>(
-  value: unknown,
-): T[] => (Array.isArray(value) ? (value as T[]) : []);
 export const platformScope = (
   projectId: string | null,
   environmentId: string | null,
@@ -102,6 +105,19 @@ const json = (value: FormDataEntryValue | null, label: string) => {
   } catch {
     throw new Error(`${label} はJSON形式で入力してください`);
   }
+};
+const formText = (form: FormData, name: string) => {
+  const value = form.get(name);
+  if (typeof value !== "string" || !value) throw new Error(`${name} を入力してください`);
+  return value;
+};
+const itemId = (item: PlatformItem, label: string) => {
+  if (!item.id) throw new Error(`${label} の識別子がありません`);
+  return item.id;
+};
+const requiredText = (value: string | undefined, label: string) => {
+  if (!value) throw new Error(`${label} がありません`);
+  return value;
 };
 const encoded = (value: FormDataEntryValue | null) =>
   btoa(unescape(encodeURIComponent(String(value ?? ""))))
@@ -116,128 +132,24 @@ const when = (value?: number | null) =>
     })
     : "期限なし";
 const namePattern = "[a-z][a-z0-9-]{0,62}";
-
-function Card(
-  { title, hint, children, className = "" }: {
-    title: string;
-    hint: string;
-    children: ReactNode;
-    className?: string;
-  },
-) {
-  return (
-    <section className={`platform-card ${className}`.trim()}>
-      <h3>{title}</h3>
-      <p>{hint}</p>
-      {children}
-    </section>
-  );
-}
-function Empty({ children }: { children: ReactNode }) {
-  return <p className="platform-empty">{children}</p>;
-}
-function Button(
-  { children, ...props }: ButtonHTMLAttributes<HTMLButtonElement>,
-) {
-  return (
-    <button type="button" className="quiet" {...props}>
-      {children}
-    </button>
-  );
-}
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <label>
-      {label}
-      {children}
-    </label>
-  );
-}
-
-function SelectOptions({ items }: { items: RecordValue[] }) {
-  return (
-    <>
-      {items.map((item) => (
-        <option key={item.id} value={item.id}>
-          {item.name ?? item.id}
-        </option>
-      ))}
-    </>
-  );
-}
-
-function List({
-  items,
-  kind,
-  sitesUrl,
-  onResource,
-  onSnapshot,
-}: {
-  items: RecordValue[];
-  kind: string;
-  sitesUrl?: string;
-  onResource?: (item: RecordValue, kind: string) => void;
-  onSnapshot?: (item: RecordValue) => void;
-}) {
-  if (!items.length) return <Empty>まだありません。</Empty>;
-  return (
-    <ul className="platform-list">
-      {items.map((item) => {
-        const published = kind === "sites" && sitesUrl && item.urlPath
-          ? new URL(item.urlPath, sitesUrl).toString()
-          : null;
-        return (
-          <li key={item.id ?? item.name}>
-            <div>
-              <strong>{item.name ?? item.id}</strong>
-              <small>{item.status ?? item.id}</small>
-            </div>
-            <div>
-              {published
-                ? (
-                  <a target="_blank" rel="noreferrer" href={published}>
-                    公開URL
-                  </a>
-                )
-                : null}
-              {kind === "snapshots"
-                ? (
-                  <Button onClick={() => onSnapshot?.(item)}>
-                    別Groupへ復元
-                  </Button>
-                )
-                : ["databases", "documents", "buckets", "sites", "queues"]
-                    .includes(kind)
-                ? (
-                  <Button onClick={() => onResource?.(item, kind)}>
-                    {kind === "queues" ? "選択" : "追加"}
-                  </Button>
-                )
-                : null}
-            </div>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
+const formatBytes = (value: number) => {
+  if (!Number.isFinite(value) || value <= 0) return "0 B";
+  if (value < 1024) return `${Math.round(value)} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+};
 
 function S3Storage({
   items,
   invoke,
   done,
 }: {
-  items: RecordValue[];
-  invoke: (
-    domain: string,
-    action: string,
-    body?: RecordValue,
-    includeGroup?: boolean,
-  ) => Promise<RecordValue | null>;
-  done: (message?: string) => Promise<void>;
+  items: PlatformItem[];
+  invoke: PlatformInvoke;
+  done: PlatformDone;
 }) {
   const [storeId, setStoreId] = useState("");
-  const [objects, setObjects] = useState<RecordValue[]>([]);
+  const [objects, setObjects] = useState<PlatformItem[]>([]);
   const [error, setError] = useState("");
   const selected = items.find((item) => String(item.id) === storeId) ??
     items[0] ?? null;
@@ -256,7 +168,7 @@ function S3Storage({
   };
   const listObjects = async (id: string) => {
     const result = await invoke("s3", "listObjects", { storeId: id });
-    setObjects(array<RecordValue>(result?.objects));
+    setObjects(array<PlatformItem>(result?.objects));
   };
   useEffect(() => {
     if (!selected) {
@@ -305,7 +217,7 @@ function S3Storage({
                 }
                 if (!key) throw new Error("Object keyを入力してください");
                 const signed = await invoke("s3", "presign", {
-                  storeId: selected.id,
+                  storeId: itemId(selected, "Object Store"),
                   operation: "put",
                   key,
                 });
@@ -353,9 +265,9 @@ function S3Storage({
                         onClick={() =>
                           void request(async () => {
                             const signed = await invoke("s3", "presign", {
-                              storeId: selected.id,
+                              storeId: itemId(selected, "Object Store"),
                               operation: "get",
-                              key: object.key,
+                              key: itemId({ ...object, id: object.key }, "Object"),
                             });
                             const url = String(
                               signed?.url ?? signed?.urlPath ?? "",
@@ -374,9 +286,9 @@ function S3Storage({
                         onClick={() =>
                           void request(async () => {
                             const signed = await invoke("s3", "presign", {
-                              storeId: selected.id,
+                              storeId: itemId(selected, "Object Store"),
                               operation: "delete",
-                              key: object.key,
+                              key: itemId({ ...object, id: object.key }, "Object"),
                             });
                             const url = String(
                               signed?.url ?? signed?.urlPath ?? "",
@@ -427,18 +339,18 @@ function S3Storage({
             );
           }
           await invoke("s3", "create", {
-            name: form.get("name"),
+            name: formText(form, "name"),
             quotaBytes: Number(form.get("quotaMb")) * 1024 * 1024,
             versioning: form.get("versioning") === "on",
             ...(endpoint
               ? {
                 provider: {
                   endpoint,
-                  bucket: form.get("bucket"),
-                  prefix: form.get("prefix"),
-                  region: form.get("region") || "us-east-1",
-                  accessKeyId: form.get("accessKeyId"),
-                  secretAccessKey: form.get("secretAccessKey"),
+                  bucket: formText(form, "bucket"),
+                  prefix: String(form.get("prefix") ?? ""),
+                  region: String(form.get("region") || "us-east-1"),
+                  accessKeyId: formText(form, "accessKeyId"),
+                  secretAccessKey: formText(form, "secretAccessKey"),
                 },
               }
               : {}),
@@ -502,49 +414,8 @@ function S3Storage({
   );
 }
 
-function Form({
-  children,
-  submit,
-  label = "作成",
-}: {
-  children: ReactNode;
-  submit: (form: FormData) => Promise<void>;
-  label?: string;
-}) {
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    setBusy(true);
-    setError("");
-    try {
-      await submit(new FormData(form));
-      form.reset();
-    } catch (reason) {
-      if (approvalCancelled(reason)) return;
-      setError(reason instanceof Error ? reason.message : "処理に失敗しました");
-    } finally {
-      form.querySelectorAll<HTMLInputElement>('input[type="password"]')
-        .forEach((input) => {
-          input.value = "";
-        });
-      setBusy(false);
-    }
-  };
-  return (
-    <form className="platform-form" onSubmit={onSubmit}>
-      {children}
-      <button className="button primary" disabled={busy}>
-        {busy ? "処理中…" : label}
-      </button>
-      <output aria-live="polite">{error}</output>
-    </form>
-  );
-}
-
 function Modal(
-  { children, close }: { children: ReactNode; close: () => void },
+  { title, children, close }: { title: string; children: ReactNode; close: () => void },
 ) {
   return (
     <div
@@ -555,7 +426,7 @@ function Modal(
         if (event.currentTarget === event.target) close();
       }}
     >
-      <section className="platform-modal" role="dialog" aria-modal="true">
+      <section className="platform-modal" role="dialog" aria-modal="true" aria-label={title}>
         {children}
       </section>
     </div>
@@ -565,17 +436,17 @@ function Modal(
 export function Platform(
   { projectId, environmentId, tab, onTab, onRefresh, toast }: Props,
 ) {
-  const [state, setState] = useState<RecordValue | null>(null);
+  const [state, setState] = useState<PlatformState | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupId, setGroupId] = useState<string | null>(null);
-  const [items, setItems] = useState<Record<string, RecordValue[]>>({});
+  const [items, setItems] = useState<PlatformItems>({});
   const [modal, setModal] = useState<Dialog>(null);
   const [approval, setApproval] = useState<Approval>(null);
   const [approving, setApproving] = useState(false);
-  const [team, setTeam] = useState<RecordValue | null>(null);
+  const [team, setTeam] = useState<PlatformResponse | null>(null);
   const [teamError, setTeamError] = useState("");
   const [observability, setObservability] = useState<
-    { metrics: string; events: RecordValue[] } | null
+    { metrics: string; events: PlatformItem[] } | null
   >(null);
   const [observabilityError, setObservabilityError] = useState("");
   const [trafficServiceId, setTrafficServiceId] = useState("");
@@ -583,7 +454,7 @@ export function Platform(
   const [traffic, setTraffic] = useState<TrafficData | null>(null);
   const [trafficError, setTrafficError] = useState("");
   const [trafficLoading, setTrafficLoading] = useState(false);
-  const [leases, setLeases] = useState<RecordValue[]>([]);
+  const [leases, setLeases] = useState<PlatformItem[]>([]);
   const [queueId, setQueueId] = useState<string | null>(null);
   const [reloadGeneration, setReloadGeneration] = useState(0);
   const activeTab = tab && names.has(tab) ? tab : "overview";
@@ -592,23 +463,23 @@ export function Platform(
   const latestEnvironmentScope = useRef(environmentScope);
   const latestScope = useRef(scope);
   const itemsScope = useRef(scope);
-  const listRequests = useRef(new Map<string, Promise<RecordValue[]>>());
+  const listRequests = useRef(new Map<string, Promise<PlatformItem[]>>());
   const pendingApproval = useRef<Approval>(null);
   const trafficRequest = useRef(0);
   latestEnvironmentScope.current = environmentScope;
   latestScope.current = scope;
   const environment = useMemo(
     () =>
-      array<RecordValue>(state?.environments).find(
+      array<PlatformItem>(state?.environments).find(
         (item) => item.id === environmentId && item.projectId === projectId,
       ) ?? null,
     [state, environmentId, projectId],
   );
   const grouped = Boolean(environment && groupId && groupId !== environment.id);
   const trafficServices = useMemo(
-    () => array<RecordValue>(state?.services).filter((service) =>
-      service.projectId === projectId && service.environmentId === environmentId &&
-      service.kind === "web" && array<unknown>(service.domains).length > 0
+    () => array<PlatformItem>(state?.services).filter((service) =>
+      service.environmentId === environmentId &&
+      service.kind === "web" && array<string>(service.domains).length > 0
     ),
     [environmentId, projectId, state],
   );
@@ -616,30 +487,33 @@ export function Platform(
   const refresh = useCallback(async () => {
     if (!projectId || !environmentId) return;
     const requestedEnvironmentScope = `${projectId}:${environmentId}`;
-    const next = await api<RecordValue>("/state");
+    const next = platformState(await api<unknown>("/state"));
     if (latestEnvironmentScope.current !== requestedEnvironmentScope) {
       return false;
     }
-    const current = array<RecordValue>(next.environments).find(
+    const current = array<PlatformItem>(next.environments).find(
       (item) => item.id === environmentId && item.projectId === projectId,
     );
     if (!current) throw new Error("選択した環境が見つかりません");
-    const result = await api<RecordValue>("/platform/groups/list", {
+    const result = await api<PlatformResponse>("/platform/groups/list", {
       method: "POST",
       body: { environmentId: current.id },
     });
     if (latestEnvironmentScope.current !== requestedEnvironmentScope) {
       return false;
     }
-    const nextGroups = [
+    if (!current.id) throw new Error("選択した環境の識別子がありません");
+    const nextGroups: Group[] = [
       { id: current.id, name: "環境共通", pinned: true },
-      ...array<Group>(result.groups),
+      ...array<Group>(result.groups?.filter((group): group is Group =>
+        typeof group.id === "string" && typeof group.name === "string",
+      )),
     ];
     setState(next);
     setGroups(nextGroups);
     setGroupId((
       old,
-    ) => (nextGroups.some((group) => group.id === old) ? old : current.id));
+    ) => (nextGroups.some((group) => group.id === old) ? old : current.id ?? null));
     return true;
   }, [environmentId, projectId]);
 
@@ -649,7 +523,7 @@ export function Platform(
   useEffect(() => {
     if (activeTab !== "team" || !tab) return;
     let active = true;
-    void api<RecordValue>("/team")
+    void api<PlatformResponse>("/team")
       .then((result) => {
         if (active) {
           setTeam(result);
@@ -674,13 +548,13 @@ export function Platform(
     let active = true;
     void Promise.all([
       api<string>("/observability/metrics"),
-      api<RecordValue>("/observability/audit?limit=30"),
+      api<PlatformResponse>("/observability/audit?limit=30"),
     ])
       .then(([metrics, audit]) => {
         if (active) {
           setObservability({
             metrics,
-            events: array<RecordValue>(audit.events),
+            events: array<PlatformItem>(audit.events),
           });
           setObservabilityError("");
         }
@@ -752,8 +626,8 @@ export function Platform(
   }, [scope]);
 
   const base = useCallback(
-    (includeGroup = true) => {
-      if (!environment) throw new Error("Canvasで環境を選択してください");
+    (includeGroup = true): PlatformInput => {
+      if (!environment?.id) throw new Error("Canvasで環境を選択してください");
       return {
         environmentId: environment.id,
         ...(includeGroup && groupId && groupId !== environment.id
@@ -764,45 +638,51 @@ export function Platform(
     [environment, groupId],
   );
   const invoke = useCallback(
-    async (
-      domain: string,
-      action = "list",
-      input: RecordValue = {},
+    async <Domain extends PlatformDomain, Action extends PlatformAction<Domain>>(
+      domain: Domain,
+      action: Action,
+      input: PlatformOperationInput<Domain, Action>,
       includeGroup = true,
-    ) => {
+    ): Promise<PlatformOperationOutput<Domain, Action>> => {
       const requestedScope = scope;
-      const body = { ...base(includeGroup), ...input };
-      const result = await api<RecordValue>(`/platform/${domain}/${action}`, {
+      const body = Object.assign({}, base(includeGroup), input);
+      const result = await api<unknown>(`/platform/${domain}/${action}`, {
         method: "POST",
         body,
       });
-      if (result.approvalRequired) {
+      if (isPlatformApprovalRequired(result)) {
         if (latestScope.current !== requestedScope) {
           throw new ApprovalCancelled();
         }
         if (pendingApproval.current) {
           throw new Error("別の承認を処理しています");
         }
-        return await new Promise<RecordValue>((resolve, reject) => {
+        return await new Promise<PlatformOperationOutput<Domain, Action>>((resolve, reject) => {
           const pending = {
             domain,
             action,
             body,
             approval: result.approval,
             scope: requestedScope,
-            resolve,
+            resolve: (approvedResult: unknown) => {
+              try {
+                resolve(platformOperationOutput(domain, action, approvedResult));
+              } catch (reason) {
+                reject(reason);
+              }
+            },
             reject,
           };
           pendingApproval.current = pending;
           setApproval(pending);
         });
       }
-      return result;
+      return platformOperationOutput(domain, action, result);
     },
     [base, scope],
   );
   const load = useCallback(
-    async (domain: string) => {
+    async (domain: PlatformListDomain) => {
       const requestedScope = scope;
       if (
         itemsScope.current === requestedScope && items[domain] !== undefined
@@ -810,26 +690,13 @@ export function Platform(
       const requestKey = `${requestedScope}:${domain}`;
       const existing = listRequests.current.get(requestKey);
       if (existing) return existing;
-      let request: Promise<RecordValue[]>;
-      // The compact usage/list response is kept for older clients. The
-      // operations panel opts into the redacted detailed report so an owner
-      // can see what is measured without ever receiving source, inputs, or
-      // runtime output.
-      const input = domain === "usage" ? { detail: true, limit: 20 } : {};
-      request = invoke(domain, "list", input).then((result) => {
-        const values = ["grants", "pitr", "usage"].includes(domain)
-          ? result ? [result] : []
-          : domain === "s3"
-          ? array<RecordValue>(result?.stores)
-          : ["access", "rate-limits", "http-cache"].includes(domain)
-          ? array<RecordValue>(result?.policies)
-          : domain === "ai-gateway"
-          ? array<RecordValue>(result?.bindings)
-          : domain === "vectors"
-          ? array<RecordValue>(result?.indexes)
-          : ["streams", "pipelines"].includes(domain)
-          ? array<RecordValue>(result?.[domain])
-          : array<RecordValue>(result?.[domain] ?? result);
+      let request: Promise<PlatformItem[]>;
+      request = domain === "usage"
+        ? invoke("usage", "list", { detail: true, limit: 20 })
+          .then((result) => platformOperationList("usage", result))
+        : invoke(domain, "list", {})
+          .then((result) => platformOperationList(domain, result));
+      request = request.then((values) => {
         if (
           latestScope.current === requestedScope &&
           listRequests.current.get(requestKey) === request
@@ -864,16 +731,16 @@ export function Platform(
     },
     [onRefresh, refresh, scope, toast],
   );
-  const resourceList = array<RecordValue>(state?.resources).filter(
+  const resourceList = array<PlatformItem>(state?.resources).filter(
     (item) => item.environmentId === environment?.id,
   );
-  const services = array<RecordValue>(state?.services).filter(
+  const services = array<PlatformItem>(state?.services).filter(
     (item) => item.environmentId === environment?.id,
   );
 
   useEffect(() => {
     if (!tab || !environment) return;
-    const domains: Record<string, string[]> = {
+    const domains: Partial<Record<typeof activeTab, PlatformListDomain[]>> = {
       overview: grouped ? ["snapshots", "grants", "plugins"] : [],
       data: grouped ? ["databases", "documents", "buckets", "sites", "s3"] : [],
       routes: grouped ? ["access", "rate-limits", "http-cache"] : [],
@@ -892,7 +759,7 @@ export function Platform(
       runtime: grouped
         ? ["workers", "sessions", "usage", "bindings", "documents", "app-tools"]
         : [],
-      recovery: ["policies", "pitr", ...(grouped ? ["snapshots"] : [])],
+      recovery: grouped ? ["policies", "pitr", "snapshots"] : ["policies", "pitr"],
       scale: ["scale"],
     };
     for (const domain of domains[activeTab] ?? []) {
@@ -1005,7 +872,7 @@ export function Platform(
             {(items.grants?.[0]?.capabilities ?? items.grants ?? []).length
               ? (
                 <ul className="platform-list">
-                  {array<RecordValue>(
+                  {array<PlatformItem>(
                     items.grants?.[0]?.capabilities ?? items.grants,
                   ).map((item) => (
                     <li key={item.id}>
@@ -1018,7 +885,7 @@ export function Platform(
                       </div>
                       <Button
                         onClick={async () => {
-                          await invoke("grants", "revoke", { id: item.id });
+                          await invoke("grants", "revoke", { id: itemId(item, "Capability") });
                           await done("Capabilityを無効化しました");
                         }}
                       >
@@ -1033,8 +900,8 @@ export function Platform(
               label="発行"
               submit={async (form) => {
                 const result = await invoke("grants", "issue", {
-                  audience: form.get("audience"),
-                  operations: [form.get("operation")],
+                  audience: formText(form, "audience"),
+                  operations: [formText(form, "operation")],
                   expiresAt: Date.now() + Number(form.get("hours")) * 3_600_000,
                 });
                 if (result?.token) setModal({ kind: "token", value: result });
@@ -1076,12 +943,12 @@ export function Platform(
       )
       : (
         <div className="platform-grid">
-          {[
+          {([
             ["databases", "Database", "SQLは型付きの行操作だけで管理します。"],
             ["documents", "Document", "key / JSONの安全な読み書き。"],
             ["buckets", "Bucket", "値をkey単位で扱います。"],
             ["sites", "Static Site", "HTMLを公開して専用URLを開けます。"],
-          ].map(([domain, title, hint]) => (
+          ] as const).map(([domain, title, hint]) => (
             <Card key={domain} title={title} hint={hint}>
               <List
                 items={items[domain] ?? []}
@@ -1092,7 +959,7 @@ export function Platform(
               />
               <Form
                 submit={async (form) => {
-                  await invoke(domain, "create", { name: form.get("name") });
+                  await invoke(domain, "create", { name: formText(form, "name") });
                   await done();
                 }}
               >
@@ -1160,14 +1027,14 @@ export function Platform(
       : <AiPanel items={items} invoke={invoke} done={done} />;
   } else if (activeTab === "team") {
     content = (
-      <Team
+      <PlatformTeam
         team={team}
         error={teamError}
-        projects={array<RecordValue>(state?.projects)}
-        environments={array<RecordValue>(state?.environments)}
+        projects={array<PlatformItem>(state?.projects)}
+        environments={array<PlatformItem>(state?.environments)}
         currentEnvironment={environment}
         invite={(body) =>
-          api<RecordValue>("/team/invitations", { method: "POST", body })}
+          api<PlatformItem>("/team/invitations", { method: "POST", body })}
         revoke={(id) => api(`/team/invitations/${id}`, { method: "DELETE" })}
         revokeMember={(member) =>
           api(`/team/members/${member.id}`, {
@@ -1185,11 +1052,11 @@ export function Platform(
   } else if (activeTab === "observability") {
     content = (
       <div className="platform-grid platform-observability">
-        <Observability
+        <ObservabilityPanel
           data={observability}
           error={observabilityError}
           exportMetrics={async () => {
-            const result = await api<RecordValue>(
+            const result = await api<PlatformItem>(
               "/observability/metrics/export",
               { method: "POST", body: {} },
             );
@@ -1213,7 +1080,7 @@ export function Platform(
     );
   } else if (activeTab === "automation") {
     content = (
-      <Automation
+      <PlatformAutomation
         items={items}
         queueId={queueId}
         leases={leases}
@@ -1228,15 +1095,20 @@ export function Platform(
       ? (
         needGroup("Worker、Session、Custom Binding")
       )
-      : <Runtime items={items} modal={setModal} invoke={invoke} done={done} />;
+      : <PlatformRuntime
+        items={items}
+        openModal={(kind, value) => setModal({ kind, value })}
+        invoke={invoke}
+        done={done}
+      />;
   } else if (activeTab === "recovery") {
     content = (
       <Recovery
         items={items}
         resources={resourceList}
         services={services}
-        allServices={array<RecordValue>(state?.services)}
-        environments={array<RecordValue>(state?.environments)}
+        allServices={array<PlatformItem>(state?.services)}
+        environments={array<PlatformItem>(state?.environments)}
         environment={environment}
         grouped={grouped}
         modal={setModal}
@@ -1248,13 +1120,13 @@ export function Platform(
 
   const submitModal = async (kind: string, form: FormData) => {
     const value = modal?.value ?? {};
-    let result: RecordValue | null = null;
+    let result: PlatformItem | null = null;
     if (kind === "group") {
       result = await invoke(
         "groups",
         "create",
         {
-          name: form.get("name"),
+          name: formText(form, "name"),
           expiresAt: form.get("ttl") === "never"
             ? null
             : Date.now() + Number(form.get("ttl")),
@@ -1265,84 +1137,89 @@ export function Platform(
     }
     if (kind === "resource-sites") {
       result = await invoke("sites", "publish", {
-        resourceId: value.id,
+        resourceId: itemId(value, "Static Site"),
         expectedRevision: Number(value.revision ?? 1),
         files: { "index.html": encoded(form.get("html")) },
       });
     }
     if (kind === "resource-databases") {
       result = await invoke("databases", "insert", {
-        resourceId: value.id,
-        id: form.get("id"),
-        kind: form.get("recordKind"),
+        resourceId: itemId(value, "Database"),
+        id: formText(form, "id"),
+        kind: formText(form, "recordKind"),
         value: json(form.get("value"), "値"),
         expectedRevision: 0,
       });
     }
     if (kind === "resource-buckets") {
       result = await invoke("buckets", "put", {
-        resourceId: value.id,
-        key: form.get("key"),
+        resourceId: itemId(value, "Bucket"),
+        key: formText(form, "key"),
         base64: encoded(form.get("content")),
-        contentType: form.get("contentType"),
+        contentType: formText(form, "contentType"),
         expectedRevision: 0,
       });
     }
     if (kind === "resource-documents") {
       result = await invoke("documents", "put", {
-        resourceId: value.id,
-        key: form.get("key"),
+        resourceId: itemId(value, "Document"),
+        key: formText(form, "key"),
         value: json(form.get("value"), "値"),
         expectedRevision: 0,
       });
     }
     if (kind === "snapshot-restore") {
       result = await invoke("snapshots", "restore", {
-        snapshotId: value.id,
-        targetGroupId: form.get("targetGroupId"),
+        snapshotId: itemId(value, "Snapshot"),
+        targetGroupId: formText(form, "targetGroupId"),
       });
     }
     if (kind === "scale") {
       result = await invoke("scale", "configure", {
-        serviceId: value.id,
+        serviceId: itemId(value, "Service"),
         replicas: Number(form.get("replicas")),
         minReplicas: Number(form.get("minReplicas")),
         maxReplicas: Number(form.get("maxReplicas")),
         idleMs: Number(form.get("idle")) * 1000,
         wakeTimeoutMs: Number(form.get("wakeTimeout")) * 1000,
         wakeConcurrency: Number(form.get("wakeConcurrency")),
+        ...(form.get("autoscale") === "on" ? { autoscale: {
+          ...(String(form.get("targetCpu")) ? { targetCpuPercent: Number(form.get("targetCpu")) } : {}),
+          ...(String(form.get("targetConcurrency")) ? { targetConcurrency: Number(form.get("targetConcurrency")) } : {}),
+          cooldownMs: Number(form.get("cooldown")) * 1000,
+        } } : {}),
       });
     }
     if (kind === "session-preview") {
       result = await invoke("sessions", "preview", {
-        sessionId: value.id,
-        html: form.get("html"),
+        sessionId: itemId(value, "Session"),
+        html: formText(form, "html"),
       });
     }
     if (kind === "session-dynamic") {
       result = await invoke("sessions", "publishDynamic", {
-        sessionId: value.id,
+        sessionId: itemId(value, "Session"),
         timeoutMs: Number(form.get("timeoutMs")),
         maxConcurrent: Number(form.get("maxConcurrent")),
       });
     }
     if (kind === "session-file") {
       result = await invoke("sessions", "files", {
-        sessionId: value.id,
+        sessionId: itemId(value, "Session"),
         fileAction: "write",
-        path: form.get("path"),
-        content: form.get("content"),
+        path: formText(form, "path"),
+        content: formText(form, "content"),
         expectedRevision: 0,
       });
     }
     if (kind === "session-sandbox") {
       result = await invoke("sessions", "sandbox", {
-        sessionId: value.id,
-        command: {
+        sessionId: itemId(value, "Session"),
+        command: ({
           test: ["npm", "run", "test"],
           build: ["npm", "run", "build"],
           "node-test": ["node", "--test", "test.mjs"],
-        }[String(form.get("command"))],
+        }[String(form.get("command"))] ?? (() => { throw new Error("実行コマンドを選択してください"); })()),
         artifacts: String(form.get("artifact") ?? "").trim()
           ? [String(form.get("artifact"))]
           : [],
@@ -1356,14 +1233,14 @@ export function Platform(
     }
     if (kind === "pitr-baseline") {
       result = await invoke("pitr", "create-baseline", {
-        resourceId: form.get("resourceId"),
+        resourceId: formText(form, "resourceId"),
       });
     }
     if (kind === "pitr-restore") {
       result = await invoke("pitr", "restore", {
-        baselineId: form.get("baselineId"),
+        baselineId: formText(form, "baselineId"),
         targetTime: new Date(String(form.get("targetTime"))).toISOString(),
-        environmentName: form.get("environmentName"),
+        environmentName: formText(form, "environmentName"),
       });
     }
     if (result?.urlPath && state?.sitesUrl) {
@@ -1417,6 +1294,7 @@ export function Platform(
       {approval
         ? (
           <Modal
+            title="変更を確認"
             close={() => {
               if (approving) return;
               const pending = pendingApproval.current;
@@ -1426,7 +1304,6 @@ export function Platform(
               pending?.reject(new ApprovalCancelled());
             }}
           >
-            <h2>変更を確認</h2>
             <p>
               この操作を{when(
                 approval.approval.expiresAt,
@@ -1460,7 +1337,7 @@ export function Platform(
                   }
                   setApproving(true);
                   try {
-                    const result = await api<RecordValue>(
+                    const result = await api<PlatformItem>(
                       `/platform/${pending.domain}/${pending.action}`,
                       {
                         method: "POST",
@@ -1545,811 +1422,6 @@ function DrawerHeader({
   );
 }
 
-function Automation(
-  { items, queueId, setQueueId, leases, setLeases, invoke, done }: RecordValue,
-) {
-  const queues = items.queues ?? [];
-  return (
-    <div className="platform-grid">
-      <Card title="Queue" hint="送信、受信、確認まで試せます。">
-        <List
-          items={queues}
-          kind="queues"
-          onResource={(item) => setQueueId(item.id)}
-        />{" "}
-        <Form
-          submit={async (form) => {
-            await invoke("queues", "create", { name: form.get("name") });
-            await done();
-          }}
-        >
-          <Field label="名前">
-            <input
-              name="name"
-              required
-              pattern={namePattern}
-              placeholder="jobs"
-            />
-          </Field>
-        </Form>
-        {queueId
-          ? (
-            <>
-              <Form
-                label="送信"
-                submit={async (form) => {
-                  await invoke("queues", "send", {
-                    queueId,
-                    body: json(form.get("body"), "本文"),
-                    idempotencyKey: crypto.randomUUID(),
-                  });
-                  await done();
-                }}
-              >
-                <Field label="本文">
-                  <textarea name="body" defaultValue={'{"type":"example"}'} />
-                </Field>
-              </Form>
-              <Form
-                label="1件受信"
-                submit={async () => {
-                  const found = array<RecordValue>(
-                    await invoke("queues", "receive", { queueId, limit: 1 }),
-                  );
-                  setLeases((
-                    old: RecordValue[],
-                  ) => [
-                    ...old,
-                    ...found.map((item) => ({ ...item, queueId })),
-                  ]);
-                }}
-              >
-                <span />
-              </Form>
-              {leases.map((lease: RecordValue) => (
-                <div className="platform-list" key={lease.id}>
-                  <li>
-                    <div>
-                      <strong>{String(lease.id).slice(0, 8)}</strong>
-                      <small>{JSON.stringify(lease.body)}</small>
-                    </div>
-                    <div>
-                      <Button
-                        onClick={async () => {
-                          await invoke("queues", "ack", {
-                            queueId: lease.queueId,
-                            messageId: lease.id,
-                            leaseToken: lease.leaseToken,
-                          });
-                          await done("確認しました");
-                        }}
-                      >
-                        確認
-                      </Button>
-                      <Button
-                        onClick={async () => {
-                          await invoke("queues", "nack", {
-                            queueId: lease.queueId,
-                            messageId: lease.id,
-                            leaseToken: lease.leaseToken,
-                          });
-                          await done("Queueへ戻しました");
-                        }}
-                      >
-                        戻す
-                      </Button>
-                    </div>
-                  </li>
-                </div>
-              ))}
-            </>
-          )
-          : <Empty>Queueを選択すると送受信できます。</Empty>}
-      </Card>
-      <Card
-        title="Cron"
-        hint="曜日・月・タイムゾーンを含む5項目の式でQueueに送信します。"
-      >
-        <List items={items.cron ?? []} kind="cron" />
-        <Form
-          submit={async (form) => {
-            await invoke("cron", "create", {
-              name: form.get("name"),
-              queueId: form.get("queueId"),
-              expression: form.get("expression"),
-              timezone: form.get("timezone"),
-              body: json(form.get("body"), "本文"),
-            });
-            await done();
-          }}
-        >
-          <Field label="名前">
-            <input name="name" required placeholder="cleanup" />
-          </Field>
-          <Field label="Queue">
-            <select name="queueId">
-              <SelectOptions items={queues} />
-            </select>
-          </Field>
-          <Field label="cron式">
-            <input name="expression" defaultValue="*/5 * * * *" required />
-          </Field>
-          <Field label="タイムゾーン">
-            <select name="timezone">
-              <option>UTC</option>
-              <option>Asia/Tokyo</option>
-              <option>America/Los_Angeles</option>
-            </select>
-          </Field>
-          <Field label="本文">
-            <textarea name="body" defaultValue="{}" />
-          </Field>
-        </Form>
-      </Card>
-      <Card title="Mail" hint="Mailboxの送信状態を確認します。">
-        <List items={items.mail ?? []} kind="mail" />
-        <Form
-          label="Mailboxを作成"
-          submit={async (form) => {
-            await invoke("mail", "create", {
-              name: form.get("name"),
-              allowedFrom: [form.get("allowedFrom")],
-              inboundToken: form.get("inboundToken"),
-            });
-            await done();
-          }}
-        >
-          <Field label="名前">
-            <input name="name" required placeholder="notifications" />
-          </Field>
-          <Field label="送信元">
-            <input
-              name="allowedFrom"
-              type="email"
-              required
-              placeholder="noreply@example.com"
-            />
-          </Field>
-          <Field label="受信トークン">
-            <input
-              name="inboundToken"
-              type="password"
-              autoComplete="off"
-              required
-            />
-          </Field>
-        </Form>
-      </Card>
-      <Card
-        title="Actor / Workflow"
-        hint="状態を持つ処理、開始・待機・再開可能な処理です。"
-      >
-        <List items={items.actors ?? []} kind="actors" />
-        <Form
-          label="Actorを呼ぶ"
-          submit={async (form) => {
-            await invoke("actors", "call", {
-              name: form.get("name"),
-              key: form.get("key"),
-              state: json(form.get("state"), "State"),
-            });
-            await done();
-          }}
-        >
-          <Field label="名前">
-            <input name="name" required placeholder="counter" />
-          </Field>
-          <Field label="Key">
-            <input name="key" required defaultValue="default" />
-          </Field>
-          <Field label="State">
-            <textarea name="state" defaultValue='{"count":1}' />
-          </Field>
-        </Form>
-        <List items={items.workflows ?? []} kind="workflows" />
-        <Form
-          label="Workflowを開始"
-          submit={async (form) => {
-            await invoke("workflows", "start", {
-              name: form.get("name"),
-              input: json(form.get("input"), "Input"),
-              steps: [{ kind: form.get("stepKind") }],
-            });
-            await done();
-          }}
-        >
-          <Field label="名前">
-            <input name="name" required placeholder="sync" />
-          </Field>
-          <Field label="Input">
-            <textarea name="input" defaultValue="{}" />
-          </Field>
-          <Field label="最初の処理">
-            <select name="stepKind">
-              <option value="complete">完了</option>
-              <option value="sleep">待機</option>
-            </select>
-          </Field>
-        </Form>
-      </Card>
-      <Card title="Template" hint="構成の雛形を保存します。">
-        <List items={items.templates ?? []} kind="templates" />
-        <Form
-          label="保存"
-          submit={async (form) => {
-            await invoke("templates", "create", {
-              name: form.get("name"),
-              payload: json(form.get("payload"), "構成"),
-            });
-            await done();
-          }}
-        >
-          <Field label="名前">
-            <input name="name" required placeholder="web-with-queue" />
-          </Field>
-          <Field label="構成(JSON)">
-            <textarea name="payload" defaultValue='{"services":[]}' />
-          </Field>
-        </Form>
-      </Card>
-      <Card
-        title="AI構成の下書き"
-        hint="要求からChangeの下書きを作ります。適用や承認は別操作です。"
-      >
-        <Form
-          label="下書きを作成"
-          submit={async (form) => {
-            await invoke("mcp", "ai_propose", { request: form.get("request") });
-            await done();
-          }}
-        >
-          <Field label="やりたいこと">
-            <textarea
-              name="request"
-              required
-              placeholder="QueueとWorkerを使う検証環境を作りたい"
-            />
-          </Field>
-        </Form>
-      </Card>
-    </div>
-  );
-}
-
-function Team({
-  team,
-  error,
-  projects,
-  environments,
-  currentEnvironment,
-  invite,
-  revoke,
-  revokeMember,
-  issued,
-  done,
-}: {
-  team: RecordValue | null;
-  error: string;
-  projects: RecordValue[];
-  environments: RecordValue[];
-  currentEnvironment: RecordValue | null;
-  invite: (body: RecordValue) => Promise<RecordValue>;
-  revoke: (id: string) => Promise<unknown>;
-  revokeMember: (member: RecordValue) => Promise<unknown>;
-  issued: (result: RecordValue) => void;
-  done: (message?: string) => Promise<void>;
-}) {
-  const members = array<RecordValue>(team?.members);
-  const invitations = array<RecordValue>(team?.invitations);
-  const initialProjectId = String(
-    currentEnvironment?.projectId ?? projects[0]?.id ?? "",
-  );
-  const initialEnvironmentId = String(currentEnvironment?.id ?? "");
-  const [scopeProjectId, setScopeProjectId] = useState(initialProjectId);
-  const [scopeEnvironmentId, setScopeEnvironmentId] = useState(
-    initialEnvironmentId,
-  );
-  useEffect(() => {
-    setScopeProjectId(initialProjectId);
-    setScopeEnvironmentId(initialEnvironmentId);
-  }, [initialEnvironmentId, initialProjectId]);
-  const scopedEnvironments = environments.filter((environment) =>
-    String(environment.projectId) === scopeProjectId
-  );
-  return (
-    <div className="platform-grid">
-      <Card
-        title="メンバー"
-        hint="役割と対象範囲を確認できます。権限のない対象は操作できません。"
-      >
-        {error
-          ? <p className="platform-inline-error">{error}</p>
-          : members.length
-          ? (
-            <ul className="platform-list">
-              {members.map((member) => (
-                <li key={String(member.id ?? member.email)}>
-                  <div>
-                    <strong>
-                      {String(
-                        member.displayName ?? member.email ??
-                          (member.role === "owner" ? "オーナー" : "メンバー"),
-                      )}
-                    </strong>
-                    <small>
-                      {String(member.role ?? "viewer")} /{" "}
-                      {scopeText(member, projects, environments)}
-                    </small>
-                  </div>
-                  {member.role !== "owner" && member.id && member.projectId
-                    ? (
-                      <Button
-                        onClick={async () => {
-                          await revokeMember(member);
-                          await done("メンバーの範囲を取り消しました");
-                        }}
-                      >
-                        取り消す
-                      </Button>
-                    )
-                    : null}
-                </li>
-              ))}
-            </ul>
-          )
-          : <Empty>まだメンバーはいません。</Empty>}
-      </Card>
-      <Card
-        title="招待"
-        hint="招待リンクは発行時に一度だけ表示されます。メール本文やトークンは一覧に保存しません。"
-      >
-        {invitations.length
-          ? (
-            <ul className="platform-list">
-              {invitations.map((invitation) => (
-                <li key={String(invitation.id)}>
-                  <div>
-                    <strong>{String(invitation.email)}</strong>
-                    <small>
-                      {String(invitation.role ?? "viewer")} /{" "}
-                      {scopeText(invitation, projects, environments)} /{" "}
-                      {when(Number(invitation.expiresAt))}
-                    </small>
-                  </div>
-                  <Button
-                    onClick={async () => {
-                      await revoke(String(invitation.id));
-                      await done("招待を取り消しました");
-                    }}
-                  >
-                    取り消す
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )
-          : <Empty>有効な招待はありません。</Empty>}
-        <Form
-          label="招待を発行"
-          submit={async (form) => {
-            const projectId = scopeProjectId;
-            const environmentId = scopeEnvironmentId;
-            if (!projectId) {
-              throw new Error(
-                "招待するProjectを選択してください。",
-              );
-            }
-            const result = await invite({
-              email: form.get("email"),
-              role: form.get("role"),
-              ...(projectId ? { projectId } : {}),
-              ...(environmentId ? { environmentId } : {}),
-              expiresAt: Date.now() + Number(form.get("expires")) * 3_600_000,
-            });
-            await done("招待を発行しました");
-            issued(result);
-          }}
-        >
-          <Field label="メールアドレス">
-            <input
-              name="email"
-              type="email"
-              required
-              autoComplete="email"
-              placeholder="developer@example.com"
-            />
-          </Field>
-          <Field label="役割">
-            <select name="role" defaultValue="developer">
-              <option value="admin">Admin</option>
-              <option value="developer">Developer</option>
-              <option value="viewer">Viewer</option>
-            </select>
-          </Field>
-          <Field label="Projectの範囲">
-            <select
-              name="projectId"
-              value={scopeProjectId}
-              required
-              onChange={(event) => {
-                const projectId = event.target.value;
-                setScopeProjectId(projectId);
-                setScopeEnvironmentId(
-                  environments.find((environment) =>
-                    String(environment.projectId) === projectId
-                  )?.id?.toString() ?? "",
-                );
-              }}
-            >
-              <SelectOptions items={projects} />
-            </select>
-          </Field>
-          <Field label="Environmentの範囲">
-            <select
-              name="environmentId"
-              value={scopeEnvironmentId}
-              onChange={(event) => setScopeEnvironmentId(event.target.value)}
-            >
-              <option value="">このProjectのすべてのEnvironment</option>
-              {scopedEnvironments.map((environment) => (
-                <option
-                  key={String(environment.id)}
-                  value={String(environment.id)}
-                >
-                  {String(environment.name ?? environment.id)}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label="有効時間">
-            <select name="expires" defaultValue="72">
-              <option value="24">24時間</option>
-              <option value="72">3日</option>
-              <option value="168">7日</option>
-            </select>
-          </Field>
-        </Form>
-      </Card>
-    </div>
-  );
-}
-
-function scopeText(
-  value: RecordValue,
-  projects: RecordValue[],
-  environments: RecordValue[],
-) {
-  if (value.role === "owner") return "すべてのProject";
-  const project = projects.find((item) =>
-    String(item.id) === String(value.projectId)
-  );
-  const environment = environments.find((item) =>
-    String(item.id) === String(value.environmentId)
-  );
-  if (environment) {
-    return `${String(project?.name ?? "Project")} / ${
-      String(environment.name)
-    }`;
-  }
-  if (project) return `${String(project.name)} / すべてのEnvironment`;
-  return "範囲を確認中";
-}
-
-function Observability({
-  data,
-  error,
-  exportMetrics,
-}: {
-  data: { metrics: string; events: RecordValue[] } | null;
-  error: string;
-  exportMetrics: () => Promise<void>;
-}) {
-  const [exportError, setExportError] = useState("");
-  const [exporting, setExporting] = useState(false);
-  const metrics = aggregateMetrics(data?.metrics ?? "");
-  return (
-    <div className="platform-grid">
-      <Card
-        title="Controlのメトリクス"
-        hint="値・ログ・リクエスト本文は含まない集計値です。Prometheus形式でも取得できます。"
-      >
-        {error
-          ? <p className="platform-inline-error">{error}</p>
-          : metrics.length
-          ? (
-            <dl className="platform-metering-values">
-              {metrics.map((metric) => (
-                <div key={metric.name}>
-                  <dt>{observabilityMetricName(metric.name)}</dt>
-                  <dd>{metric.value}</dd>
-                </div>
-              ))}
-            </dl>
-          )
-          : <Empty>まだ集計できるメトリクスはありません。</Empty>}
-        {!error
-          ? (
-            <div className="platform-actions">
-              <a
-                className="quiet"
-                href="/api/v1/observability/metrics"
-                target="_blank"
-                rel="noreferrer"
-              >
-                Prometheusを開く
-              </a>
-              <button
-                type="button"
-                className="button primary"
-                disabled={exporting}
-                onClick={() => {
-                  setExporting(true);
-                  setExportError("");
-                  void exportMetrics().catch((reason) =>
-                    setExportError(
-                      reason instanceof Error
-                        ? reason.message
-                        : "送信できませんでした",
-                    )
-                  ).finally(() => setExporting(false));
-                }}
-              >
-                {exporting ? "送信中…" : "Collectorへ送信"}
-              </button>
-            </div>
-          )
-          : null}
-        {exportError
-          ? <p className="platform-inline-error">{exportError}</p>
-          : null}
-      </Card>
-      <Card
-        title="監査イベント"
-        hint="最新の操作メタデータだけを表示します。対象IDや入力値は表示しません。"
-      >
-        {error
-          ? <p className="platform-inline-error">Owner権限が必要です。</p>
-          : data?.events.length
-          ? (
-            <ul className="platform-list">
-              {data.events.map((event) => (
-                <li key={String(event.id)}>
-                  <div>
-                    <strong>{String(event.action ?? "操作")}</strong>
-                    <small>{when(Number(event.createdAt))}</small>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )
-          : <Empty>まだ監査イベントはありません。</Empty>}
-      </Card>
-    </div>
-  );
-}
-
-function TrafficAnalytics({
-  services,
-  serviceId,
-  minutes,
-  data,
-  error,
-  loading,
-  setServiceId,
-  setMinutes,
-  retry,
-}: {
-  services: RecordValue[];
-  serviceId: string;
-  minutes: 60 | 1440;
-  data: TrafficData | null;
-  error: string;
-  loading: boolean;
-  setServiceId: (value: string) => void;
-  setMinutes: (value: 60 | 1440) => void;
-  retry: () => void;
-}) {
-  const totals = data?.buckets.reduce(
-    (summary, bucket) => ({
-      requests: summary.requests + bucket.requests,
-      status2xx: summary.status2xx + bucket.status2xx,
-      status3xx: summary.status3xx + bucket.status3xx,
-      status4xx: summary.status4xx + bucket.status4xx,
-      status5xx: summary.status5xx + bucket.status5xx,
-      bytes: summary.bytes + bucket.bytes,
-      durationMs: summary.durationMs + bucket.durationMs,
-    }),
-    { requests: 0, status2xx: 0, status3xx: 0, status4xx: 0, status5xx: 0, bytes: 0, durationMs: 0 },
-  );
-  const chart = trafficChart(data?.buckets ?? [], data?.from ?? 0, data?.until ?? 0);
-  const collection = trafficCollectionText(data);
-  const visibleEvents = [...(data?.events ?? [])]
-    .sort((left, right) => right.minute - left.minute)
-    .slice(0, 20);
-  const hasRetainedTraffic = Boolean(data && (
-    data.buckets.length || data.lastCollectedAt !== null
-  ));
-  return (
-    <div className="platform-grid">
-      <Card
-        title="アクセス解析"
-        hint="公開入口で集計した件数・応答だけを表示します。URL、IPアドレス、リクエスト本文は保存しません。"
-        className="platform-traffic-card"
-      >
-        <div className="platform-form platform-traffic-controls">
-          <Field label="サービス">
-            <select
-              value={serviceId}
-              disabled={!services.length}
-              onChange={(event) => setServiceId(event.target.value)}
-            >
-              {services.map((service) => (
-                <option key={String(service.id)} value={String(service.id)}>
-                  {String(service.name ?? service.id)}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <div aria-label="集計期間" className="platform-traffic-period">
-            <button
-              type="button"
-              className={minutes === 60 ? "active" : ""}
-              aria-pressed={minutes === 60}
-              onClick={() => setMinutes(60)}
-            >
-              1時間
-            </button>
-            <button
-              type="button"
-              className={minutes === 1440 ? "active" : ""}
-              aria-pressed={minutes === 1440}
-              onClick={() => setMinutes(1440)}
-            >
-              24時間
-            </button>
-          </div>
-          <Button onClick={retry} disabled={loading || !serviceId}>再取得</Button>
-        </div>
-        {!services.length
-          ? <Empty>この環境にはアクセス解析の対象となるサービスがありません。</Empty>
-          : null}
-        {error ? <p className="platform-inline-error">{error}</p> : null}
-        {!error && loading ? <Empty>アクセス解析を読み込んでいます…</Empty> : null}
-        {!error && !loading && data?.state === "unavailable" && !hasRetainedTraffic
-          ? <Empty>このホストではアクセス解析を利用できません。</Empty>
-          : null}
-        {!error && !loading && data && (data.state !== "unavailable" || hasRetainedTraffic)
-          ? (
-            <>
-              <dl className="platform-metrics platform-traffic-metrics platform-traffic-values">
-                <div><dt>リクエスト</dt><dd>{number(totals?.requests ?? 0)}</dd></div>
-                <div><dt>転送量</dt><dd>{bytes(totals?.bytes ?? 0)}</dd></div>
-                <div><dt>平均応答時間</dt><dd>{averageDuration(totals?.durationMs ?? 0, totals?.requests ?? 0)}</dd></div>
-                <div><dt>検知</dt><dd>{number(data.events.length)}件</dd></div>
-              </dl>
-              {data.buckets.length
-                ? (
-                  <>
-                    <div
-                      className="extension-bars platform-traffic-chart"
-                      role="img"
-                      aria-label={`${minutes === 60 ? "1時間" : "24時間"}のリクエスト推移`}
-                    >
-                      {chart.map((point, index) => (
-                        <span
-                          key={`${point.minute}:${index}`}
-                          className={point.requests ? "" : "empty"}
-                          title={`${when(point.minute)} ${number(point.requests)}件`}
-                          style={{ height: `${point.requests ? Math.max(3, point.ratio * 100) : 2}%` }}
-                        />
-                      ))}
-                    </div>
-                    <div className="platform-traffic-chart-labels" aria-hidden="true">
-                      <span>{when(data.from)}</span><span>{when(data.until)}</span>
-                    </div>
-                  </>
-                )
-                : <Empty>まだこの期間のリクエストはありません。</Empty>}
-              <dl className="platform-metering-values platform-traffic-statuses">
-                <div><dt>2xx</dt><dd>{number(totals?.status2xx ?? 0)}</dd></div>
-                <div><dt>3xx</dt><dd>{number(totals?.status3xx ?? 0)}</dd></div>
-                <div><dt>4xx</dt><dd>{number(totals?.status4xx ?? 0)}</dd></div>
-                <div><dt>5xx</dt><dd>{number(totals?.status5xx ?? 0)}</dd></div>
-              </dl>
-              <p className="platform-metering-note">{collection}</p>
-            </>
-          )
-          : null}
-      </Card>
-      <Card
-        title="セキュリティイベント"
-        hint="1分あたり100件以上、403・429が各20件以上、5xxが10件以上で表示します。403・429は攻撃やWAFによる遮断を確定するものではありません。"
-        className="platform-traffic-card"
-      >
-        {error || loading || !data || (data.state === "unavailable" && !hasRetainedTraffic)
-          ? <Empty>アクセス解析が取得できると、検知結果を表示します。</Empty>
-          : visibleEvents.length
-          ? (
-            <ul className="platform-list platform-traffic-events">
-              {visibleEvents.map((event, index) => (
-                <li key={`${event.minute}:${event.kind}:${index}`}>
-                  <div>
-                    <strong>{trafficEventText(event.kind)}</strong>
-                    <small>{when(event.minute)}</small>
-                  </div>
-                  <span>{number(event.count)}件</span>
-                </li>
-              ))}
-            </ul>
-          )
-          : <Empty>この期間に検知したイベントはありません。</Empty>}
-        {data && data.events.length > visibleEvents.length
-          ? <p className="platform-metering-note">最新20件を表示しています。</p>
-          : null}
-      </Card>
-    </div>
-  );
-}
-
-function trafficChart(buckets: TrafficBucket[], from: number, until: number) {
-  const duration = Math.max(0, until - from);
-  const pointsCount = Math.min(48, Math.max(1, Math.ceil(duration / 60_000)));
-  const points: Array<{ minute: number; requests: number; ratio: number }> = Array.from(
-    { length: pointsCount },
-    (_, index) => ({ minute: from + Math.floor(duration * index / pointsCount), requests: 0, ratio: 0 }),
-  );
-  for (const bucket of buckets) {
-    if (bucket.minute < from || bucket.minute >= until) continue;
-    const index = Math.min(
-      pointsCount - 1,
-      Math.floor((bucket.minute - from) * pointsCount / duration),
-    );
-    points[index].requests += bucket.requests;
-  }
-  const maximum = Math.max(1, ...points.map((point) => point.requests));
-  return points.map((point) => ({ ...point, ratio: point.requests / maximum }));
-}
-
-function trafficCollectionText(data: TrafficData | null) {
-  if (!data) return "";
-  if (data.state === "unavailable") {
-    return data.lastCollectedAt
-      ? `収集は停止しています。最終取得 ${when(data.lastCollectedAt)} 時点の保存済み集計を表示しています。`
-      : "収集は停止しています。";
-  }
-  if (data.state === "waiting") return "収集を開始しました。最初の集計が利用できるまで待機中です。";
-  if (data.state === "partial") return "一部の時間帯の集計が欠けています。表示値は完全なアクセス履歴ではありません。";
-  return data.lastCollectedAt
-    ? `最終収集 ${when(data.lastCollectedAt)}`
-    : "収集時刻はまだありません。";
-}
-
-function trafficEventText(kind: TrafficEvent["kind"]) {
-  return ({
-    request_spike: "1分のリクエストが100件以上",
-    many_403: "1分の403応答が20件以上",
-    many_429: "1分の429応答が20件以上",
-    many_5xx: "1分の5xx応答が10件以上",
-  } as Record<TrafficEvent["kind"], string>)[kind];
-}
-
-function number(value: number) {
-  return new Intl.NumberFormat("ja-JP").format(value);
-}
-
-function bytes(value: number) {
-  if (value < 1024) return `${number(value)} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-}
-
-function averageDuration(totalMs: number, requests: number) {
-  if (!requests) return "—";
-  const value = totalMs / requests;
-  return value >= 1000 ? `${(value / 1000).toFixed(1)} 秒` : `${Math.round(value)} ms`;
-}
-
 function aggregateMetrics(raw: string) {
   const totals = new Map<string, number>();
   for (const line of raw.split("\n")) {
@@ -2372,528 +1444,35 @@ function observabilityMetricName(name: string) {
   } as Record<string, string>)[name] ?? name;
 }
 
-function Runtime({ items, modal, invoke, done }: RecordValue) {
-  const workers = items.workers ?? [],
-    sessions = items.sessions ?? [],
-    docs = items.documents ?? [],
-    bindings = items.bindings ?? [],
-    tools = items["app-tools"] ?? [];
-  const action = async (
-    domain: string,
-    name: string,
-    body: RecordValue,
-    message = "保存しました",
-  ) => {
-    await invoke(domain, name, body);
-    await done(message);
-  };
-  return (
-    <div className="platform-grid">
-      <Card
-        title="Worker"
-        hint="信頼したコードだけを、期限付きで隔離実行します。JavaScript関数またはTypeScriptのdefault handlerを入力してください。"
-      >
-        {workers.length
-          ? (
-            <ul className="platform-list">
-              {workers.map((item: RecordValue) => (
-                <li key={item.id}>
-                  <div>
-                    <strong>{item.name}</strong>
-                    <small>
-                      {item.status} / {when(item.expiresAt)}
-                    </small>
-                  </div>
-                  <div>
-                    <Button
-                      onClick={async () => {
-                        const result = await invoke("workers", "run", {
-                          workerId: item.id,
-                          input: {},
-                          idempotencyKey: crypto.randomUUID(),
-                        });
-                        modal({ kind: "result", value: result });
-                      }}
-                    >
-                      実行
-                    </Button>
-                    <Button
-                      onClick={() =>
-                        action(
-                          "workers",
-                          "stop",
-                          { workerId: item.id },
-                          "Workerを停止しました",
-                        )}
-                    >
-                      停止
-                    </Button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )
-          : <Empty>Workerはまだありません。</Empty>}
-        <Form
-          label="登録"
-          submit={async (form) => {
-            await action("workers", "create", {
-              name: form.get("name"),
-              trusted: true,
-              language: form.get("language"),
-              code: encoded(form.get("code")),
-              expiresInSeconds: Number(form.get("expires")),
-            });
-          }}
-        >
-          <Field label="名前">
-            <input name="name" required placeholder="hello-worker" />
-          </Field>
-          <Field label="コード">
-            <textarea
-              name="code"
-              defaultValue={'async (input) => ({ message: "hello", input })'}
-            />
-          </Field>
-          <Field label="形式">
-            <select name="language" defaultValue="javascript">
-              <option value="javascript">JavaScript 関数</option>
-              <option value="typescript">TypeScript default handler</option>
-            </select>
-          </Field>
-          <p className="platform-form-note">
-            TypeScriptは `export default async (input) =&gt; (&#123; ...
-            &#125;)` の単一handlerだけを登録できます。
-          </p>
-          <Field label="有効時間">
-            <select name="expires">
-              <option value="3600">1時間</option>
-              <option value="86400">24時間</option>
-            </select>
-          </Field>
-        </Form>
-      </Card>
-      <Card
-        title="Session"
-        hint="テスト用の実行状態、ファイル、Sandbox、Previewを管理します。"
-      >
-        {sessions.length
-          ? (
-            <ul className="platform-list">
-              {sessions.map((item: RecordValue) => (
-                <li key={item.id}>
-                  <div>
-                    <strong>{item.name}</strong>
-                    <small>
-                      {item.status} / {when(item.expiresAt)}
-                    </small>
-                  </div>
-                  <div>
-                    {item.status === "ready"
-                      ? (
-                        <Button
-                          onClick={() =>
-                            action(
-                              "sessions",
-                              "start",
-                              { sessionId: item.id },
-                              "Sessionを更新しました",
-                            )}
-                        >
-                          開始
-                        </Button>
-                      )
-                      : null}
-                    {item.status === "running"
-                      ? (
-                        <Button
-                          onClick={() =>
-                            action(
-                              "sessions",
-                              "pause",
-                              { sessionId: item.id },
-                              "Sessionを更新しました",
-                            )}
-                        >
-                          一時停止
-                        </Button>
-                      )
-                      : null}
-                    {item.status === "paused"
-                      ? (
-                        <Button
-                          onClick={() =>
-                            action(
-                              "sessions",
-                              "resume",
-                              { sessionId: item.id },
-                              "Sessionを更新しました",
-                            )}
-                        >
-                          再開
-                        </Button>
-                      )
-                      : null}
-                    <Button
-                      onClick={() =>
-                        modal({ kind: "session-preview", value: item })}
-                    >
-                      静的Preview
-                    </Button>
-                    {item.workerId
-                      ? (
-                        <Button
-                          onClick={() =>
-                            modal({ kind: "session-dynamic", value: item })}
-                        >
-                          動的サイト
-                        </Button>
-                      )
-                      : null}
-                    <Button
-                      onClick={() =>
-                        modal({ kind: "session-sandbox", value: item })}
-                    >
-                      Sandbox
-                    </Button>
-                    <Button
-                      onClick={() =>
-                        modal({ kind: "session-file", value: item })}
-                    >
-                      ファイル
-                    </Button>
-                    <Button
-                      onClick={() =>
-                        action(
-                          "sessions",
-                          "close",
-                          { sessionId: item.id },
-                          "Sessionを更新しました",
-                        )}
-                    >
-                      閉じる
-                    </Button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )
-          : <Empty>Sessionはまだありません。</Empty>}
-        <Form
-          label="Sessionを作成"
-          submit={async (form) => {
-            await action("sessions", "create", {
-              name: form.get("name"),
-              ...(form.get("workerId")
-                ? { workerId: form.get("workerId") }
-                : {}),
-            });
-          }}
-        >
-          <Field label="名前">
-            <input name="name" required placeholder="test-run" />
-          </Field>
-          <Field label="Worker">
-            <select name="workerId">
-              <option value="">なし</option>
-              <SelectOptions items={workers} />
-            </select>
-          </Field>
-        </Form>
-      </Card>
-      <Card
-        title="Binding"
-        hint="WorkerからDocumentの決めた操作だけを実行します。URLや資格情報は指定できません。"
-      >
-        {bindings.length
-          ? (
-            <ul className="platform-list">
-              {bindings.map((item: RecordValue) => (
-                <li key={item.id}>
-                  <div>
-                    <strong>{item.name}</strong>
-                    <small>
-                      {item.targetDomain}.{item.targetAction} / {item.status}
-                    </small>
-                  </div>
-                  <Button
-                    onClick={() =>
-                      action(
-                        "bindings",
-                        "revoke",
-                        { bindingId: item.id },
-                        "Bindingを無効化しました",
-                      )}
-                  >
-                    無効化
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )
-          : <Empty>Bindingはまだありません。</Empty>}
-        {docs.length && workers.length
-          ? (
-            <Form
-              label="Bindingを作成"
-              submit={async (form) => {
-                const [targetDomain, targetAction] = String(form.get("target"))
-                  .split(".");
-                await action("bindings", "create", {
-                  name: form.get("name"),
-                  workerId: form.get("workerId"),
-                  targetDomain,
-                  targetAction,
-                  targetResourceId: form.get("targetResourceId"),
-                });
-              }}
-            >
-              <Field label="名前">
-                <input
-                  name="name"
-                  required
-                  pattern={namePattern}
-                  placeholder="profiles-read"
-                />
-              </Field>
-              <Field label="Worker">
-                <select name="workerId">
-                  <SelectOptions items={workers} />
-                </select>
-              </Field>
-              <Field label="対象Document">
-                <select name="targetResourceId">
-                  <SelectOptions items={docs} />
-                </select>
-              </Field>
-              <Field label="許可">
-                <select name="target">
-                  <option value="documents.get">読む</option>
-                  <option value="documents.put">書く</option>
-                </select>
-              </Field>
-            </Form>
-          )
-          : <Empty>先にWorkerとDocumentを作成してください。</Empty>}
-      </Card>
-      <Card
-        title="Application Tool"
-        hint="このWorkerだけが呼べる、読み取り専用の名前付き操作です。"
-      >
-        {tools.length
-          ? (
-            <ul className="platform-list">
-              {tools.map((item: RecordValue) => (
-                <li key={item.id}>
-                  <div>
-                    <strong>{item.name}</strong>
-                    <small>
-                      {item.targetDomain}.{item.targetAction} /{" "}
-                      {when(item.expiresAt)}
-                    </small>
-                  </div>
-                  <Button
-                    onClick={() =>
-                      action(
-                        "app-tools",
-                        "revoke",
-                        { toolId: item.id },
-                        "Application Toolを無効化しました",
-                      )}
-                  >
-                    無効化
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )
-          : <Empty>Application Toolはまだありません。</Empty>}
-        {docs.length && workers.length
-          ? (
-            <Form
-              label="読むToolを登録"
-              submit={async (form) => {
-                await action("app-tools", "create", {
-                  name: form.get("name"),
-                  workerId: form.get("workerId"),
-                  targetDomain: "documents",
-                  targetAction: "get",
-                  targetResourceId: form.get("targetResourceId"),
-                  expiresAt: Date.now() + Number(form.get("expires")) * 1000,
-                });
-              }}
-            >
-              <Field label="名前">
-                <input
-                  name="name"
-                  required
-                  pattern={namePattern}
-                  placeholder="guild-read"
-                />
-              </Field>
-              <Field label="Worker">
-                <select name="workerId">
-                  <SelectOptions items={workers} />
-                </select>
-              </Field>
-              <Field label="対象Document">
-                <select name="targetResourceId">
-                  <SelectOptions items={docs} />
-                </select>
-              </Field>
-              <Field label="有効時間">
-                <select name="expires">
-                  <option value="3600">1時間</option>
-                  <option value="86400">24時間</option>
-                </select>
-              </Field>
-            </Form>
-          )
-          : null}
-      </Card>
-      <UsageReport usage={items.usage?.[0]} />
-    </div>
-  );
-}
-
-function UsageReport({ usage }: { usage?: RecordValue }) {
-  const runs = array<RecordValue>(usage?.recentRuns);
-  const measurements = usage?.measurements ?? {};
-  const measured = Object.entries(measurements).filter(
-    ([, measurement]) =>
-      measurement && typeof measurement === "object" &&
-      (measurement as RecordValue).available === true,
-  );
-  const unavailable = Object.entries(measurements)
-    .filter(([, measurement]) =>
-      measurement && typeof measurement === "object" &&
-      (measurement as RecordValue).available === false
-    )
-    .map(([name, measurement]) =>
-      `${usageName(name)}: ${
-        String((measurement as RecordValue).reason ?? "未計測")
-      }`
-    );
-  return (
-    <Card
-      title="使用量"
-      hint="Groupごとの実行履歴と、計測できる範囲を表示します。本文やコードは含みません。"
-    >
-      <dl className="platform-metrics">
-        <div>
-          <dt>実行</dt>
-          <dd>{usage?.runs ?? 0}</dd>
-        </div>
-        <div>
-          <dt>成功</dt>
-          <dd>{usage?.succeeded ?? 0}</dd>
-        </div>
-        <div>
-          <dt>失敗</dt>
-          <dd>{usage?.failed ?? 0}</dd>
-        </div>
-        <div>
-          <dt>時間</dt>
-          <dd>{usage?.durationMs ?? 0}ms</dd>
-        </div>
-        <div>
-          <dt>保存</dt>
-          <dd>{formatBytes(Number(usage?.storedBytes ?? 0))}</dd>
-        </div>
-      </dl>
-      {runs.length
-        ? (
-          <ul className="platform-list platform-runs" aria-label="最近の実行">
-            {runs.map((run) => (
-              <li key={String(run.id)}>
-                <div>
-                  <strong>
-                    {runtimeKind(run.kind)} / {runtimeStatus(run.status)}
-                  </strong>
-                  <small>
-                    {when(Number(run.startedAt))} ·{" "}
-                    {run.durationMs ?? "実行中"}ms
-                  </small>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )
-        : <Empty>この期間の実行はありません。</Empty>}
-      {measured.length
-        ? (
-          <dl className="platform-metering-values">
-            {measured.map(([name, measurement]) => (
-              <div key={name}>
-                <dt>{usageName(name)}</dt>
-                <dd>{formatMeasurement(name, measurement as RecordValue)}</dd>
-              </div>
-            ))}
-          </dl>
-        )
-        : null}
-      {unavailable.length
-        ? <p className="platform-metering-note">{unavailable.join(" / ")}</p>
-        : null}
-    </Card>
-  );
-}
-
-function formatBytes(value: number) {
-  if (!Number.isFinite(value) || value <= 0) return "0 B";
-  if (value < 1024) return `${Math.round(value)} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function usageName(name: string) {
-  return ({
-    cpuTimeMs: "CPU",
-    memoryBytes: "メモリ",
-    networkBytes: "ネットワーク",
-  } as Record<string, string>)[name] ?? name;
-}
-
-function runtimeKind(kind: unknown) {
-  return ({
-    worker: "Worker",
-    sandbox: "Sandbox",
-    session: "Session",
-    function: "Function",
-    site: "Site",
-  } as Record<string, string>)[String(kind)] ?? "実行";
-}
-
-function runtimeStatus(status: unknown) {
-  return ({
-    succeeded: "成功",
-    failed: "失敗",
-    timed_out: "時間切れ",
-    running: "実行中",
-  } as Record<string, string>)[String(status)] ?? String(status ?? "不明");
-}
-
-function formatMeasurement(name: string, measurement: RecordValue) {
-  const value = Number(measurement.value ?? 0);
-  if (name === "cpuTimeMs") return `${value.toFixed(0)}ms`;
-  if (name === "memoryBytes") {
-    return `${formatBytes(value)}${
-      measurement.aggregation === "peak" ? " peak" : ""
-    }`;
-  }
-  if (name === "networkBytes") return formatBytes(value);
-  return String(measurement.value ?? "-");
-}
-
-function Recovery(
-  { items, resources, services, allServices, environments, environment, grouped, modal, invoke, done }: RecordValue,
-) {
-  const postgres = resources.filter((resource: RecordValue) =>
+function Recovery({
+  items,
+  resources,
+  services,
+  allServices,
+  environments,
+  environment,
+  grouped,
+  modal,
+  invoke,
+  done,
+}: {
+  items: PlatformItems;
+  resources: PlatformItem[];
+  services: PlatformItem[];
+  allServices: PlatformItem[];
+  environments: PlatformItem[];
+  environment: PlatformItem | null;
+  grouped: boolean;
+  modal: (value: Dialog) => void;
+  invoke: PlatformInvoke;
+  done: PlatformDone;
+}) {
+  const postgres = resources.filter((resource: PlatformItem) =>
       resource.type === "postgresql"
     ),
     pitr = items.pitr?.[0] ?? {},
-    baselines = array<RecordValue>(pitr.baselines),
-    restores = array<RecordValue>(pitr.restores);
+    baselines = array<PlatformItem>(pitr.baselines),
+    restores = array<PlatformItem>(pitr.restores);
   return (
     <div className="platform-grid">
       <Card
@@ -2907,7 +1486,7 @@ function Recovery(
               label="保存"
               submit={async (form) => {
                 await invoke("policies", "upsert", {
-                  resourceId: form.get("resourceId"),
+                  resourceId: formText(form, "resourceId"),
                   intervalMinutes: Number(form.get("interval")),
                   retainCount: Number(form.get("retain")),
                   offsiteCopy: form.get("offsite") === "on",
@@ -2993,433 +1572,16 @@ function Recovery(
   );
 }
 
-type VolumeBackupJob = {
-  id: string;
-  kind: string;
-  status: string;
-  environmentId: string;
-  serviceId: string;
-  volumeName: string;
-  bytes?: number | null;
-  error?: string | null;
-  createdAt?: number | null;
-  completedAt?: number | null;
-};
-type VolumeBackupPolicy = {
-  id: string;
-  serviceId: string;
-  volumeName: string;
-  environmentId: string;
-  intervalMinutes: number;
-  retainCount: number;
-  nextAttemptAt?: number | null;
-  lastSkipReason?: string | null;
-  lastRunAt?: number | null;
-};
-type VolumeBackupResponse = { items: VolumeBackupJob[]; policies: VolumeBackupPolicy[] };
-
-function volumeNames(service: RecordValue | undefined) {
-  return array<RecordValue>(service?.volumes)
-    .map((volume) => typeof volume.name === "string" ? volume.name : "")
-    .filter(Boolean);
-}
-
-function writableVolumeNames(service: RecordValue | undefined) {
-  return array<RecordValue>(service?.volumes)
-    .filter((volume) => volume.readOnly !== true)
-    .map((volume) => typeof volume.name === "string" ? volume.name : "")
-    .filter(Boolean);
-}
-
-function isActiveEnvironment(environment: RecordValue | undefined) {
-  return Boolean(
-    environment && !environment.closedAt &&
-      (environment.expiresAt === undefined || environment.expiresAt === null || environment.expiresAt > Date.now()),
-  );
-}
-
-function isStoppedVolumeService(service: RecordValue | undefined) {
-  return service?.desired === "stopped" && service?.state === "stopped";
-}
-
-function volumeBackupStatus(status: unknown) {
-  return ({
-    queued: "キュー済み",
-    running: "実行中",
-    succeeded: "成功",
-    failed: "失敗",
-    cancelled: "取り消し",
-  } as Record<string, string>)[String(status)] ?? String(status ?? "不明");
-}
-
-function policySkipReason(reason: unknown) {
-  return ({
-    service_running: "サービスが稼働中のためスキップ",
-  } as Record<string, string>)[String(reason)] ?? String(reason ?? "");
-}
-
-function ServiceVolumeBackups({
+function Scale({
+  items,
   services,
-  allServices,
-  environments,
-  currentEnvironment,
+  modal,
 }: {
-  services: RecordValue[];
-  allServices: RecordValue[];
-  environments: RecordValue[];
-  currentEnvironment: RecordValue | null;
+  items: PlatformItems;
+  services: PlatformItem[];
+  modal: (value: Dialog) => void;
 }) {
-  // Include services which no longer declare a Volume so their older archives
-  // remain verifiable, recoverable, and deletable after a configuration change.
-  const volumeServices = services;
-  const [serviceId, setServiceId] = useState("");
-  const [data, setData] = useState<VolumeBackupResponse>({ items: [], policies: [] });
-  const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [restoreId, setRestoreId] = useState("");
-  const [targetServiceId, setTargetServiceId] = useState("");
-  const [targetVolumeName, setTargetVolumeName] = useState("");
-  const [restoreConfirmed, setRestoreConfirmed] = useState(false);
-  const [removePolicyId, setRemovePolicyId] = useState("");
-  const [removeBackupId, setRemoveBackupId] = useState("");
-  const [verifications, setVerifications] = useState<Record<string, { bytes: number; checksum: string }>>({});
-  const selected = volumeServices.find((service) => service.id === serviceId) ??
-    volumeServices[0];
-  const selectedVolumeNames = volumeNames(selected);
-  const configuredPolicyVolumes = new Set(data.policies.map((policy) => policy.volumeName));
-  const availablePolicyVolumeNames = selectedVolumeNames.filter((name) => !configuredPolicyVolumes.has(name));
-  const sourceProtected = currentEnvironment?.protected === true;
-  const sourceReady = Boolean(selected && isStoppedVolumeService(selected));
-  const targetServices = useMemo(() => {
-    const projectId = currentEnvironment?.projectId;
-    const validEnvironmentIds = new Set(environments.filter((item) =>
-      item.projectId === projectId && item.id !== currentEnvironment?.id &&
-        item.protected !== true && isActiveEnvironment(item)
-    ).map((item) => item.id));
-    return allServices.filter((service) =>
-      validEnvironmentIds.has(service.environmentId) &&
-        writableVolumeNames(service).length > 0 && isStoppedVolumeService(service)
-    );
-  }, [allServices, currentEnvironment?.id, currentEnvironment?.projectId, environments]);
-  const target = targetServices.find((service) => service.id === targetServiceId) ??
-    targetServices[0];
-  const targetVolumeNames = writableVolumeNames(target);
-  const refresh = useCallback(async (selectedServiceId: string) => {
-    if (!selectedServiceId) {
-      setData({ items: [], policies: [] });
-      return;
-    }
-    setLoading(true);
-    setError("");
-    try {
-      const response = await api<VolumeBackupResponse>(
-        `service-volume-backups?serviceId=${encodeURIComponent(selectedServiceId)}`,
-      );
-      setData({
-        items: array<VolumeBackupJob>(response.items),
-        policies: array<VolumeBackupPolicy>(response.policies),
-      });
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Volumeバックアップの取得に失敗しました");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-  useEffect(() => {
-    if (!volumeServices.length) {
-      setServiceId("");
-      return;
-    }
-    if (!volumeServices.some((service) => service.id === serviceId)) {
-      setServiceId(String(volumeServices[0]?.id ?? ""));
-    }
-  }, [serviceId, volumeServices]);
-  useEffect(() => {
-    if (selected?.id) void refresh(String(selected.id));
-  }, [refresh, selected?.id]);
-  useEffect(() => {
-    setRestoreId("");
-    setRestoreConfirmed(false);
-  }, [selected?.id]);
-  useEffect(() => {
-    if (!targetServices.some((service) => service.id === targetServiceId)) {
-      setTargetServiceId(String(targetServices[0]?.id ?? ""));
-    }
-  }, [targetServiceId, targetServices]);
-  useEffect(() => {
-    if (!targetVolumeNames.includes(targetVolumeName)) {
-      setTargetVolumeName(targetVolumeNames[0] ?? "");
-    }
-  }, [targetVolumeName, targetVolumeNames]);
-  const run = async (operation: () => Promise<void>) => {
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      await operation();
-      if (selected?.id) await refresh(String(selected.id));
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "操作に失敗しました");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const completedBackups = data.items.filter((item) =>
-    item.kind === "backup" && item.status === "succeeded"
-  );
-  return (
-    <Card
-      className="platform-volume-card"
-      title="Service Volume"
-      hint="停止済みサービスの名前付きVolumeを世代管理します。保護環境は読み取りバックアップだけ利用でき、復元先は別の非保護環境に限定されます。"
-    >
-      {!volumeServices.length
-        ? <Empty>サービスがまだありません。</Empty>
-        : (
-          <>
-            <Field label="サービス">
-              <select
-                value={selected?.id ?? ""}
-                onChange={(event) => setServiceId(event.target.value)}
-                disabled={busy}
-              >
-                {volumeServices.map((service) => (
-                  <option key={service.id} value={service.id}>
-                    {service.name} {volumeNames(service).length ? (isStoppedVolumeService(service) ? "(停止済み)" : "(停止が必要)") : "(現在のVolume宣言なし)"}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            {sourceProtected
-              ? <p className="platform-form-note">保護環境では読み取りバックアップのみ可能です。復元先には選べません。</p>
-              : !sourceReady
-              ? <p className="platform-form-note">手動バックアップは、サービスが完全に停止してから実行できます。定期バックアップは稼働中ならスキップされます。</p>
-              : null}
-            <div className="platform-volume-actions">
-              {selectedVolumeNames.map((name) => (
-                <Button
-                  key={name}
-                  disabled={busy || !sourceReady}
-                  onClick={() => void run(async () => {
-                    await api("service-volume-backups", {
-                      method: "POST",
-                      body: { serviceId: selected.id, volumeName: name },
-                    });
-                  })}
-                >
-                  {busy ? "処理中…" : `${name} を手動バックアップ`}
-                </Button>
-              ))}
-              {!selectedVolumeNames.length
-                ? <p className="platform-form-note">現在のVolume宣言はありません。既存バックアップの検証・復元・削除は下から行えます。</p>
-                : null}
-            </div>
-            {error ? <p className="platform-inline-error" role="alert">{error}</p> : null}
-            <div className="platform-volume-section">
-              <strong>バックアップ履歴</strong>
-              {loading
-                ? <p className="platform-form-note">読み込み中…</p>
-                : data.items.length
-                ? (
-                  <ul className="platform-list platform-volume-list">
-                    {data.items.map((item) => (
-                      <li key={item.id}>
-                        <div>
-                          <strong>{item.volumeName} · {item.kind === "restore" ? "復元" : "バックアップ"}</strong>
-                          <small>
-                            {volumeBackupStatus(item.status)} · {when(item.completedAt ?? item.createdAt)}
-                            {typeof item.bytes === "number" ? ` · ${formatBytes(item.bytes)}` : ""}
-                            {item.error ? ` · ${item.error}` : ""}
-                          </small>
-                        </div>
-                        {item.kind === "backup" && item.status === "succeeded"
-                          ? (
-                            <div>
-                              <Button
-                                disabled={busy}
-                                onClick={() => void run(async () => {
-                                  const result = await api<RecordValue>(`service-volume-backups/${encodeURIComponent(item.id)}/verify`, {
-                                    method: "POST",
-                                    body: {},
-                                  });
-                                  if (result.verified !== true || typeof result.bytes !== "number" || typeof result.checksum !== "string") {
-                                    throw new Error("検証結果が不正です");
-                                  }
-                                  setVerifications((current) => ({
-                                    ...current,
-                                    [item.id]: { bytes: result.bytes, checksum: result.checksum },
-                                  }));
-                                })}
-                              >
-                                {busy ? "処理中…" : "整合性を検証"}
-                              </Button>
-                              <Button
-                                disabled={busy}
-                                onClick={() => setRemoveBackupId((current) => current === item.id ? "" : item.id)}
-                              >
-                                {removeBackupId === item.id ? "削除を確定" : "削除"}
-                              </Button>
-                              {removeBackupId === item.id
-                                ? (
-                                  <Button
-                                    disabled={busy}
-                                    onClick={() => void run(async () => {
-                                      await api(`service-volume-backups/${encodeURIComponent(item.id)}`, { method: "DELETE" });
-                                      setRemoveBackupId("");
-                                    })}
-                                  >
-                                    確定して削除
-                                  </Button>
-                                )
-                                : null}
-                            </div>
-                          )
-                          : null}
-                        {verifications[item.id]
-                          ? (
-                            <small className="platform-volume-verified">
-                              検証済み · {formatBytes(verifications[item.id].bytes)} · checksum {verifications[item.id].checksum.slice(0, 16)}…
-                            </small>
-                          )
-                          : null}
-                      </li>
-                    ))}
-                  </ul>
-                )
-                : <Empty>このサービスのバックアップ履歴はまだありません。</Empty>}
-            </div>
-            <div className="platform-volume-section">
-              <strong>定期バックアップ</strong>
-              {data.policies.length
-                ? (
-                  <ul className="platform-list platform-volume-list">
-                    {data.policies.map((policy) => (
-                      <li key={policy.id}>
-                        <div>
-                          <strong>{policy.volumeName} · {policy.intervalMinutes}分ごと · {policy.retainCount}世代</strong>
-                          <small className="platform-volume-skip">
-                            次回: {when(policy.nextAttemptAt)}
-                            {policy.lastSkipReason ? ` · 前回スキップ: ${policySkipReason(policy.lastSkipReason)}` : ""}
-                          </small>
-                        </div>
-                        <div>
-                          <Button
-                            disabled={busy}
-                            onClick={() => setRemovePolicyId((current) => current === policy.id ? "" : policy.id)}
-                          >
-                            {removePolicyId === policy.id ? "解除を確定" : "解除"}
-                          </Button>
-                          {removePolicyId === policy.id
-                            ? (
-                              <Button
-                                disabled={busy}
-                                onClick={() => void run(async () => {
-                                  await api(`service-volume-backups/policies/${encodeURIComponent(policy.id)}`, { method: "DELETE" });
-                                  setRemovePolicyId("");
-                                })}
-                              >
-                                確定して解除
-                              </Button>
-                            )
-                            : null}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                )
-                : <Empty>定期バックアップは設定されていません。</Empty>}
-              {availablePolicyVolumeNames.length
-                ? <Form
-                label="定期設定を保存"
-                submit={async (form) => {
-                  if (!selected) throw new Error("サービスを選択してください");
-                  const volumeName = String(form.get("volumeName") ?? "");
-                  if (!availablePolicyVolumeNames.includes(volumeName)) throw new Error("未設定のVolumeを選択してください");
-                  const intervalMinutes = Number(form.get("intervalMinutes"));
-                  const retainCount = Number(form.get("retainCount"));
-                  if (!Number.isInteger(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 525_600) throw new Error("間隔は5〜525600分で指定してください");
-                  if (!Number.isInteger(retainCount) || retainCount < 1 || retainCount > 1_000) throw new Error("保持世代は1〜1000で指定してください");
-                  await run(async () => {
-                    await api("service-volume-backups/policies", {
-                      method: "POST",
-                      body: { serviceId: selected.id, volumeName, intervalMinutes, retainCount },
-                    });
-                  });
-                }}
-              >
-                <Field label="Volume">
-                  <select name="volumeName" disabled={busy}>
-                    {availablePolicyVolumeNames.map((name) => <option key={name} value={name}>{name}</option>)}
-                  </select>
-                </Field>
-                <Field label="間隔（分）">
-                  <input name="intervalMinutes" type="number" min="5" max="525600" defaultValue="1440" disabled={busy} />
-                </Field>
-                <Field label="保持世代">
-                  <input name="retainCount" type="number" min="1" max="1000" defaultValue="7" disabled={busy} />
-                </Field>
-              </Form>
-                : selectedVolumeNames.length
-                ? <p className="platform-form-note">すべてのVolumeに定期設定があります。変更するには既存の設定を解除してください。</p>
-                : null}
-            </div>
-            <div className="platform-volume-section">
-              <strong>別環境へ復元</strong>
-              {!completedBackups.length
-                ? <p className="platform-form-note">復元できる完了済みバックアップはまだありません。</p>
-                : !targetServices.length
-                ? <p className="platform-form-note">別の非保護環境に、完全に停止したVolume付きサービスが必要です。</p>
-                : (
-                  <Form
-                    label="復元をキューに追加"
-                    submit={async () => {
-                      const backup = completedBackups.find((item) => item.id === restoreId) ?? completedBackups[0];
-                      if (!backup || !target || !targetVolumeName || !restoreConfirmed) {
-                        throw new Error("バックアップ、停止済みの復元先、確認を選択してください");
-                      }
-                      await run(async () => {
-                        await api(`service-volume-backups/${encodeURIComponent(backup.id)}/restore`, {
-                          method: "POST",
-                          body: { targetServiceId: target.id, targetVolumeName },
-                        });
-                        setRestoreConfirmed(false);
-                        setRestoreId("");
-                      });
-                    }}
-                  >
-                    <Field label="バックアップ">
-                      <select value={restoreId || completedBackups[0]?.id || ""} onChange={(event) => setRestoreId(event.target.value)} disabled={busy}>
-                        {completedBackups.map((backup) => <option key={backup.id} value={backup.id}>{backup.volumeName} · {when(backup.completedAt ?? backup.createdAt)}</option>)}
-                      </select>
-                    </Field>
-                    <Field label="復元先サービス（別の非保護環境・停止済み）">
-                      <select value={target?.id ?? ""} onChange={(event) => setTargetServiceId(event.target.value)} disabled={busy}>
-                        {targetServices.map((service) => {
-                          const env = environments.find((item) => item.id === service.environmentId);
-                          return <option key={service.id} value={service.id}>{env?.name ?? service.environmentId} / {service.name}</option>;
-                        })}
-                      </select>
-                    </Field>
-                    <Field label="復元先Volume（空である必要があります）">
-                      <select value={targetVolumeName} onChange={(event) => setTargetVolumeName(event.target.value)} disabled={busy}>
-                        {targetVolumeNames.map((name) => <option key={name} value={name}>{name}</option>)}
-                      </select>
-                    </Field>
-                    <label className="platform-volume-confirm">
-                      <input type="checkbox" checked={restoreConfirmed} onChange={(event) => setRestoreConfirmed(event.target.checked)} disabled={busy} />
-                      選択した停止済みVolumeの内容を置き換えることを確認しました
-                    </label>
-                  </Form>
-                )}
-            </div>
-          </>
-        )}
-    </Card>
-  );
-}
-function Scale({ items, services, modal }: RecordValue) {
-  const web = services.filter((service: RecordValue) => service.kind === "web");
+  const web = services.filter((service: PlatformItem) => service.kind === "web");
   return (
     <div className="platform-grid">
       <Card
@@ -3429,7 +1591,7 @@ function Scale({ items, services, modal }: RecordValue) {
         {web.length
           ? (
             <ul className="platform-list">
-              {web.map((item: RecordValue) => (
+              {web.map((item: PlatformItem) => (
                 <li key={item.id}>
                   <div>
                     <strong>{item.name}</strong>
@@ -3464,12 +1626,22 @@ function PlatformModal({
   invoke,
   done,
   state,
-}: RecordValue) {
+}: {
+  modal: Dialog;
+  groups: Group[];
+  groupId: string | null;
+  resources: PlatformItem[];
+  submit: (kind: string, form: FormData) => Promise<void>;
+  close: () => void;
+  invoke: PlatformInvoke;
+  done: PlatformDone;
+  state: PlatformState | null;
+}) {
+  if (!modal) return null;
   const kind = modal.kind,
     value = modal.value ?? {};
   const basic = (title: string, children: ReactNode) => (
-    <Modal close={close}>
-      <h2>{title}</h2>
+    <Modal title={title} close={close}>
       {children}
       <Button onClick={close}>閉じる</Button>
     </Modal>
@@ -3536,7 +1708,7 @@ function PlatformModal({
               className="button primary"
               onClick={async () => {
                 const result = await invoke("sessions", "preview", {
-                  sessionId: value.sessionId,
+                  sessionId: requiredText(value.sessionId, "Session ID"),
                   paths: artifacts,
                 });
                 if (!result?.urlPath || !state?.sitesUrl) {
@@ -3699,6 +1871,18 @@ function PlatformModal({
             defaultValue="16"
           />
         </Field>
+        <Field label="負荷に応じて自動調整">
+          <input name="autoscale" type="checkbox" />
+        </Field>
+        <Field label="CPU使用率の目標(%)">
+          <input name="targetCpu" type="number" min="10" max="95" defaultValue="70" />
+        </Field>
+        <Field label="レプリカあたり同時リクエスト目標">
+          <input name="targetConcurrency" type="number" min="1" defaultValue="20" />
+        </Field>
+        <Field label="自動調整の待機時間(秒)">
+          <input name="cooldown" type="number" min="10" max="3600" defaultValue="60" />
+        </Field>
       </>,
     );
   }
@@ -3796,7 +1980,7 @@ function PlatformModal({
       <Field label="PostgreSQL">
         <select name="resourceId">
           <SelectOptions
-            items={resources.filter((resource: RecordValue) =>
+            items={resources.filter((resource: PlatformItem) =>
               resource.type === "postgresql"
             )}
           />
