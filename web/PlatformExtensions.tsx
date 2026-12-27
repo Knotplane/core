@@ -1,17 +1,33 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
+import type {
+  PlatformDone,
+  PlatformItem,
+  PlatformItems,
+} from "./platform-types";
+import type {
+  PlatformAnalyticsPoint,
+  PlatformInvoke,
+  PlatformVectorMatch,
+} from "./platform-operations";
 
-type Row = Record<string, any>;
-type Invoke = (
-  domain: string,
-  action?: string,
-  body?: Row,
-  includeGroup?: boolean,
-) => Promise<Row | null>;
-type Done = (message?: string, error?: boolean) => Promise<void>;
-const list = <T,>(value: unknown): T[] =>
-  Array.isArray(value) ? value as T[] : [];
+type Row = PlatformItem;
+type Invoke = PlatformInvoke;
+type Done = PlatformDone;
 const text = (value: unknown) => typeof value === "string" ? value : "";
+const field = (form: FormData, name: string) => String(form.get(name) ?? "");
+const imageFormat = (value: string): "png" | "jpeg" | "webp" | "avif" => {
+  if (value === "png" || value === "jpeg" || value === "webp" || value === "avif") return value;
+  throw new Error("画像形式が不正です");
+};
+const imageFit = (value: string): "inside" | "cover" | "contain" => {
+  if (value === "inside" || value === "cover" || value === "contain") return value;
+  throw new Error("画像の収め方が不正です");
+};
+const browserFormat = (value: string): "png" | "jpeg" | "webp" | "pdf" => {
+  if (value === "png" || value === "jpeg" || value === "webp" || value === "pdf") return value;
+  throw new Error("ブラウザ出力形式が不正です");
+};
 const approvalCancelled = (reason: unknown) =>
   reason instanceof Error && reason.name === "ApprovalCancelled";
 const reportActionError = (done: Done) => (reason: unknown) => {
@@ -125,10 +141,10 @@ function AccessRow(
     setBusy(true);
     try {
       await invoke("access", "update", {
-        serviceId: item.service_id,
-        id: item.id,
-        pathPrefix: item.path_prefix,
-        mode: item.mode,
+        serviceId: text(item.service_id),
+        id: text(item.id),
+        pathPrefix: text(item.path_prefix),
+        mode: text(item.mode),
         rateLimitId: item.rate_limit_id ?? null,
         cachePolicyId: item.cache_policy_id ?? null,
         sensitivePathAction,
@@ -182,8 +198,8 @@ function AccessRow(
           className="quiet"
           onClick={() =>
             void invoke("access", "delete", {
-              serviceId: item.service_id,
-              id: item.id,
+              serviceId: text(item.service_id),
+              id: text(item.id),
             }).then(() => done("ポリシーを削除しました")).catch(reportActionError(done))}
         >
           削除
@@ -202,12 +218,12 @@ export function RoutesPanel(
   },
 ) {
   const web = services.filter((service) =>
-    service.kind === "web" && list(service.domains).length
+    service.kind === "web" && (service.domains?.length ?? 0) > 0
   );
   const access = items.access ?? [],
     limits = items["rate-limits"] ?? [],
     caches = items["http-cache"] ?? [];
-  const remove = async (domain: string, serviceId: string, id: string) => {
+  const remove = async (domain: "rate-limits" | "http-cache", serviceId: string, id: string) => {
     await invoke(domain, "delete", { serviceId, id });
     await done("ポリシーを削除しました");
   };
@@ -236,14 +252,14 @@ export function RoutesPanel(
           label="ルートを追加"
           submit={async (form) => {
             await invoke("access", "create", {
-              serviceId: form.get("serviceId"),
-              pathPrefix: form.get("pathPrefix"),
-              mode: form.get("mode"),
-              rateLimitId: form.get("rateLimitId") || null,
-              cachePolicyId: form.get("cachePolicyId") || null,
-              sensitivePathAction: form.get("sensitivePathAction"),
-              maxConcurrentRequests: form.get("maxConcurrentRequests")
-                ? Number(form.get("maxConcurrentRequests"))
+              serviceId: field(form, "serviceId"),
+              pathPrefix: field(form, "pathPrefix"),
+              mode: field(form, "mode"),
+              rateLimitId: field(form, "rateLimitId") || null,
+              cachePolicyId: field(form, "cachePolicyId") || null,
+              sensitivePathAction: field(form, "sensitivePathAction"),
+              maxConcurrentRequests: field(form, "maxConcurrentRequests")
+                ? Number(field(form, "maxConcurrentRequests"))
                 : null,
             });
             await done("ルートポリシーを保存しました");
@@ -301,7 +317,7 @@ export function RoutesPanel(
             <button
               className="quiet"
               onClick={() =>
-                void remove("rate-limits", item.service_id, item.id).catch(
+                void remove("rate-limits", item.service_id ?? "", item.id ?? "").catch(
                   reportActionError(done),
                 )}
             >
@@ -313,11 +329,11 @@ export function RoutesPanel(
           label="制限を追加"
           submit={async (form) => {
             await invoke("rate-limits", "create", {
-              serviceId: form.get("serviceId"),
-              name: form.get("name"),
-              limit: Number(form.get("limit")),
-              windowSeconds: Number(form.get("window")),
-              key: form.get("key"),
+              serviceId: field(form, "serviceId"),
+              name: field(form, "name"),
+              limit: Number(field(form, "limit")),
+              windowSeconds: Number(field(form, "window")),
+              key: field(form, "key"),
             });
             await done("レート制限を保存しました");
           }}
@@ -356,8 +372,8 @@ export function RoutesPanel(
                 className="quiet"
                 onClick={() =>
                   void invoke("http-cache", "purge", {
-                    serviceId: item.service_id,
-                    id: item.id,
+                    serviceId: text(item.service_id),
+                    id: text(item.id),
                   }).then(() => done("キャッシュを空にしました")).catch(
                     reportActionError(done),
                   )}
@@ -367,7 +383,7 @@ export function RoutesPanel(
               <button
                 className="quiet"
                 onClick={() =>
-                  void remove("http-cache", item.service_id, item.id).catch(
+                  void remove("http-cache", item.service_id ?? "", item.id ?? "").catch(
                     reportActionError(done),
                   )}
               >
@@ -380,9 +396,9 @@ export function RoutesPanel(
           label="キャッシュを追加"
           submit={async (form) => {
             await invoke("http-cache", "create", {
-              serviceId: form.get("serviceId"),
-              name: form.get("name"),
-              ttlSeconds: Number(form.get("ttl")),
+              serviceId: field(form, "serviceId"),
+              name: field(form, "name"),
+              ttlSeconds: Number(field(form, "ttl")),
             });
             await done("キャッシュポリシーを保存しました");
           }}
@@ -446,7 +462,7 @@ export function ConfigPanel(
             <button
               className="quiet"
               onClick={() =>
-                void invoke("secrets", "revoke", { secretId: item.id }).then(
+                void invoke("secrets", "revoke", { secretId: text(item.id) }).then(
                   () => done("シークレットを無効化しました"),
                 ).catch(reportActionError(done))}
             >
@@ -458,10 +474,10 @@ export function ConfigPanel(
           label="シークレットを作成"
           submit={async (form) => {
             await invoke("secrets", "create", {
-              name: form.get("name"),
-              value: form.get("value"),
-              serviceId: form.get("serviceId"),
-              expiresInSeconds: Number(form.get("expires")),
+              name: field(form, "name"),
+              value: field(form, "value"),
+              serviceId: field(form, "serviceId"),
+              expiresInSeconds: Number(field(form, "expires")),
             });
             await done("シークレットを作成しました");
           }}
@@ -483,9 +499,9 @@ export function ConfigPanel(
               label="ローテーション"
               submit={async (form) => {
                 await invoke("secrets", "rotate", {
-                  secretId: form.get("secretId"),
-                  value: form.get("value"),
-                  expiresInSeconds: Number(form.get("expires")),
+                  secretId: field(form, "secretId"),
+                  value: field(form, "value"),
+                  expiresInSeconds: Number(field(form, "expires")),
                 });
                 await done("シークレットをローテーションしました");
               }}
@@ -528,11 +544,11 @@ export function ConfigPanel(
           label="機能フラグを作成"
           submit={async (form) => {
             await invoke("flags", "create", {
-              name: form.get("name"),
-              serviceId: form.get("serviceId"),
-              enabled: form.get("enabled") === "on",
-              rolloutPercent: Number(form.get("rollout")),
-              targets: String(form.get("targets") ?? "").split("\n").map((
+              name: field(form, "name"),
+              serviceId: field(form, "serviceId"),
+              enabled: field(form, "enabled") === "on",
+              rolloutPercent: Number(field(form, "rollout")),
+              targets: String(field(form, "targets") ?? "").split("\n").map((
                 value,
               ) => value.trim()).filter(Boolean),
             });
@@ -590,7 +606,7 @@ function FlagRow(
           className="quiet"
           onClick={() =>
             void invoke("flags", "update", {
-              flagId: flag.id,
+              flagId: text(flag.id),
               rolloutPercent: rollout,
             }).then(() => done("段階公開率を更新しました")).catch(
               reportActionError(done),
@@ -602,7 +618,7 @@ function FlagRow(
           className="quiet"
           onClick={() =>
             void invoke("flags", "update", {
-              flagId: flag.id,
+              flagId: text(flag.id),
               enabled: !enabled,
             }).then(() => {
               setEnabled(!enabled);
@@ -618,8 +634,8 @@ function FlagRow(
         <button
           className="quiet"
           onClick={() =>
-            void invoke("flags", "history", { flagId: flag.id }).then(
-              (result) => setHistory(list<Row>(result)),
+            void invoke("flags", "history", { flagId: text(flag.id) }).then(
+              (result) => setHistory([...result]),
             ).catch(reportActionError(done))}
         >
           履歴
@@ -627,7 +643,7 @@ function FlagRow(
         <button
           className="quiet"
           onClick={() =>
-            void invoke("flags", "remove", { flagId: flag.id }).then(() =>
+            void invoke("flags", "remove", { flagId: text(flag.id) }).then(() =>
               done("機能フラグを削除しました")
             ).catch(reportActionError(done))}
         >
@@ -665,13 +681,13 @@ export function MediaPanel(
           label="変換"
           submit={async (form) => {
             await invoke("images", "transform", {
-              storeId: form.get("storeId"),
-              sourceKey: form.get("sourceKey"),
-              resultKey: form.get("resultKey"),
-              width: Number(form.get("width")),
-              height: Number(form.get("height")),
-              format: form.get("format"),
-              fit: form.get("fit"),
+              storeId: field(form, "storeId"),
+              sourceKey: field(form, "sourceKey"),
+              resultKey: field(form, "resultKey"),
+              width: Number(field(form, "width")),
+              height: Number(field(form, "height")),
+              format: imageFormat(field(form, "format")),
+              fit: imageFit(field(form, "fit")),
             });
             await done("画像変換を開始しました");
           }}
@@ -715,20 +731,20 @@ export function MediaPanel(
           submit={async (form) => {
             await invoke(
               "browser",
-              form.get("kind") === "pdf" ? "pdf" : "capture",
+              field(form, "kind") === "pdf" ? "pdf" : "capture",
               {
-                storeId: form.get("storeId"),
-                ...(form.get("sourceMode") === "stored" &&
-                    String(form.get("sourceKey") ?? "").trim()
-                  ? { sourceKey: String(form.get("sourceKey")).trim() }
+                storeId: field(form, "storeId"),
+                ...(field(form, "sourceMode") === "stored" &&
+                    String(field(form, "sourceKey") ?? "").trim()
+                  ? { sourceKey: String(field(form, "sourceKey")).trim() }
                   : {}),
-                ...(String(form.get("resultKey") ?? "").trim()
-                  ? { resultKey: String(form.get("resultKey")).trim() }
+                ...(String(field(form, "resultKey") ?? "").trim()
+                  ? { resultKey: String(field(form, "resultKey")).trim() }
                   : {}),
-                url: form.get("url"),
-                width: Number(form.get("width")),
-                height: Number(form.get("height")),
-                format: form.get("format"),
+                url: field(form, "url"),
+                width: Number(field(form, "width")),
+                height: Number(field(form, "height")),
+                format: browserFormat(field(form, "format")),
               },
             );
             await done("ブラウザ出力を開始しました");
@@ -784,7 +800,7 @@ export function EventsPanel(
   },
 ) {
   const streams = items.streams ?? [], pipelines = items.pipelines ?? [];
-  const [analytics, setAnalytics] = useState<Row[]>([]);
+  const [analytics, setAnalytics] = useState<PlatformAnalyticsPoint[]>([]);
   const sinks = resources.filter((resource) =>
     resource.type === "documents" || resource.type === "buckets" ||
     resource.domain === "documents" || resource.domain === "buckets"
@@ -803,9 +819,9 @@ export function EventsPanel(
           label="ストリームを作成"
           submit={async (form) => {
             await invoke("streams", "create", {
-              name: form.get("name"),
-              retentionMs: Number(form.get("retention")),
-              schema: json(form.get("schema"), "スキーマ"),
+              name: field(form, "name"),
+              retentionMs: Number(field(form, "retention")),
+              schema: json(field(form, "schema"), "スキーマ"),
             });
             await done("ストリームを作成しました");
           }}
@@ -842,7 +858,7 @@ export function EventsPanel(
               className="quiet"
               onClick={() =>
                 void invoke("pipelines", "run", {
-                  pipelineId: item.id,
+                  pipelineId: text(item.id),
                   limit: 100,
                 }).then(() => done("パイプラインを実行しました")).catch(
                   reportActionError(done),
@@ -858,12 +874,12 @@ export function EventsPanel(
               label="パイプラインを作成"
               submit={async (form) => {
                 await invoke("pipelines", "create", {
-                  name: form.get("name"),
-                  streamId: form.get("streamId"),
-                  transform: json(form.get("transform"), "変換ルール"),
+                  name: field(form, "name"),
+                  streamId: field(form, "streamId"),
+                  transform: json(field(form, "transform"), "変換ルール"),
                   sink: {
-                    domain: form.get("sinkDomain"),
-                    resourceId: form.get("resourceId"),
+                    domain: field(form, "sinkDomain"),
+                    resourceId: field(form, "resourceId"),
                   },
                 });
                 await done("パイプラインを作成しました");
@@ -929,11 +945,11 @@ export function EventsPanel(
               label="集計を表示"
               submit={async (form) => {
                 const result = await invoke("analytics", "query", {
-                  pipelineId: form.get("pipelineId"),
+                  pipelineId: field(form, "pipelineId"),
                   from: Date.now() - 86_400_000,
                   to: Date.now(),
                 });
-                setAnalytics(list<Row>(result?.points));
+                  setAnalytics(result.points ?? []);
               }}
             >
               <Field label="パイプライン">
@@ -962,9 +978,9 @@ function StreamRow(
         label="イベントを送信"
         submit={async (form) => {
           await invoke("streams", "publish", {
-            streamId: stream.id,
-            sourceId: form.get("sourceId") || undefined,
-            body: json(form.get("body"), "イベント"),
+            streamId: text(stream.id),
+            sourceId: field(form, "sourceId") || undefined,
+            body: json(field(form, "body"), "イベント"),
           });
           await done("イベントを送信しました");
         }}
@@ -980,8 +996,8 @@ function StreamRow(
         label="購読"
         submit={async (form) => {
           const result = await invoke("streams", "subscribe", {
-            streamId: stream.id,
-            name: form.get("name"),
+            streamId: text(stream.id),
+            name: field(form, "name"),
           });
           setSubscriberId(text(result?.id));
           await done("購読者を作成しました");
@@ -1001,10 +1017,10 @@ function StreamRow(
               className="quiet"
               onClick={() =>
                 void invoke("streams", "consume", {
-                  streamId: stream.id,
+                  streamId: text(stream.id),
                   subscriberId,
                   limit: 100,
-                }).then((result) => setEvents(list<Row>(result?.events))).catch(
+                }).then((result) => setEvents(result.events ?? [])).catch(
                   reportActionError(done),
                 )}
             >
@@ -1014,9 +1030,9 @@ function StreamRow(
               label="再生"
               submit={async (form) => {
                 await invoke("streams", "replay", {
-                  streamId: stream.id,
+                  streamId: text(stream.id),
                   subscriberId,
-                  fromSequence: Number(form.get("sequence")),
+                  fromSequence: Number(field(form, "sequence")),
                 });
                 setEvents([]);
                 await done("指定位置から再生します");
@@ -1037,9 +1053,9 @@ function StreamRow(
                     className="quiet"
                     onClick={() =>
                       void invoke("streams", "ack", {
-                        streamId: stream.id,
+                        streamId: text(stream.id),
                         subscriberId,
-                        sequence: event.sequence,
+                        sequence: Number(event.sequence),
                       }).then(() =>
                         done(`連番 ${event.sequence} を確認しました`)
                       ).catch(reportActionError(done))}
@@ -1085,7 +1101,7 @@ function AiBindingRow(
           className="quiet"
           onClick={() =>
             void invoke("ai-gateway", "setModel", {
-              bindingId: binding.id,
+              bindingId: text(binding.id),
               model,
             }).then(() => done("AIモデルを切り替えました")).catch(
               reportActionError(done),
@@ -1096,7 +1112,7 @@ function AiBindingRow(
         <button
           className="quiet"
           onClick={() =>
-            void invoke("ai-gateway", "usage", { bindingId: binding.id })
+            void invoke("ai-gateway", "usage", { bindingId: text(binding.id) })
               .then((result) => setUsage(result)).catch(
                 reportActionError(done),
               )}
@@ -1116,7 +1132,7 @@ export function AiPanel(
   },
 ) {
   const bindings = items["ai-gateway"] ?? [], indexes = items.vectors ?? [];
-  const [matches, setMatches] = useState<Row[]>([]);
+  const [matches, setMatches] = useState<PlatformVectorMatch[]>([]);
   return (
     <div className="platform-grid">
       <Card
@@ -1135,14 +1151,14 @@ export function AiPanel(
           label="プロバイダーを登録"
           submit={async (form) => {
             await invoke("ai-gateway", "configure", {
-              name: form.get("name"),
+              name: field(form, "name"),
               provider: "openai-compatible",
-              endpoint: form.get("endpoint"),
-              credential: form.get("credential"),
-              model: form.get("model"),
-              region: form.get("region"),
-              maxRequestsPerMinute: Number(form.get("rpm")),
-              budgetMicroUsd: Number(form.get("budget")),
+              endpoint: field(form, "endpoint"),
+              credential: field(form, "credential"),
+              model: field(form, "model"),
+              region: field(form, "region"),
+              maxRequestsPerMinute: Number(field(form, "rpm")),
+              budgetMicroUsd: Number(field(form, "budget")),
               timeoutMs: 15000,
               maxRetries: 1,
               storeResponses: false,
@@ -1202,10 +1218,10 @@ export function AiPanel(
           label="インデックスを作成"
           submit={async (form) => {
             await invoke("vectors", "create", {
-              name: form.get("name"),
-              dimension: Number(form.get("dimension")),
-              maxVectors: Number(form.get("maxVectors")),
-              maxBytes: Number(form.get("maxBytes")),
+              name: field(form, "name"),
+              dimension: Number(field(form, "dimension")),
+              maxVectors: Number(field(form, "maxVectors")),
+              maxBytes: Number(field(form, "maxBytes")),
             });
             await done("ベクトルインデックスを作成しました");
           }}
@@ -1230,9 +1246,9 @@ export function AiPanel(
                 label="ベクトルを登録"
                 submit={async (form) => {
                   await invoke("vectors", "upsert", {
-                    indexId: form.get("indexId"),
-                    namespace: form.get("namespace"),
-                    vectors: json(form.get("vectors"), "ベクトル一覧"),
+                    indexId: field(form, "indexId"),
+                    namespace: field(form, "namespace"),
+                    vectors: json(field(form, "vectors"), "ベクトル一覧"),
                   });
                   await done("ベクトルを登録しました");
                 }}
@@ -1259,13 +1275,13 @@ export function AiPanel(
                 label="検索"
                 submit={async (form) => {
                   const result = await invoke("vectors", "query", {
-                    indexId: form.get("indexId"),
-                    namespace: form.get("namespace"),
-                    values: json(form.get("values"), "検索ベクトル"),
-                    filter: json(form.get("filter"), "絞り込み条件"),
-                    topK: Number(form.get("topK")),
+                    indexId: field(form, "indexId"),
+                    namespace: field(form, "namespace"),
+                    values: json(field(form, "values"), "検索ベクトル"),
+                    filter: json(field(form, "filter"), "絞り込み条件"),
+                    topK: Number(field(form, "topK")),
                   });
-                  setMatches(list<Row>(result?.matches));
+                  setMatches(result.matches ?? []);
                 }}
               >
                 <Field label="インデックス">
